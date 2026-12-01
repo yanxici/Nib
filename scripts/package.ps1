@@ -122,12 +122,24 @@ function Get-FileReport {
     }
 }
 
+$sha256Path = Join-Path $dist "SHA256SUMS.txt"
+$sumLines = @()
+foreach ($artifact in @($setup, $portableZip)) {
+    if (Test-Path -LiteralPath $artifact) {
+        $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+        $name = [System.IO.Path]::GetFileName($artifact)
+        $sumLines += "$hash  $name"
+    }
+}
+Set-Content -LiteralPath $sha256Path -Value ($sumLines -join "`n") -Encoding ascii
+
 $report = [pscustomobject]@{
     generated_at = (Get-Date).ToString("o")
     version = "0.1.0"
     exe = Get-FileReport $exe
     portable_zip = Get-FileReport $portableZip
     installer = Get-FileReport $setup
+    sha256sums = Get-FileReport $sha256Path
     inno_setup = $iscc
     signing_interface = [pscustomobject]@{
         sign_tool_env = "NIB_SIGNTOOL"

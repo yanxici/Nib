@@ -1,0 +1,7 @@
+warning: nib-ui@0.1.0: Properties of type easing are not supported yet for public API. The property will not be exposed
+warning: nib-ui@0.1.0:    --> D:\Nib\ui\tokens.slint:135:19
+warning: nib-ui@0.1.0:     |
+warning: nib-ui@0.1.0: 135 |     out property <easing> ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+warning: nib-ui@0.1.0:     |                   ^^^^^^
+    Checking nib-app v0.1.0 (D:\Nib\crates\nib-app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 6.23s

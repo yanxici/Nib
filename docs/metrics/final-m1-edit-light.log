@@ -1,0 +1,37 @@
+after_insert=abc\nhello\ndef\n
+after_undo=abc\n\ndef\n
+after_redo=abc\nhello\ndef\n
+after_paste=abc\nhello\ndef\n
+after_paste_undo=abc\nhello\ndef\n
+snapshot=D:\Nib\target\m1-smoke\m1-light.png exists=True
+--- log tail ---
+1796113542999 +8528.110ms GetStatus 
+1796113543000 +8528.826ms GetStatus 
+1796113543003 +8531.985ms GetStatus 
+1796113543004 +8532.985ms GetStatus 
+1796113543019 +8547.507ms GetStatus 
+1796113543020 +8548.532ms RequestLock flags=0x6
+1796113543021 +8549.417ms GetTextExt range=10..10 doc=10..10
+1796113543271 +8799.707ms app_keydown vk=0xD
+1796113543273 +8801.847ms tsf_keydown eaten=false
+1796113543275 +8803.462ms RequestLock flags=0x2
+1796113543276 +8804.395ms GetSelection index=4294967295 count=1
+1796113543277 +8805.846ms GetText request=0..-1 len=16 copied=16
+1796113543278 +8806.966ms OnTextChange_notify range=10..10 new_end=11
+1796113543287 +8815.598ms app_wm_char code=0xD
+1796113543288 +8817.017ms GetStatus 
+1796113543289 +8818.057ms RequestLock flags=0x6
+1796113543290 +8819.059ms GetTextExt range=11..11 doc=11..11
+1796113543569 +9097.339ms app_keydown vk=0x1B
+1796113543570 +9098.651ms tsf_keydown eaten=false
+1796113543595 +9123.375ms app_wm_char code=0x1B
+1796113543720 +9248.311ms GetStatus 
+1796113543721 +9249.526ms GetStatus 
+1796113543722 +9250.752ms GetStatus 
+1796113543723 +9251.731ms GetStatus 
+1796113543724 +9252.670ms GetStatus 
+1796113543732 +9260.690ms GetStatus 
+1796113543733 +9261.921ms GetStatus 
+1796113543745 +9273.690ms GetStatus 
+1796113543747 +9275.178ms RequestLock flags=0x6
+1796113543748 +9276.473ms GetTextExt range=11..11 doc=11..11

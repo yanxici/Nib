@@ -177,6 +177,39 @@ impl TextState {
         self.text.len()
     }
 
+    /// Recompute line tables after an edit made through the local TSF window.
+    pub fn rebuild_window_lines(&mut self) {
+        let first_start = self
+            .line_starts
+            .first()
+            .copied()
+            .unwrap_or(self.window_start);
+        let mut starts = vec![first_start];
+        let mut ends = Vec::new();
+        let mut offset = self.window_start;
+        let mut segment_start = 0usize;
+        for (index, unit) in self.text.iter().enumerate() {
+            if *unit != b'\n' as u16 {
+                continue;
+            }
+            let mut content_units = index - segment_start;
+            if content_units > 0 && self.text[index - 1] == b'\r' as u16 {
+                content_units -= 1;
+            }
+            ends.push(offset + content_units);
+            offset += index + 1 - segment_start;
+            starts.push(offset);
+            segment_start = index + 1;
+        }
+        let tail_end = offset + self.text.len().saturating_sub(segment_start);
+        ends.push(tail_end);
+        while ends.len() < starts.len() {
+            ends.push(tail_end);
+        }
+        self.line_starts = starts;
+        self.line_ends = ends;
+    }
+
     fn acp_to_doc(&self, acp: i32) -> usize {
         self.window_start + (acp.max(0) as usize).min(self.text.len())
     }
@@ -1399,5 +1432,36 @@ mod tests {
         state.advance = 10.0;
         assert_eq!(state.doc_to_screen(100).0, 900);
         assert_eq!(state.doc_to_screen(101).0, 910);
+    }
+
+    #[test]
+    fn rebuilt_window_lines_track_inserted_newlines() {
+        let state = TextState::new(HWND::default(), "");
+        let mut state = state.borrow_mut();
+        let units: Vec<u16> = "ab\ncd".encode_utf16().collect();
+        state.set_window(
+            100,
+            units,
+            (100, 100),
+            LineLayout {
+                first: 5,
+                starts: vec![100, 103],
+                ends: vec![102, 105],
+                prefix_width: 0.0,
+            },
+        );
+        state.text.splice(3..3, "xy\n".encode_utf16());
+        state.window_end = state.window_start + state.text.len();
+        state.rebuild_window_lines();
+        state.caret_line = 5;
+        state.screen_origin = (200, 300);
+        state.advance = 10.0;
+        state.line_height = 20;
+
+        assert_eq!(state.line_starts, vec![100, 103, 106]);
+        assert_eq!(state.line_ends, vec![102, 105, 108]);
+        assert_eq!(state.doc_to_screen(106), (200, 340));
+        assert_eq!(state.doc_to_screen(108), (220, 340));
+        assert_eq!(state.screen_to_doc(215, 342), 108);
     }
 }

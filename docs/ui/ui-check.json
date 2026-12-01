@@ -1,7 +1,7 @@
 {
   "samples": [
     {
-      "file": "docs\\ui\\m4-dpi-light-100.png",
+      "file": "docs\\ui\\nib-light-100.png",
       "theme": "light",
       "scale": 1.0,
       "passed": true,
@@ -39,7 +39,7 @@
       ]
     },
     {
-      "file": "docs\\ui\\m4-dpi-light-125.png",
+      "file": "docs\\ui\\nib-light-125.png",
       "theme": "light",
       "scale": 1.25,
       "passed": true,
@@ -77,7 +77,7 @@
       ]
     },
     {
-      "file": "docs\\ui\\m4-dpi-light-150.png",
+      "file": "docs\\ui\\nib-light-150.png",
       "theme": "light",
       "scale": 1.5,
       "passed": true,
@@ -115,7 +115,7 @@
       ]
     },
     {
-      "file": "docs\\ui\\m4-dpi-dark-100.png",
+      "file": "docs\\ui\\nib-dark-100.png",
       "theme": "dark",
       "scale": 1.0,
       "passed": true,
@@ -153,7 +153,7 @@
       ]
     },
     {
-      "file": "docs\\ui\\m4-dpi-dark-125.png",
+      "file": "docs\\ui\\nib-dark-125.png",
       "theme": "dark",
       "scale": 1.25,
       "passed": true,
@@ -191,7 +191,7 @@
       ]
     },
     {
-      "file": "docs\\ui\\m4-dpi-dark-150.png",
+      "file": "docs\\ui\\nib-dark-150.png",
       "theme": "dark",
       "scale": 1.5,
       "passed": true,

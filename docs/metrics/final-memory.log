@@ -1,0 +1,64 @@
+{
+  "generated_at": "2026-12-01T17:13:22.6343015+08:00",
+  "executable": {
+    "path": "D:\\Nib\\target\\release\\nib-app.exe",
+    "bytes": 11493376,
+    "sha256": "2D011DB546AAB01FD3B611368CA3A3CC9D6FDC38A1E7B36AC9CA49E4FE2C6D45"
+  },
+  "empty": {
+    "name": "m4-empty-final",
+    "startup_ms": 244.643,
+    "private_mb": 50.83,
+    "ws_mb": 90.17,
+    "external_sample_private_p50_mb": 50.83,
+    "external_sample_ws_p50_mb": 90.16,
+    "external_peak_private_mb": 50.85,
+    "external_peak_ws_mb": 90.17,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.27,
+        "ws_mb": 28.14
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 17.32,
+        "ws_mb": 42.98
+      },
+      {
+        "name": "idle",
+        "private_mb": 50.83,
+        "ws_mb": 90.17
+      }
+    ],
+    "extra": "mode=Document;total=1;rows=64;line_fetches=3;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=0;composition_starts=0;composition_updates=0;tsf_calls=12;syntax=Plain Text;syntax_parse_ms=0.000;syntax_spans=0;syntax_reuse_tree=false;syntax_requests=0;syntax_text_copies=0;tsf_error=none"
+  },
+  "ten_mb": {
+    "name": "m4-10mb-final",
+    "startup_ms": 224.92,
+    "private_mb": 67.17,
+    "ws_mb": 105.54,
+    "external_sample_private_p50_mb": 67.17,
+    "external_sample_ws_p50_mb": 105.54,
+    "external_peak_private_mb": 67.18,
+    "external_peak_ws_mb": 105.64,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.29,
+        "ws_mb": 28.14
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 31.4,
+        "ws_mb": 56.41
+      },
+      {
+        "name": "idle",
+        "private_mb": 67.17,
+        "ws_mb": 105.54
+      }
+    ],
+    "extra": "mode=Document;total=81921;rows=64;line_fetches=87;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=12;syntax=Plain Text;syntax_parse_ms=0.000;syntax_spans=0;syntax_reuse_tree=false;syntax_requests=0;syntax_text_copies=0;tsf_error=none"
+  }
+}

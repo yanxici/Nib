@@ -7,35 +7,50 @@ export global Theme {
     in-out property <bool> dark: false;
     in-out property <float> scale: 1.0;
 
-    out property <color> chrome: dark ? #060606 : #FCFCFC;
-    out property <color> app: dark ? #000000 : #FFFFFF;
-    out property <color> panel: dark ? #000000 : #FFFFFF;
-    out property <color> raised: dark ? #0A0A0A : #FFFFFF;
-    out property <color> hover: dark ? #101C16 : #F2FAF6;
-    out property <color> edge: dark ? #222222 : #E2E2E2;
-    out property <color> edge-soft: dark ? #181818 : #F0F0F0;
-    out property <color> ink: dark ? #FFFFFF : #000000;
-    out property <color> ink-2: dark ? #E0E0E0 : #181818;
-    out property <color> ink-3: dark ? #949494 : #5C5C5C;
-    out property <color> brand: dark ? #2ED39A : #047857;
-    out property <color> select: dark ? #082A1F : #ECFDF5;
-    out property <color> success: dark ? #2ED39A : #059669;
-    out property <color> warning: dark ? #FACC15 : #B45309;
-    out property <color> danger: dark ? #F87171 : #DC2626;
+    out property <color> chrome: dark ? #101215 : #F3F5F7;
+    out property <color> app: dark ? #181B20 : #FFFFFF;
+    out property <color> panel: dark ? #14171B : #F7F8FA;
+    out property <color> raised: dark ? #1F242B : #FFFFFF;
+    out property <color> hover: dark ? #252B34 : #ECEFF3;
+    out property <color> edge: dark ? #272D36 : #E1E5EB;
+    out property <color> edge-soft: dark ? #1E232B : #EEF1F5;
+    out property <color> ink: dark ? #E6EAF0 : #181C22;
+    out property <color> ink-2: dark ? #A3ACB9 : #4B5563;
+    out property <color> ink-3: dark ? #6B7482 : #8A94A6;
+    out property <color> brand: dark ? #34D399 : #059669;
+    out property <color> select: dark ? #1E252D : #F4F8F6;
+    out property <color> success: dark ? #34D399 : #059669;
+    out property <color> warning: dark ? #FBBF24 : #B45309;
+    out property <color> danger: dark ? #FB7185 : #DC2626;
     out property <color> on-danger: #FFFFFF;
-    out property <color> syntax-comment: dark ? #778079 : #737A73;
-    out property <color> syntax-keyword: dark ? #C9A7EB : #7C4D9E;
-    out property <color> syntax-string: dark ? #86D3A7 : #187A5B;
-    out property <color> syntax-number: dark ? #DFB676 : #9A5B12;
-    out property <color> syntax-type: dark ? #82C7E6 : #176C8C;
-    out property <color> syntax-function: dark ? #9CBDF0 : #2B5FA8;
-    out property <color> syntax-property: dark ? #A8D6C2 : #2F6F58;
-    out property <color> syntax-constant: dark ? #E8A77A : #9A431C;
+    out property <color> syntax-comment: dark ? #7D8796 : #7C8797;
+    out property <color> syntax-keyword: dark ? #C4A7F5 : #7A4CB0;
+    out property <color> syntax-string: dark ? #8BD5B0 : #13795B;
+    out property <color> syntax-number: dark ? #E5BC7C : #9A5B12;
+    out property <color> syntax-type: dark ? #7FCBE8 : #126C8C;
+    out property <color> syntax-function: dark ? #9CC2F5 : #2B5FA8;
+    out property <color> syntax-property: dark ? #A9D8C4 : #2F6F58;
+    out property <color> syntax-constant: dark ? #EFA982 : #96441E;
 
-    // Portix's selection is the accent at 35%; current-line uses `select`.
+    // Selection is the accent at 35%; current-line uses `select`.
     out property <color> selection: dark ? #2ED39A59 : #04785759;
     out property <color> shadow-pop-color: dark ? #00000099 : #00000024;
     out property <color> shadow-lift-color: dark ? #00000080 : #00000014;
+    out property <color> scrim: dark ? #05070A9E : #0F172A24;
+    out property <color> focus-ring: dark ? #34D39966 : #05966940;
+    out property <color> scrollbar-thumb: dark ? #A3ACB95C : #4B55635C;
+    out property <color> file-rust: dark ? #E5A171 : #A34E1B;
+    out property <color> file-script: dark ? #E5C87A : #94670E;
+    out property <color> file-python: dark ? #7FB3E8 : #2B5FA8;
+    out property <color> file-data: dark ? #A3ACB9 : #4B5563;
+    out property <color> file-markdown: dark ? #8AB4F8 : #315EA8;
+    out property <color> file-native: dark ? #9CC2F5 : #2B5FA8;
+    out property <color> logo-bg: dark ? #14171B : #065F46;
+    out property <color> logo-border: dark ? #272D36 : #047857;
+    out property <color> logo-nib-light: #6EE7B7;
+    out property <color> logo-nib-dark: #10B981;
+    out property <color> logo-caret: dark ? #34D399 : #FFFFFF;
+    out property <color> logo-line: dark ? #38414F : #34D399;
 
     out property <length> space-1: 4px;
     out property <length> space-2: 8px;
@@ -59,7 +74,9 @@ export global Theme {
     out property <int> weight-semibold: 600;
 
     out property <string> font-sans: "Segoe UI Variable Text";
-    out property <string> font-mono: "Consolas";
+    out property <string> font-sans-fallback: "Microsoft YaHei UI";
+    out property <string> font-mono: "Cascadia Mono";
+    out property <string> font-mono-fallback: "Consolas";
 
     out property <length> window-preferred-width: 1280px;
     out property <length> window-preferred-height: 720px;
@@ -95,7 +112,10 @@ export global Theme {
     out property <length> editor-line-11: 19px;
     out property <length> editor-line-12: 20px;
     out property <length> editor-line-15: 25px;
-    out property <length> line-number-size: 10px;
+    out property <length> line-number-size: 11px;
+    out property <length> caret-width: 2px;
+    out property <length> tab-indicator: 2px;
+    out property <length> scrollbar-min-thumb: 28px;
     out property <length> button-sm: 24px;
     out property <length> button-md: 28px;
     out property <length> button-lg: 32px;
@@ -112,7 +132,7 @@ export global Theme {
     out property <length> settings-width: 620px;
     out property <length> settings-height: 560px;
     out property <length> settings-header-height: 64px;
-    out property <length> settings-row-height: 28px;
+    out property <length> settings-row-height: 32px;
     out property <length> logo-size: 20px;
 
     out property <duration> motion-fast: 120ms;

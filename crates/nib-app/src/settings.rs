@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-pub const ACTION_COUNT: usize = 13;
+pub const ACTION_COUNT: usize = 14;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
@@ -18,6 +18,7 @@ pub enum Action {
     CloseTab,
     ToggleTheme,
     Settings,
+    CheckUpdate,
 }
 
 impl Action {
@@ -35,6 +36,7 @@ impl Action {
         Self::CloseTab,
         Self::ToggleTheme,
         Self::Settings,
+        Self::CheckUpdate,
     ];
 
     pub fn label(self) -> &'static str {
@@ -52,6 +54,7 @@ impl Action {
             Self::CloseTab => "关闭标签",
             Self::ToggleTheme => "切换浅色/暗色",
             Self::Settings => "设置",
+            Self::CheckUpdate => "检查更新",
         }
     }
 
@@ -70,6 +73,7 @@ impl Action {
             Self::CloseTab => "close_tab",
             Self::ToggleTheme => "toggle_theme",
             Self::Settings => "settings",
+            Self::CheckUpdate => "check_update",
         }
     }
 
@@ -88,6 +92,7 @@ impl Action {
             Self::CloseTab => "Ctrl+W",
             Self::ToggleTheme => "Ctrl+Shift+D",
             Self::Settings => "Ctrl+Comma",
+            Self::CheckUpdate => "Ctrl+Shift+U",
         }
     }
 
@@ -268,6 +273,7 @@ pub struct Settings {
     pub font_size: f32,
     pub line_width: usize,
     pub sidebar_width: u32,
+    pub auto_check_updates: bool,
     pub shortcuts: [String; ACTION_COUNT],
 }
 
@@ -286,6 +292,7 @@ impl Default for Settings {
             font_size: 13.0,
             line_width: 100,
             sidebar_width: SIDEBAR_DEFAULT,
+            auto_check_updates: true,
             shortcuts: std::array::from_fn(|index| Action::ALL[index].default_chord().to_string()),
         }
     }
@@ -326,6 +333,9 @@ impl Settings {
                         settings.sidebar_width = normalize_sidebar_width(width);
                     }
                 }
+                "auto_check_updates" => {
+                    settings.auto_check_updates = !value.eq_ignore_ascii_case("false");
+                }
                 "shortcut.new" => settings.set_chord(Action::New, value),
                 "shortcut.open" => settings.set_chord(Action::Open, value),
                 "shortcut.save" => settings.set_chord(Action::Save, value),
@@ -339,6 +349,7 @@ impl Settings {
                 "shortcut.close_tab" => settings.set_chord(Action::CloseTab, value),
                 "shortcut.toggle_theme" => settings.set_chord(Action::ToggleTheme, value),
                 "shortcut.settings" => settings.set_chord(Action::Settings, value),
+                "shortcut.check_update" => settings.set_chord(Action::CheckUpdate, value),
                 _ => {}
             }
         }
@@ -353,11 +364,12 @@ impl Settings {
             fs::create_dir_all(parent).map_err(|error| format!("创建设置目录失败: {error}"))?;
         }
         let mut text = format!(
-            "theme = \"{}\"\nfont_size = {}\nline_width = {}\nsidebar_width = {}\n",
+            "theme = \"{}\"\nfont_size = {}\nline_width = {}\nsidebar_width = {}\nauto_check_updates = {}\n",
             if self.dark { "dark" } else { "light" },
             self.font_size,
             self.line_width,
-            self.sidebar_width
+            self.sidebar_width,
+            self.auto_check_updates
         );
         for action in Action::ALL {
             text.push_str(&format!(
@@ -475,5 +487,16 @@ mod tests {
         assert_eq!(normalize_sidebar_width(120), SIDEBAR_MIN);
         assert_eq!(normalize_sidebar_width(248), 248);
         assert_eq!(normalize_sidebar_width(999), SIDEBAR_MAX);
+    }
+
+    #[test]
+    fn default_settings_enable_auto_update_and_check_action() {
+        let settings = Settings::default();
+        assert!(settings.auto_check_updates);
+        assert_eq!(settings.chord(Action::CheckUpdate), "Ctrl+Shift+U");
+        assert_eq!(
+            settings.action_for(0x55, true, true, false),
+            Some(Action::CheckUpdate)
+        );
     }
 }

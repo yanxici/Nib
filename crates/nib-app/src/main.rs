@@ -7,24 +7,26 @@ mod session;
 mod settings;
 mod tokens;
 mod tsf;
+mod updater;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use document::{Document, FileStamp, MoveDirection, TextChange};
 use nib_core::search::{self, SearchMatch, SearchOptions};
-use nib_syntax::{LanguageId, StyleSpan, SyntaxRequest, SyntaxService};
+use nib_syntax::{LanguageId, Style, StyleSpan, SyntaxRequest, SyntaxService};
 use render::{
     CommandItemView, CommandPaletteView, DocumentView, Mode, Model, Renderer, SettingsRowView,
-    SettingsView, TabView,
+    SettingsView, TabView, TreeEntryView, UpdateSettingsView,
 };
 use session::{record_recent, Session};
 use settings::{chord_from_key, Action, Settings};
@@ -57,7 +59,6 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_OVERWRITEPROMPT,
@@ -74,17 +75,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowRect, KillTimer, LoadCursorW, MessageBoxW,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDC_SIZEWE, IDNO, IDYES, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MB_YESNOCANCEL, MESSAGEBOX_STYLE, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS,
-    WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    GetMessageW, GetSystemMetrics, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
+    MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_SIZEWE, IDNO, IDYES, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 const VIRTUAL_TOTAL: usize = 1_000_000;
@@ -107,6 +108,8 @@ const TIMER_IME: usize = 3;
 const TIMER_SNAPSHOT: usize = 4;
 const TIMER_DISK: usize = 5;
 const TIMER_SYNTAX: usize = 6;
+const TIMER_UPDATE_STARTUP: usize = 7;
+const NIB_UPDATE_EVENT: u32 = WM_APP + 2;
 const TSF_WINDOW_CONTEXT: usize = 2048;
 const TSF_WINDOW_SAFE: usize = 512;
 const SEARCH_TEXT_LIMIT_BYTES: usize = 32 * 1024 * 1024;
@@ -118,6 +121,7 @@ const SYNTAX_WINDOW_MARGIN: usize = 2048;
 const SYNTAX_WINDOW_BUCKET: usize = 1024;
 const FONT_PRESETS: [f32; 5] = [10.0, 11.0, 12.0, 13.0, 15.0];
 const LINE_WIDTH_PRESETS: [usize; 5] = [60, 80, 100, 120, 160];
+const TREE_ENTRY_LIMIT: usize = 200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Probe {
@@ -134,8 +138,19 @@ enum Probe {
     BaselineDwriteDcSoftware,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CaptureScene {
+    Code,
+    Welcome,
+    Multitab,
+    Palette,
+    Settings,
+    Tree,
+}
+
 struct Params {
     probe: Probe,
+    scene: CaptureScene,
     dark: bool,
     theme_explicit: bool,
     out: PathBuf,
@@ -151,6 +166,7 @@ impl Params {
     fn parse() -> Self {
         let mut params = Self {
             probe: Probe::Shell,
+            scene: CaptureScene::Code,
             dark: false,
             theme_explicit: false,
             out: PathBuf::from("docs/spikes/win32-d2d/nib-light.png"),
@@ -179,6 +195,15 @@ impl Params {
             } else if let Some(value) = arg.strip_prefix("--theme=") {
                 params.dark = value == "dark";
                 params.theme_explicit = true;
+            } else if let Some(value) = arg.strip_prefix("--scene=") {
+                params.scene = match value {
+                    "welcome" => CaptureScene::Welcome,
+                    "multitab" => CaptureScene::Multitab,
+                    "palette" => CaptureScene::Palette,
+                    "settings" => CaptureScene::Settings,
+                    "tree" => CaptureScene::Tree,
+                    _ => CaptureScene::Code,
+                };
             } else if let Some(value) = arg.strip_prefix("--out=") {
                 params.out = PathBuf::from(value);
             } else if let Some(value) = arg.strip_prefix("--seconds=") {
@@ -476,7 +501,7 @@ fn prefetch_startup() -> JoinHandle<Result<Prefetched, String>> {
         .expect("spawn startup prefetch")
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Damage {
     Full,
     Lines {
@@ -484,6 +509,45 @@ enum Damage {
         first: usize,
         last: usize,
     },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn edit_damage(
+    before_top: usize,
+    after_top: usize,
+    before_dirty: bool,
+    after_dirty: bool,
+    before_lines: usize,
+    after_lines: usize,
+    overlay_open: bool,
+    first: usize,
+    last: usize,
+) -> Damage {
+    if !overlay_open
+        && before_dirty == after_dirty
+        && before_lines == after_lines
+        && before_top == after_top
+    {
+        Damage::Lines {
+            top: before_top,
+            first,
+            last,
+        }
+    } else {
+        Damage::Full
+    }
+}
+
+fn include_bracket_match(
+    mut first: usize,
+    mut last: usize,
+    bracket: Option<((usize, usize), (usize, usize))>,
+) -> (usize, usize) {
+    if let Some((start, end)) = bracket {
+        first = first.min(start.0).min(end.0);
+        last = last.max(start.0).max(end.0);
+    }
+    (first, last)
 }
 
 fn tsf_window_bounds(document: &Document, cursor: usize) -> (usize, usize, usize) {
@@ -606,6 +670,61 @@ fn ime_commit_required(composition: Option<(i32, i32)>) -> bool {
     composition.is_some()
 }
 
+fn read_tree_dir(path: &Path) -> Option<Vec<TreeFileEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .take(TREE_ENTRY_LIMIT)
+    {
+        let file_type = entry.file_type().ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        entries.push(TreeFileEntry {
+            path: entry.path(),
+            name,
+            directory: file_type.is_dir(),
+        });
+    }
+    entries.sort_by(|left, right| {
+        right
+            .directory
+            .cmp(&left.directory)
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+    });
+    Some(entries)
+}
+
+fn collect_tree_rows(
+    directory: &Path,
+    children: &HashMap<PathBuf, Vec<TreeFileEntry>>,
+    expanded: &HashSet<PathBuf>,
+    filter: &str,
+    depth: usize,
+    rows: &mut Vec<TreeRow>,
+) {
+    let Some(entries) = children.get(directory) else {
+        return;
+    };
+    for entry in entries {
+        let matches = filter.is_empty() || entry.name.to_lowercase().contains(filter);
+        if matches {
+            rows.push(TreeRow {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                directory: entry.directory,
+                depth,
+                expanded: expanded.contains(&entry.path),
+            });
+        }
+        if entry.directory && expanded.contains(&entry.path) {
+            collect_tree_rows(&entry.path, children, expanded, filter, depth + 1, rows);
+        }
+    }
+}
+
 struct App {
     params: Params,
     hwnd: HWND,
@@ -620,6 +739,9 @@ struct App {
     tabs: Vec<TabSlot>,
     active_tab: usize,
     hover_tab: Option<usize>,
+    hover_tab_close: bool,
+    title_hover: Option<render::TitleAction>,
+    status_hover: Option<render::StatusTarget>,
     recent: Vec<PathBuf>,
     session_enabled: bool,
     state: Option<Rc<RefCell<TextState>>>,
@@ -690,7 +812,52 @@ struct App {
     line_width: usize,
     sidebar_width: f32,
     sidebar_dragging: bool,
+    sidebar_visible: bool,
+    tree_root: PathBuf,
+    tree_children: HashMap<PathBuf, Vec<TreeFileEntry>>,
+    tree_expanded: HashSet<PathBuf>,
+    tree_rows: Vec<TreeRow>,
+    tree_filter: String,
+    tree_filter_focus: bool,
+    scrollbar_hover: bool,
+    scrollbar_dragging: bool,
     damage: Damage,
+    update_state: UpdateState,
+    update_rx: Option<Receiver<UpdateEvent>>,
+}
+
+#[derive(Clone, Debug)]
+enum UpdateState {
+    Idle,
+    Checking,
+    NoRelease,
+    UpToDate(String),
+    Available(updater::ReleaseInfo),
+    Downloading { version: String, percent: u8 },
+    ReadyToInstall(updater::PreparedUpdate),
+    Error(String),
+}
+
+enum UpdateEvent {
+    Checked(Result<updater::CheckOutcome, String>, bool),
+    Progress(u8),
+    Downloaded(Result<updater::PreparedUpdate, String>),
+}
+
+#[derive(Clone)]
+struct TreeFileEntry {
+    path: PathBuf,
+    name: String,
+    directory: bool,
+}
+
+#[derive(Clone)]
+struct TreeRow {
+    path: PathBuf,
+    name: String,
+    directory: bool,
+    depth: usize,
+    expanded: bool,
 }
 
 impl App {
@@ -862,6 +1029,10 @@ impl App {
             document: None,
             tabs: Vec::new(),
             hover_tab: None,
+            hover_tab_close: false,
+            title_hover: None,
+            status_hover: None,
+            update_badge: None,
             recent_files: recent
                 .iter()
                 .map(|path| {
@@ -875,6 +1046,12 @@ impl App {
             font_size,
             line_width,
             sidebar_width,
+            sidebar_visible: true,
+            tree_entries: Vec::new(),
+            tree_filter: String::new(),
+            tree_filter_focus: false,
+            scrollbar_hover: false,
+            maximized: false,
             command_palette: None,
             settings_page: None,
         };
@@ -919,7 +1096,17 @@ impl App {
             }
         }
 
-        Ok(Self {
+        let tree_root = document
+            .path()
+            .and_then(|path| path.parent())
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut tree_children = HashMap::new();
+        if let Some(entries) = read_tree_dir(&tree_root) {
+            tree_children.insert(tree_root.clone(), entries);
+        }
+        let mut app = Self {
             params,
             hwnd,
             factory,
@@ -933,6 +1120,9 @@ impl App {
             tabs,
             active_tab: active_index,
             hover_tab: None,
+            hover_tab_close: false,
+            title_hover: None,
+            status_hover: None,
             recent,
             session_enabled,
             state,
@@ -1003,8 +1193,21 @@ impl App {
             line_width,
             sidebar_width,
             sidebar_dragging: false,
+            sidebar_visible: true,
+            tree_root,
+            tree_children,
+            tree_expanded: HashSet::new(),
+            tree_rows: Vec::new(),
+            tree_filter: String::new(),
+            tree_filter_focus: false,
+            scrollbar_hover: false,
+            scrollbar_dragging: false,
             damage: Damage::Full,
-        })
+            update_state: UpdateState::Idle,
+            update_rx: None,
+        };
+        app.refresh_tree();
+        Ok(app)
     }
 
     fn mark_input(&mut self) {
@@ -1201,9 +1404,300 @@ impl App {
                 self.toggle_theme();
             }
             Action::Settings => self.open_settings(),
+            Action::CheckUpdate => {
+                self.open_settings();
+                self.trigger_update_action();
+            }
         }
         if !self.settings_open && !self.command_open {
             self.focus_editor();
+        }
+    }
+
+    fn schedule_startup_update_check(&self) {
+        let interactive = self.params.probe == Probe::Shell
+            && self.params.seconds.is_none()
+            && std::env::var_os("NIB_NO_UPDATE_CHECK").is_none()
+            && std::env::var_os("NIB_PROBE_SUMMARY").is_none()
+            && std::env::var_os("NIB_SPIKE_SNAPSHOT").is_none()
+            && std::env::var_os("NIB_PHASE_SUMMARY").is_none()
+            && std::env::var_os("NIB_NO_SESSION").is_none();
+        if self.settings.auto_check_updates && interactive {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_UPDATE_STARTUP, 3_000, None);
+            }
+        }
+    }
+
+    fn toggle_auto_check_updates(&mut self) {
+        self.settings.auto_check_updates = !self.settings.auto_check_updates;
+        let _ = self.settings.save();
+        self.render();
+    }
+
+    fn trigger_update_action(&mut self) {
+        match self.update_state.clone() {
+            UpdateState::Checking | UpdateState::Downloading { .. } => {}
+            UpdateState::Available(_) => self.start_update_download(),
+            UpdateState::ReadyToInstall(prepared) => self.confirm_and_launch_update(&prepared),
+            _ => self.start_update_check(false),
+        }
+    }
+
+    fn start_update_check(&mut self, silent: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        if !silent {
+            self.update_state = UpdateState::Checking;
+            self.render();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("nib-updater".to_string())
+            .spawn(move || {
+                let outcome = updater::check_latest_release();
+                let _ = tx.send(UpdateEvent::Checked(outcome, silent));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        NIB_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    fn start_update_download(&mut self) {
+        let UpdateState::Available(release) = self.update_state.clone() else {
+            return;
+        };
+        self.update_state = UpdateState::Downloading {
+            version: release.version.clone(),
+            percent: 0,
+        };
+        self.render();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let hwnd_raw = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("nib-updater-dl".to_string())
+            .spawn(move || {
+                let progress_tx = tx.clone();
+                let result = updater::download_and_verify(&release, move |percent| {
+                    let _ = progress_tx.send(UpdateEvent::Progress(percent));
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut _)),
+                            NIB_UPDATE_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+                let _ = tx.send(UpdateEvent::Downloaded(result));
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut _)),
+                        NIB_UPDATE_EVENT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
+    fn poll_update_events(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.update_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => events.push(event),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.update_rx = None;
+        }
+        if events.is_empty() {
+            return;
+        }
+        let mut ready_to_prompt = None;
+        for event in events {
+            match event {
+                UpdateEvent::Checked(result, silent) => {
+                    self.update_rx = None;
+                    match result {
+                        Ok(updater::CheckOutcome::Available(release)) => {
+                            self.update_state = UpdateState::Available(release);
+                        }
+                        Ok(updater::CheckOutcome::UpToDate { latest }) => {
+                            if !silent {
+                                self.update_state = UpdateState::UpToDate(latest);
+                            }
+                        }
+                        Ok(updater::CheckOutcome::NoRelease) => {
+                            if !silent {
+                                self.update_state = UpdateState::NoRelease;
+                            }
+                        }
+                        Err(message) => {
+                            if !silent {
+                                self.update_state = UpdateState::Error(message);
+                            }
+                        }
+                    }
+                }
+                UpdateEvent::Progress(percent) => {
+                    if let UpdateState::Downloading { version, .. } = &self.update_state {
+                        self.update_state = UpdateState::Downloading {
+                            version: version.clone(),
+                            percent,
+                        };
+                    }
+                }
+                UpdateEvent::Downloaded(result) => {
+                    self.update_rx = None;
+                    match result {
+                        Ok(prepared) => {
+                            ready_to_prompt = Some(prepared.clone());
+                            self.update_state = UpdateState::ReadyToInstall(prepared);
+                        }
+                        Err(message) => {
+                            self.update_state = UpdateState::Error(message);
+                        }
+                    }
+                }
+            }
+        }
+        self.render();
+        if let Some(prepared) = ready_to_prompt {
+            self.confirm_and_launch_update(&prepared);
+        }
+    }
+
+    fn confirm_and_launch_update(&mut self, prepared: &updater::PreparedUpdate) {
+        let verify_note = if prepared.sha256_verified {
+            "SHA-256 校验已通过。"
+        } else {
+            "未附带 SHA256SUMS.txt，请确认来源可信。"
+        };
+        let mode_note = if prepared.portable {
+            "便携版将关闭 Nib、替换程序并保留 NibData 后自动重启。"
+        } else {
+            "安装版将关闭 Nib 并启动新版安装程序完成覆盖升级。"
+        };
+        let message = format!(
+            "Nib v{} 已下载就绪。\n{}\n{}\n\n现在退出并更新吗？",
+            prepared.version, verify_note, mode_note
+        );
+        let title_w = HSTRING::from("应用内更新");
+        let body_w = HSTRING::from(&message);
+        if unsafe { MessageBoxW(Some(self.hwnd), &body_w, &title_w, MB_YESNO) } != IDYES {
+            return;
+        }
+        if !self.confirm_all_discard() {
+            return;
+        }
+        self.save_session();
+        let _ = self.settings.save();
+        match updater::launch_prepared_update(prepared) {
+            Ok(()) => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            },
+            Err(error) => {
+                self.update_state = UpdateState::Error(error.clone());
+                self.render();
+                let err_title = HSTRING::from("更新失败");
+                let err_body = HSTRING::from(&error);
+                unsafe {
+                    MessageBoxW(
+                        Some(self.hwnd),
+                        &err_body,
+                        &err_title,
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
+        }
+    }
+
+    fn update_badge_text(&self) -> Option<String> {
+        match &self.update_state {
+            UpdateState::Available(release) => Some(format!("发现 v{}", release.version)),
+            UpdateState::Downloading { percent, .. } => Some(format!("下载更新 {percent}%")),
+            UpdateState::ReadyToInstall(prepared) => {
+                Some(format!("重启更新 v{}", prepared.version))
+            }
+            _ => None,
+        }
+    }
+
+    fn update_settings_view(&self) -> UpdateSettingsView {
+        let (status, action_label, action_primary, busy) = match &self.update_state {
+            UpdateState::Idle => (
+                "未检查更新".to_string(),
+                "检查更新".to_string(),
+                false,
+                false,
+            ),
+            UpdateState::Checking => (
+                "正在检查更新…".to_string(),
+                "检查中…".to_string(),
+                false,
+                true,
+            ),
+            UpdateState::NoRelease => (
+                "暂无已发布版本".to_string(),
+                "重新检查".to_string(),
+                false,
+                false,
+            ),
+            UpdateState::UpToDate(latest) => (
+                format!("已是最新 (v{latest})"),
+                "检查更新".to_string(),
+                false,
+                false,
+            ),
+            UpdateState::Available(release) => (
+                format!("发现新版本 v{}", release.version),
+                "下载更新".to_string(),
+                true,
+                false,
+            ),
+            UpdateState::Downloading { version, percent } => (
+                format!("正在下载 v{version} ({percent}%)"),
+                format!("{percent}%"),
+                false,
+                true,
+            ),
+            UpdateState::ReadyToInstall(prepared) => (
+                format!("v{} 已就绪", prepared.version),
+                "立即更新".to_string(),
+                true,
+                false,
+            ),
+            UpdateState::Error(error) => (error.clone(), "重试".to_string(), false, false),
+        };
+        UpdateSettingsView {
+            version: updater::CURRENT_VERSION.to_string(),
+            status,
+            auto_check: self.settings.auto_check_updates,
+            action_label,
+            action_primary,
+            busy,
         }
     }
 
@@ -1335,6 +1829,7 @@ impl App {
         self.composition_before = None;
         self.rebind_tsf_for_document();
         self.check_external_change();
+        self.refresh_tree();
         self.save_session();
         self.render();
     }
@@ -1349,6 +1844,38 @@ impl App {
             external_missing_ack: false,
         });
         self.activate_tab(self.tabs.len() - 1);
+    }
+
+    fn refresh_tree(&mut self) {
+        let filter = self.tree_filter.to_lowercase();
+        let mut rows = Vec::new();
+        collect_tree_rows(
+            &self.tree_root,
+            &self.tree_children,
+            &self.tree_expanded,
+            &filter,
+            0,
+            &mut rows,
+        );
+        self.tree_rows = rows;
+    }
+
+    fn ensure_tree_dir(&mut self, path: &Path) {
+        if !self.tree_children.contains_key(path) {
+            if let Some(entries) = read_tree_dir(path) {
+                self.tree_children.insert(path.to_path_buf(), entries);
+            }
+        }
+    }
+
+    fn set_tree_root(&mut self, root: PathBuf) {
+        self.tree_root = root;
+        self.tree_expanded.clear();
+        self.tree_children.clear();
+        if let Some(entries) = read_tree_dir(&self.tree_root) {
+            self.tree_children.insert(self.tree_root.clone(), entries);
+        }
+        self.refresh_tree();
     }
 
     fn cycle_tab(&mut self, delta: isize) {
@@ -1370,6 +1897,9 @@ impl App {
         }
         match Document::open(&path) {
             Ok(document) => {
+                if let Some(parent) = path.parent() {
+                    self.set_tree_root(parent.to_path_buf());
+                }
                 self.record_recent(&path);
                 self.add_document_tab(document);
             }
@@ -1671,6 +2201,10 @@ impl App {
             })
             .collect();
         self.model.hover_tab = self.hover_tab;
+        self.model.hover_tab_close = self.hover_tab_close;
+        self.model.title_hover = self.title_hover;
+        self.model.status_hover = self.status_hover;
+        self.model.update_badge = self.update_badge_text();
         self.model.bracket_match = self
             .document
             .bracket_pair()
@@ -1696,29 +2230,35 @@ impl App {
         self.model.document = Some(DocumentView {
             title: self.document.display_name(),
             lines,
+            total_lines: self.document.line_count(),
+            welcome: self.document.path().is_none()
+                && self.document.line_count() == 1
+                && self.document.line_text(0).is_empty(),
             cursor: (cursor.line, cursor.column),
             selection,
             composition,
             selection_len: self.document.selection_text().chars().count(),
-            status_right: format!(
-                "{}    {}    {}    {}{}",
-                self.syntax_language
-                    .map(LanguageId::label)
-                    .unwrap_or("Plain Text"),
-                self.document.encoding().label(),
-                self.document.line_ending().label(),
-                format_file_size(self.document.byte_len()),
+            status_items: {
+                let mut items = vec![
+                    self.syntax_language
+                        .map(LanguageId::label)
+                        .unwrap_or("Plain Text")
+                        .to_string(),
+                    self.document.encoding().label().to_string(),
+                    self.document.line_ending().label().to_string(),
+                    format_file_size(self.document.byte_len()),
+                ];
                 if self.document.is_read_only() {
-                    "    只读"
-                } else {
-                    ""
+                    items.push("只读".to_string());
                 }
-            ),
+                items
+            },
             find_query: if self.goto_mode {
                 format!("转到行 {}", self.goto_text)
             } else {
                 self.find_query.clone()
             },
+            find_query_focus: self.find_focus && self.find_field == FindField::Query,
             find_count: self.find_count.clone(),
             replace_text: self.replace_text.clone(),
             find_replace: self.find_replace_mode,
@@ -1737,6 +2277,25 @@ impl App {
         self.model.font_size = self.font_size;
         self.model.line_width = self.line_width;
         self.model.sidebar_width = self.sidebar_width;
+        self.model.sidebar_visible = self.sidebar_visible;
+        self.model.tree_filter = self.tree_filter.clone();
+        self.model.tree_filter_focus = self.tree_filter_focus;
+        self.model.scrollbar_hover = self.scrollbar_hover;
+        self.model.maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let active_path = self.document.path().map(Path::to_path_buf);
+        self.model.tree_entries = self
+            .tree_rows
+            .iter()
+            .map(|row| TreeEntryView {
+                name: row.name.clone(),
+                directory: row.directory,
+                depth: row.depth,
+                expanded: row.expanded,
+                active: active_path
+                    .as_deref()
+                    .is_some_and(|active| paths_equal(active, &row.path)),
+            })
+            .collect();
         if self.command_open {
             let actions = self.filtered_actions();
             if !actions.is_empty() {
@@ -1803,7 +2362,10 @@ impl App {
                     capturing: self.shortcut_capture == Some(action),
                 });
             }
-            self.model.settings_page = Some(SettingsView { rows });
+            self.model.settings_page = Some(SettingsView {
+                rows,
+                update: self.update_settings_view(),
+            });
         } else {
             self.model.settings_page = None;
         }
@@ -2072,26 +2634,34 @@ impl App {
         }
     }
 
-    fn render_edit(&mut self, before_lines: usize, before_top: usize, line: usize) {
+    fn render_edit(
+        &mut self,
+        before_lines: usize,
+        before_top: usize,
+        before_dirty: bool,
+        before_bracket: Option<((usize, usize), (usize, usize))>,
+        line: usize,
+    ) {
         let mut first = line.saturating_sub(1);
         let mut last = line + 1;
         if let Some((start, end)) = self.document.selection() {
             first = first.min(start.line).min(end.line);
             last = last.max(start.line).max(end.line);
         }
-        if let Some((start, end)) = self.model.bracket_match {
-            first = first.min(start.0).min(end.0);
-            last = last.max(start.0).max(end.0);
-        }
-        if self.document.line_count() == before_lines && self.model.top_line == before_top {
-            self.damage = Damage::Lines {
-                top: before_top,
-                first,
-                last,
-            };
-        } else {
-            self.damage = Damage::Full;
-        }
+        (first, last) = include_bracket_match(first, last, before_bracket);
+        (first, last) = include_bracket_match(first, last, self.model.bracket_match);
+        let overlay_open = self.model.find_open || self.command_open || self.settings_open;
+        self.damage = edit_damage(
+            before_top,
+            self.model.top_line,
+            before_dirty,
+            self.document.is_dirty(),
+            before_lines,
+            self.document.line_count(),
+            overlay_open,
+            first,
+            last,
+        );
         self.render();
     }
 
@@ -2180,6 +2750,7 @@ impl App {
             if let Err(error) = surface.end_draw() {
                 eprintln!("DC EndDraw: {error}");
                 self.dc_surface = None;
+                self.renderer.release_target_resources();
                 return;
             }
             self.flush_ms
@@ -2188,6 +2759,7 @@ impl App {
             if let Err(error) = surface.blit(self.hwnd) {
                 eprintln!("DC blit: {error}");
                 self.dc_surface = None;
+                self.renderer.release_target_resources();
                 return;
             }
             self.blit_ms
@@ -2218,6 +2790,7 @@ impl App {
             if let Err(error) = unsafe { target.EndDraw(None, None) } {
                 eprintln!("EndDraw: {error}");
                 self.target = None;
+                self.renderer.release_target_resources();
                 return;
             }
         }
@@ -2322,6 +2895,7 @@ impl App {
         if fits {
             guard.text.splice(local_start..local_end, inserted);
             guard.window_end = guard.window_start + guard.text.len();
+            guard.rebuild_window_lines();
             guard.selection = (anchor as i32, cursor as i32);
         }
         guard.revision += 1;
@@ -2396,6 +2970,8 @@ impl App {
     fn insert_text(&mut self, text: &str) {
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
+        let before_dirty = self.document.is_dirty();
+        let before_bracket = self.model.bracket_match;
         if let Some(state) = &self.state {
             tsf::log(state, "app_insert_text", &format!("{text:?}"));
         }
@@ -2413,12 +2989,20 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
-        self.render_edit(before_lines, before_top, self.document.cursor().line);
+        self.render_edit(
+            before_lines,
+            before_top,
+            before_dirty,
+            before_bracket,
+            self.document.cursor().line,
+        );
     }
 
     fn insert_newline_auto(&mut self) {
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
+        let before_dirty = self.document.is_dirty();
+        let before_bracket = self.model.bracket_match;
         if self.document.has_extra_cursors() {
             self.insert_text("\n");
             return;
@@ -2427,22 +3011,38 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
-        self.render_edit(before_lines, before_top, self.document.cursor().line);
+        self.render_edit(
+            before_lines,
+            before_top,
+            before_dirty,
+            before_bracket,
+            self.document.cursor().line,
+        );
     }
 
     fn dedent_line(&mut self) {
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
+        let before_dirty = self.document.is_dirty();
+        let before_bracket = self.model.bracket_match;
         if let Some(change) = self.document.dedent_line() {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
-        self.render_edit(before_lines, before_top, self.document.cursor().line);
+        self.render_edit(
+            before_lines,
+            before_top,
+            before_dirty,
+            before_bracket,
+            self.document.cursor().line,
+        );
     }
 
     fn backspace(&mut self) {
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
+        let before_dirty = self.document.is_dirty();
+        let before_bracket = self.model.bracket_match;
         if self.column_selection().is_some() {
             self.delete_column(true);
             return;
@@ -2465,7 +3065,13 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
-        self.render_edit(before_lines, before_top, self.document.cursor().line);
+        self.render_edit(
+            before_lines,
+            before_top,
+            before_dirty,
+            before_bracket,
+            self.document.cursor().line,
+        );
     }
 
     fn on_char(&mut self, code: u32) {
@@ -2488,6 +3094,12 @@ impl App {
             return;
         }
         if self.settings_open {
+            return;
+        }
+        if self.tree_filter_focus {
+            self.tree_filter.push(character);
+            self.refresh_tree();
+            self.render();
             return;
         }
         if self.model.find_open && self.find_focus {
@@ -2587,6 +3199,29 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        if control && !shift && !alt && key == 0x42 {
+            self.sidebar_visible = !self.sidebar_visible;
+            self.sidebar_dragging = false;
+            self.render();
+            return;
+        }
+        if self.tree_filter_focus {
+            match key {
+                0x1B => {
+                    self.tree_filter_focus = false;
+                    self.tree_filter.clear();
+                    self.refresh_tree();
+                }
+                0x08 => {
+                    self.tree_filter.pop();
+                    self.refresh_tree();
+                }
+                0x0D => self.tree_filter_focus = false,
+                _ => {}
+            }
+            self.render();
             return;
         }
         if let Some(action) = self.settings.action_for(key, control, shift, alt) {
@@ -3118,6 +3753,11 @@ impl App {
             }
         } else if id == TIMER_DISK {
             self.check_external_change();
+        } else if id == TIMER_UPDATE_STARTUP {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE_STARTUP);
+            }
+            self.start_update_check(true);
         } else if id == TIMER_SYNTAX {
             let changed = self.poll_syntax();
             self.maybe_request_syntax();
@@ -3172,16 +3812,32 @@ impl App {
                 && logical_y < layout.y + layout.height;
             if !inside {
                 self.close_settings();
-            } else if let Some(index) =
-                self.settings_hit_at(logical_x, logical_y, logical_width, logical_height)
-            {
-                self.settings_selected = index;
-                if index >= 3 && logical_x >= layout.x + layout.width - 300.0 {
-                    if let Some(action) = self.settings_row_action(index) {
-                        self.shortcut_capture = Some(action);
+            } else {
+                let (tx, ty, tw, th) = layout.update_toggle_rect();
+                let (bx, by, bw, bh) = layout.update_button_rect();
+                if logical_x >= tx && logical_x < tx + tw && logical_y >= ty && logical_y < ty + th
+                {
+                    self.toggle_auto_check_updates();
+                } else if logical_x >= bx
+                    && logical_x < bx + bw
+                    && logical_y >= by
+                    && logical_y < by + bh
+                {
+                    self.trigger_update_action();
+                } else if let Some(index) =
+                    self.settings_hit_at(logical_x, logical_y, logical_width, logical_height)
+                {
+                    self.settings_selected = index;
+                    if index < 3 {
+                        self.apply_settings_click(index, logical_x, layout);
                     }
+                    if index >= 3 && logical_x >= layout.x + layout.width - 300.0 {
+                        if let Some(action) = self.settings_row_action(index) {
+                            self.shortcut_capture = Some(action);
+                        }
+                    }
+                    self.render();
                 }
-                self.render();
             }
             return;
         }
@@ -3194,14 +3850,112 @@ impl App {
             return;
         }
         let status_top = logical_height - STATUS_HEIGHT;
+        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
+        if logical_y >= status_top {
+            if let Some(target) = self.renderer.status_target_at(
+                logical_width,
+                status_top,
+                STATUS_HEIGHT,
+                logical_x,
+                logical_y,
+                &self.model,
+            ) {
+                self.apply_status_target(target);
+            }
+            return;
+        }
+        if logical_x >= logical_width - 12.0 && logical_y >= editor_top {
+            if self.scrollbar_thumb_at(logical_y) {
+                self.scrollbar_dragging = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            } else {
+                self.scroll_at(logical_y, logical_height);
+            }
+            return;
+        }
+        if logical_x < ACTIVITY_WIDTH && logical_y > TITLE_HEIGHT {
+            if logical_y >= status_top - 48.0 {
+                self.open_settings();
+            } else if (44.0..76.0).contains(&logical_y) {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.render();
+            } else if (80.0..112.0).contains(&logical_y) {
+                self.open_find(false);
+            } else if (116.0..184.0).contains(&logical_y) {
+                self.open_command_palette();
+            }
+            return;
+        }
         if logical_y >= TITLE_HEIGHT
             && logical_y < status_top
             && (logical_x - (ACTIVITY_WIDTH + self.sidebar_width)).abs() <= SIDEBAR_DRAG_EDGE
+            && self.sidebar_visible
         {
             self.sidebar_dragging = true;
             unsafe {
                 SetCapture(self.hwnd);
             }
+            return;
+        }
+        if self.sidebar_visible
+            && logical_x >= ACTIVITY_WIDTH
+            && logical_x < ACTIVITY_WIDTH + self.sidebar_width
+            && logical_y >= TITLE_HEIGHT
+            && logical_y < status_top
+        {
+            let sidebar_right = ACTIVITY_WIDTH + self.sidebar_width;
+            if (render::SIDEBAR_FILTER_Y..render::SIDEBAR_FILTER_Y + render::SIDEBAR_FILTER_H)
+                .contains(&logical_y)
+                && logical_x >= ACTIVITY_WIDTH + 8.0
+                && logical_x < sidebar_right - 8.0
+            {
+                if logical_x > sidebar_right - 36.0 && !self.tree_filter.is_empty() {
+                    self.tree_filter.clear();
+                    self.refresh_tree();
+                }
+                self.tree_filter_focus = true;
+                self.blur_editor();
+                self.render();
+                return;
+            }
+            if (TITLE_HEIGHT..TITLE_HEIGHT + 32.0).contains(&logical_y) {
+                if logical_x >= sidebar_right - 34.0 {
+                    self.sidebar_visible = false;
+                    self.render();
+                    return;
+                }
+                if logical_x >= sidebar_right - 60.0 {
+                    self.tree_children.clear();
+                    self.ensure_tree_dir(&self.tree_root.clone());
+                    self.refresh_tree();
+                    self.render();
+                    return;
+                }
+                if logical_x >= sidebar_right - 86.0 {
+                    self.new_document();
+                    return;
+                }
+            }
+            if logical_y >= render::SIDEBAR_TREE_Y {
+                let index = ((logical_y - render::SIDEBAR_TREE_Y) / render::SIDEBAR_ROW_H) as usize;
+                if let Some(row) = self.tree_rows.get(index).cloned() {
+                    if row.directory {
+                        self.ensure_tree_dir(&row.path);
+                        if !self.tree_expanded.remove(&row.path) {
+                            self.tree_expanded.insert(row.path.clone());
+                        }
+                        self.refresh_tree();
+                        self.render();
+                    } else {
+                        self.open_path_in_tab(row.path);
+                    }
+                    return;
+                }
+            }
+            self.tree_filter_focus = false;
+            self.render();
             return;
         }
         if let Some(index) = self.recent_hit_at(logical_x, logical_y) {
@@ -3239,33 +3993,43 @@ impl App {
             self.render();
             return;
         }
-        if logical_x < ACTIVITY_WIDTH
-            && logical_y > TITLE_HEIGHT
-            && logical_y >= self.target_size.1 as f32 / self.scale - STATUS_HEIGHT - 48.0
-            && logical_y < self.target_size.1 as f32 / self.scale - STATUS_HEIGHT
-        {
-            self.open_settings();
-            return;
-        }
         if logical_y > TITLE_HEIGHT {
             return;
         }
-        if logical_x >= logical_width - 160.0 && logical_x < logical_width - 132.0 {
-            self.open_find(false);
-            return;
+        if let Some(action) =
+            render::title_action_at(logical_width, TITLE_HEIGHT, logical_x, logical_y)
+        {
+            match action {
+                render::TitleAction::Settings => self.open_settings(),
+                render::TitleAction::Theme => self.toggle_theme(),
+                render::TitleAction::Search => self.open_find(false),
+                render::TitleAction::Minimize => unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                },
+                render::TitleAction::Maximize => {
+                    let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+                    unsafe {
+                        let _ =
+                            ShowWindow(self.hwnd, if maximized { SW_RESTORE } else { SW_MAXIMIZE });
+                    }
+                    self.render();
+                }
+                render::TitleAction::Close => self.request_close(),
+            }
         }
-        if logical_x >= logical_width - 36.0 {
-            self.request_close();
-        } else if logical_x >= logical_width - 60.0 {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+    }
+
+    fn apply_status_target(&mut self, target: render::StatusTarget) {
+        match target {
+            render::StatusTarget::Position => self.open_goto(),
+            render::StatusTarget::Selection => {
+                self.focus_editor();
+                self.render();
             }
-        } else if logical_x >= logical_width - 88.0 {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            }
-        } else if (logical_width - 132.0..logical_width - 104.0).contains(&logical_x) {
-            self.open_settings();
+            render::StatusTarget::Update => self.trigger_update_action(),
+            render::StatusTarget::Info(_) => self.open_command_palette(),
+            render::StatusTarget::Settings => self.open_settings(),
+            render::StatusTarget::Theme => self.toggle_theme(),
         }
     }
 
@@ -3278,12 +4042,58 @@ impl App {
         let logical_x = point.x as f32 / self.scale;
         let logical_y = point.y as f32 / self.scale;
         let status_top = self.target_size.1 as f32 / self.scale - STATUS_HEIGHT;
-        logical_y >= TITLE_HEIGHT
+        self.sidebar_visible
+            && logical_y >= TITLE_HEIGHT
             && logical_y < status_top
             && (logical_x - (ACTIVITY_WIDTH + self.sidebar_width)).abs() <= SIDEBAR_DRAG_EDGE
     }
 
+    fn scrollbar_metrics(&self) -> Option<(f32, f32, f32, f32, f32)> {
+        let height = self.target_size.1 as f32 / self.scale;
+        let total = self.document.line_count();
+        let visible = self.visible_rows();
+        if total <= visible {
+            return None;
+        }
+        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
+        let status_top = height - STATUS_HEIGHT;
+        let track_top = editor_top + 6.0;
+        let track_height = (status_top - 6.0 - track_top).max(1.0);
+        let thumb_height = (track_height * visible as f32 / total as f32)
+            .max(28.0)
+            .min(track_height);
+        let max_scroll = total.saturating_sub(visible) as f32;
+        let top = self.model.top_line.min(max_scroll as usize) as f32;
+        let thumb_top = track_top + (track_height - thumb_height) * (top / max_scroll.max(1.0));
+        Some((thumb_top, thumb_height, track_top, track_height, max_scroll))
+    }
+
+    fn scrollbar_thumb_at(&self, y: f32) -> bool {
+        self.scrollbar_metrics()
+            .is_some_and(|(thumb_top, thumb_height, _, _, _)| {
+                y >= thumb_top && y < thumb_top + thumb_height
+            })
+    }
+
+    fn scroll_at(&mut self, y: f32, _height: f32) {
+        let Some((_, thumb_height, track_top, track_height, max_scroll)) = self.scrollbar_metrics()
+        else {
+            return;
+        };
+        let travel = (track_height - thumb_height).max(1.0);
+        let fraction = ((y - track_top - thumb_height / 2.0) / travel).clamp(0.0, 1.0);
+        let line = (fraction * max_scroll).round() as usize;
+        self.document.goto_line(line);
+        self.sync_tsf_from_document();
+        self.render();
+    }
+
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if self.scrollbar_dragging {
+            let height = self.target_size.1 as f32 / self.scale;
+            self.scroll_at(y as f32 / self.scale, height);
+            return;
+        }
         if self.sidebar_dragging {
             let logical_x = x as f32 / self.scale;
             self.sidebar_width =
@@ -3305,20 +4115,62 @@ impl App {
             }
             return;
         }
-        let hovered = self
-            .tab_hit_at(x as f32 / self.scale, y as f32 / self.scale)
-            .and_then(|hit| match hit {
-                TabHit::Tab(index) | TabHit::Close(index) => Some(index),
-                TabHit::Plus => None,
-            });
-        if hovered != self.hover_tab {
+        let logical_x = x as f32 / self.scale;
+        let logical_y = y as f32 / self.scale;
+        let width = self.target_size.0 as f32 / self.scale;
+        let height = self.target_size.1 as f32 / self.scale;
+        let overlay = self.command_open || self.settings_open;
+        let title_hover = if overlay {
+            None
+        } else {
+            render::title_action_at(width, TITLE_HEIGHT, logical_x, logical_y)
+        };
+        let status_hover = if overlay {
+            None
+        } else {
+            self.renderer.status_target_at(
+                width,
+                height - STATUS_HEIGHT,
+                STATUS_HEIGHT,
+                logical_x,
+                logical_y,
+                &self.model,
+            )
+        };
+        let scrollbar_hover = logical_x >= width - 12.0
+            && logical_y >= TITLE_HEIGHT + TABBAR_HEIGHT
+            && logical_y < height - STATUS_HEIGHT;
+        let (hovered, hovered_close) = match self.tab_hit_at(logical_x, logical_y) {
+            Some(TabHit::Tab(index)) => (Some(index), false),
+            Some(TabHit::Close(index)) => (Some(index), true),
+            Some(TabHit::Plus) | None => (None, false),
+        };
+        if scrollbar_hover != self.scrollbar_hover
+            || hovered != self.hover_tab
+            || hovered_close != self.hover_tab_close
+            || title_hover != self.title_hover
+            || status_hover != self.status_hover
+        {
+            self.scrollbar_hover = scrollbar_hover;
             self.hover_tab = hovered;
+            self.hover_tab_close = hovered_close;
+            self.title_hover = title_hover;
+            self.status_hover = status_hover;
+            self.damage = Damage::Full;
             self.render();
         }
     }
 
     fn finish_mouse_selection(&mut self) {
         self.mouse_selecting = false;
+        if self.scrollbar_dragging {
+            self.scrollbar_dragging = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render();
+            return;
+        }
         if self.sidebar_dragging {
             self.sidebar_dragging = false;
             unsafe {
@@ -3361,9 +4213,10 @@ impl App {
         let tab_w = render::tab_width(logical_width - editor_x - 44.0, self.tabs.len());
         let gap = 4.0;
         let mut tab_x = editor_x + 4.0;
+        let mut rendered = 0usize;
         for index in 0..self.tabs.len() {
-            if tab_x + tab_w > logical_width - 28.0 {
-                return None;
+            if tab_x + tab_w > logical_width - 104.0 {
+                break;
             }
             if x >= tab_x && x < tab_x + tab_w {
                 if x >= tab_x + tab_w - 20.0 {
@@ -3372,6 +4225,13 @@ impl App {
                 return Some(TabHit::Tab(index));
             }
             tab_x += tab_w + gap;
+            rendered += 1;
+        }
+        if rendered < self.tabs.len() {
+            if x >= logical_width - 108.0 && x < logical_width - 84.0 {
+                return Some(TabHit::Plus);
+            }
+            return None;
         }
         if x >= tab_x && x < tab_x + 24.0 {
             return Some(TabHit::Plus);
@@ -3580,8 +4440,63 @@ impl App {
         {
             return None;
         }
-        let row = ((y - layout.y - layout.header_height) / layout.row_height) as usize;
-        (row < 3 + settings::ACTION_COUNT).then_some(row)
+        if (layout.theme_top..layout.theme_top + layout.row_height).contains(&y) {
+            return Some(0);
+        }
+        if (layout.font_top..layout.font_top + layout.row_height).contains(&y) {
+            return Some(1);
+        }
+        if (layout.line_top..layout.line_top + layout.row_height).contains(&y) {
+            return Some(2);
+        }
+        if y < layout.shortcut_top {
+            return None;
+        }
+        let row = ((y - layout.shortcut_top) / layout.shortcut_row_height) as usize;
+        let column = if x < layout.x + 24.0 + layout.column_width {
+            0
+        } else {
+            1
+        };
+        let index = 3 + row * 2 + column;
+        (index < 3 + settings::ACTION_COUNT).then_some(index)
+    }
+
+    fn apply_settings_click(&mut self, index: usize, x: f32, layout: render::SettingsLayout) {
+        let (count, width) = match index {
+            0 => (2, 72.0),
+            1 => (5, 30.0),
+            _ => (5, 46.0),
+        };
+        let total = count as f32 * width + (count - 1) as f32 * 4.0;
+        let start = layout.x + layout.width - 12.0 - total;
+        if x < start {
+            return;
+        }
+        let slot = (((x - start) / (width + 4.0)).floor() as usize).min(count - 1);
+        match index {
+            0 => {
+                let dark = slot == 1;
+                if self.settings.dark != dark {
+                    self.toggle_theme();
+                }
+            }
+            1 => {
+                self.settings.font_size = FONT_PRESETS[slot];
+                self.font_size = self.settings.font_size;
+                let (line_height, advance) = render::editor_metrics(self.font_size);
+                self.line_height = line_height;
+                self.mono_advance = advance;
+                let _ = self.settings.save();
+                self.render();
+            }
+            _ => {
+                self.settings.line_width = LINE_WIDTH_PRESETS[slot];
+                self.line_width = self.settings.line_width;
+                let _ = self.settings.save();
+                self.render();
+            }
+        }
     }
 
     fn apply_find_hit(&mut self, hit: FindHit) {
@@ -3620,6 +4535,9 @@ impl App {
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
+        if self.settings_open || self.command_open {
+            return;
+        }
         let steps = (delta as i32 / 120) * 3;
         if steps == 0 {
             return;
@@ -4011,12 +4929,14 @@ unsafe extern "system" fn wndproc(
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             app.target = None;
+            app.renderer.release_target_resources();
             app.render();
             LRESULT(0)
         }
         WM_DPICHANGED => {
             app.target = None;
             app.dc_surface = None;
+            app.renderer.release_target_resources();
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -4044,11 +4964,9 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if (wparam.0 as u32 & MK_LBUTTON.0) != 0 {
-                let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                app.on_mouse_move(x, y);
-            }
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.on_mouse_move(x, y);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -4103,6 +5021,10 @@ unsafe extern "system" fn wndproc(
             app.render();
             LRESULT(0)
         }
+        NIB_UPDATE_EVENT => {
+            app.poll_update_events();
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut _);
             let paths = dropped_paths(hdrop);
@@ -4123,6 +5045,7 @@ unsafe extern "system" fn wndproc(
                 let _ = KillTimer(Some(hwnd), TIMER_IME);
                 let _ = KillTimer(Some(hwnd), TIMER_DISK);
                 let _ = KillTimer(Some(hwnd), TIMER_SYNTAX);
+                let _ = KillTimer(Some(hwnd), TIMER_UPDATE_STARTUP);
                 PostQuitMessage(0);
             }
             LRESULT(0)
@@ -4135,13 +5058,15 @@ fn register_window_class() -> Result<(HSTRING, HINSTANCE), Box<dyn Error>> {
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None)?.into() };
     let class = HSTRING::from("NibEditorWindow");
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW)? };
+    let icon = unsafe { LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1))) }
+        .unwrap_or_default();
     let window_class = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
         cbClsExtra: 0,
         cbWndExtra: 0,
         hInstance: instance,
-        hIcon: Default::default(),
+        hIcon: icon,
         hCursor: cursor,
         hbrBackground: Default::default(),
         lpszMenuName: PCWSTR::null(),
@@ -4286,6 +5211,7 @@ fn run_app(
     unsafe { (*pointer).mark_phase("after_focus") };
     unsafe { (*pointer).mark_phase("before_tsf") };
     unsafe { (*pointer).start_tsf() };
+    unsafe { (*pointer).schedule_startup_update_check() };
 
     let mut message = MSG::default();
     'main: loop {
@@ -4413,6 +5339,7 @@ fn capture_frame(
         )?
     };
     let previous = unsafe { SelectObject(memory, HGDIOBJ(bitmap.0)) };
+    renderer.release_target_resources();
     let target = renderer.create_dc_target(factory, scale)?;
     let bounds = render::bind_rect(width, height);
     unsafe {
@@ -4436,6 +5363,7 @@ fn capture_frame(
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
     }
+    renderer.release_target_resources();
     save_result
 }
 
@@ -4450,13 +5378,496 @@ fn save_png(path: &Path, width: u32, height: u32, pixels: &[u32]) -> Result<(), 
     let mut writer = encoder.write_header()?;
     let mut rgba = Vec::with_capacity(pixels.len() * 4);
     for pixel in pixels {
-        rgba.push((pixel & 0xFF) as u8);
-        rgba.push(((pixel >> 8) & 0xFF) as u8);
         rgba.push(((pixel >> 16) & 0xFF) as u8);
+        rgba.push(((pixel >> 8) & 0xFF) as u8);
+        rgba.push((pixel & 0xFF) as u8);
         rgba.push(0xFF);
     }
     writer.write_image_data(&rgba)?;
     Ok(())
+}
+
+const CAPTURE_CODE: &[&str] = &[
+    "use std::sync::Arc;",
+    "",
+    "use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;",
+    "",
+    "use crate::tokens::Tokens;",
+    "",
+    "/// Draws the viewport without allocating per frame.",
+    "pub struct Viewport {",
+    "    pub generation: u64,",
+    "    lines: Vec<Arc<str>>,",
+    "    syntax: Vec<Vec<StyleSpan>>,",
+    "}",
+    "",
+    "impl Viewport {",
+    "    pub fn new(lines: Vec<Arc<str>>) -> Self {",
+    "        Self {",
+    "            generation: 1,",
+    "            lines,",
+    "            syntax: Vec::new(),",
+    "        }",
+    "    }",
+    "",
+    "    pub fn draw(&mut self, target: &ID2D1RenderTarget) -> Result<(), Error> {",
+    "        if self.lines.is_empty() {",
+    "            return Ok(());",
+    "        }",
+    "",
+    "        for (index, line) in self.lines.iter().enumerate() {",
+    "            let y = index as f32 * 22.0;",
+    "            self.draw_line(target, y, line)?;",
+    "        }",
+    "",
+    "        self.draw_scrollbar(target)?;",
+    "        Ok(())",
+    "    }",
+    "",
+    "    fn draw_line(&self, target: &ID2D1RenderTarget, y: f32, line: &str) {",
+    "        let tokens = Tokens::load();",
+    "        let inset = tokens.px(\"space-4\");",
+    "        let baseline = y + inset;",
+    "        self.paint_text(target, line, baseline);",
+    "    }",
+    "}",
+    "",
+    "#[cfg(test)]",
+    "mod tests {",
+    "    use super::Viewport;",
+    "",
+    "    #[test]",
+    "    fn keeps_empty_viewport_stable() {",
+    "        let mut viewport = Viewport::new(Vec::new());",
+    "        assert!(viewport.lines.is_empty());",
+    "    }",
+    "}",
+];
+
+fn capture_line_spans(line: &str) -> Vec<StyleSpan> {
+    let chars: Vec<char> = line.chars().collect();
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") {
+        return vec![StyleSpan {
+            start: 0,
+            end: chars.len(),
+            style: Style::Comment,
+        }];
+    }
+    let mut spans = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == '"' {
+            let start = index;
+            index += 1;
+            while index < chars.len() {
+                if chars[index] == '\\' {
+                    index = (index + 2).min(chars.len());
+                } else if chars[index] == '"' {
+                    index += 1;
+                    break;
+                } else {
+                    index += 1;
+                }
+            }
+            spans.push(StyleSpan {
+                start,
+                end: index,
+                style: Style::String,
+            });
+            continue;
+        }
+        if chars[index].is_ascii_digit() {
+            let start = index;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || chars[index] == '_'
+                    || chars[index] == '.')
+            {
+                index += 1;
+            }
+            spans.push(StyleSpan {
+                start,
+                end: index,
+                style: Style::Number,
+            });
+            continue;
+        }
+        if chars[index].is_alphabetic() || chars[index] == '_' {
+            let start = index;
+            while index < chars.len() && (chars[index].is_alphanumeric() || chars[index] == '_') {
+                index += 1;
+            }
+            let token: String = chars[start..index].iter().collect();
+            let previous = start.checked_sub(1).and_then(|slot| chars.get(slot));
+            let next = chars[index..]
+                .iter()
+                .copied()
+                .find(|character| !character.is_whitespace());
+            let style = if matches!(
+                token.as_str(),
+                "use"
+                    | "pub"
+                    | "struct"
+                    | "impl"
+                    | "fn"
+                    | "let"
+                    | "mut"
+                    | "if"
+                    | "else"
+                    | "for"
+                    | "in"
+                    | "return"
+                    | "as"
+                    | "mod"
+                    | "crate"
+                    | "self"
+                    | "super"
+                    | "where"
+                    | "enum"
+                    | "match"
+                    | "loop"
+                    | "while"
+                    | "const"
+                    | "static"
+                    | "trait"
+                    | "type"
+                    | "unsafe"
+                    | "async"
+                    | "await"
+                    | "move"
+                    | "ref"
+            ) {
+                Style::Keyword
+            } else if matches!(
+                token.as_str(),
+                "true" | "false" | "None" | "Some" | "Ok" | "Err"
+            ) {
+                Style::Constant
+            } else if token.chars().next().is_some_and(char::is_uppercase) {
+                Style::Type
+            } else if previous == Some(&'.') {
+                Style::Property
+            } else if next == Some('(') {
+                Style::Function
+            } else {
+                continue;
+            };
+            spans.push(StyleSpan {
+                start,
+                end: index,
+                style,
+            });
+            continue;
+        }
+        index += 1;
+    }
+    spans
+}
+
+fn capture_syntax(lines: &[String]) -> Vec<Vec<StyleSpan>> {
+    lines.iter().map(|line| capture_line_spans(line)).collect()
+}
+
+fn capture_tree_entries(nested: bool) -> Vec<TreeEntryView> {
+    let root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let Some(entries) = read_tree_dir(&root) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for entry in entries
+        .into_iter()
+        .filter(|entry| !matches!(entry.name.as_str(), "target" | "dist"))
+        .take(12)
+    {
+        rows.push(TreeEntryView {
+            name: entry.name.clone(),
+            directory: entry.directory,
+            depth: 0,
+            expanded: nested && entry.directory && entry.name == "crates",
+            active: false,
+        });
+        if !nested || entry.name != "crates" || !entry.directory {
+            continue;
+        }
+        let Some(children) = read_tree_dir(&entry.path) else {
+            continue;
+        };
+        for child in children {
+            rows.push(TreeEntryView {
+                name: child.name.clone(),
+                directory: child.directory,
+                depth: 1,
+                expanded: child.directory && child.name == "nib-app",
+                active: false,
+            });
+            if child.name != "nib-app" || !child.directory {
+                continue;
+            }
+            let Some(package_entries) = read_tree_dir(&child.path) else {
+                continue;
+            };
+            for package_entry in package_entries {
+                rows.push(TreeEntryView {
+                    name: package_entry.name.clone(),
+                    directory: package_entry.directory,
+                    depth: 2,
+                    expanded: package_entry.directory && package_entry.name == "src",
+                    active: false,
+                });
+                if package_entry.name != "src" || !package_entry.directory {
+                    continue;
+                }
+                let Some(source_entries) = read_tree_dir(&package_entry.path) else {
+                    continue;
+                };
+                for source in source_entries {
+                    rows.push(TreeEntryView {
+                        name: source.name.clone(),
+                        directory: source.directory,
+                        depth: 3,
+                        expanded: false,
+                        active: source.name == "render.rs",
+                    });
+                }
+            }
+        }
+    }
+    rows.truncate(32);
+    rows
+}
+
+fn capture_document(scene: CaptureScene, top_line: usize) -> DocumentView {
+    if scene == CaptureScene::Welcome {
+        return DocumentView {
+            title: "未命名".to_string(),
+            lines: vec![String::new()],
+            total_lines: 1,
+            welcome: true,
+            cursor: (0, 0),
+            selection: None,
+            composition: None,
+            selection_len: 0,
+            status_items: vec![
+                "Plain Text".to_string(),
+                "UTF-8".to_string(),
+                "LF".to_string(),
+                "0 B".to_string(),
+            ],
+            find_query: String::new(),
+            find_query_focus: false,
+            find_count: "0/0".to_string(),
+            replace_text: String::new(),
+            find_replace: false,
+            find_case: false,
+            find_word: false,
+            find_regex: false,
+            find_replace_focus: false,
+            extra_cursors: Vec::new(),
+            syntax: vec![Vec::new()],
+        };
+    }
+    let all: Vec<String> = CAPTURE_CODE.iter().map(|line| line.to_string()).collect();
+    let visible_rows = 30usize;
+    let lines: Vec<String> = all
+        .iter()
+        .skip(top_line)
+        .take(visible_rows)
+        .cloned()
+        .collect();
+    let syntax = capture_syntax(&lines);
+    let cursor_line = 21usize.max(top_line);
+    let cursor_column = 12;
+    let mut selection = None;
+    let mut selection_len = 0;
+    if top_line <= 28 {
+        let selected = "self.draw_line(target, y, line)?;";
+        let start = all.get(28).and_then(|line| line.find(selected));
+        if let Some(start) = start {
+            let start = all[28][..start].chars().count();
+            let end = start + selected.chars().count();
+            selection = Some(((28, start), (28, end)));
+            selection_len = selected.chars().count();
+        }
+    }
+    DocumentView {
+        title: "render.rs".to_string(),
+        lines,
+        total_lines: all.len(),
+        welcome: false,
+        cursor: (cursor_line, cursor_column),
+        selection,
+        composition: None,
+        selection_len,
+        status_items: vec![
+            "Rust".to_string(),
+            "UTF-8".to_string(),
+            "LF".to_string(),
+            format!(
+                "{:.1} KB",
+                CAPTURE_CODE
+                    .iter()
+                    .map(|line| line.len() + 1)
+                    .sum::<usize>() as f32
+                    / 1024.0
+            ),
+        ],
+        find_query: if scene == CaptureScene::Multitab {
+            "draw".to_string()
+        } else {
+            String::new()
+        },
+        find_query_focus: scene == CaptureScene::Multitab,
+        find_count: if scene == CaptureScene::Multitab {
+            "4/12".to_string()
+        } else {
+            "0/0".to_string()
+        },
+        replace_text: if scene == CaptureScene::Multitab {
+            "paint".to_string()
+        } else {
+            String::new()
+        },
+        find_replace: scene == CaptureScene::Multitab,
+        find_case: false,
+        find_word: scene == CaptureScene::Multitab,
+        find_regex: false,
+        find_replace_focus: false,
+        extra_cursors: Vec::new(),
+        syntax,
+    }
+}
+
+fn capture_tabs(active: usize) -> Vec<TabView> {
+    [
+        ("main.rs", false),
+        ("render.rs", true),
+        ("document.rs", false),
+        ("tsf.rs", false),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (title, dirty))| TabView {
+        title: title.to_string(),
+        dirty,
+        active: index == active,
+    })
+    .collect()
+}
+
+fn capture_model(params: &Params) -> Model {
+    let top_line = match params.scene {
+        CaptureScene::Welcome => 0,
+        CaptureScene::Tree => 8,
+        CaptureScene::Multitab => 6,
+        _ => 6,
+    };
+    let active_line = if params.scene == CaptureScene::Welcome {
+        Some(0)
+    } else {
+        Some(21)
+    };
+    let active_text = if params.scene == CaptureScene::Welcome {
+        String::new()
+    } else {
+        CAPTURE_CODE[21].to_string()
+    };
+    let document = Some(capture_document(params.scene, top_line));
+    let tabs = if params.scene == CaptureScene::Welcome {
+        vec![TabView {
+            title: "未命名".to_string(),
+            dirty: false,
+            active: true,
+        }]
+    } else {
+        capture_tabs(1)
+    };
+    let command_palette = (params.scene == CaptureScene::Palette).then(|| CommandPaletteView {
+        query: "文件".to_string(),
+        items: [
+            ("打开文件…", "Ctrl+O"),
+            ("保存文件", "Ctrl+S"),
+            ("查找文件", "Ctrl+P"),
+            ("切换主题", "Ctrl+Alt+T"),
+            ("命令面板", "Ctrl+Shift+P"),
+            ("设置", "Ctrl+,"),
+        ]
+        .into_iter()
+        .map(|(label, shortcut)| CommandItemView {
+            label: label.to_string(),
+            shortcut: shortcut.to_string(),
+        })
+        .collect(),
+        selected: 0,
+    });
+    let settings_page = (params.scene == CaptureScene::Settings).then(|| SettingsView {
+        rows: [
+            ("主题", if params.dark { "暗色" } else { "浅色" }),
+            ("字号", "13 px"),
+            ("行宽参考线", "100 列"),
+            ("打开文件", "Ctrl+O"),
+            ("保存文件", "Ctrl+S"),
+            ("查找", "Ctrl+F"),
+            ("替换", "Ctrl+H"),
+            ("命令面板", "Ctrl+Shift+P"),
+            ("设置", "Ctrl+,"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (label, value))| SettingsRowView {
+            label: label.to_string(),
+            value: value.to_string(),
+            selected: index == 1,
+            capturing: index == 7,
+        })
+        .collect(),
+        update: UpdateSettingsView {
+            version: updater::CURRENT_VERSION.to_string(),
+            status: "已是最新 (v0.1.0)".to_string(),
+            auto_check: true,
+            action_label: "检查更新".to_string(),
+            action_primary: false,
+            busy: false,
+        },
+    });
+    Model {
+        mode: Mode::Shell,
+        dark: params.dark,
+        top_line,
+        active_line,
+        active_text,
+        composition: None,
+        preedit: String::new(),
+        find_open: params.scene == CaptureScene::Multitab,
+        document,
+        tabs,
+        hover_tab: None,
+        hover_tab_close: false,
+        title_hover: None,
+        status_hover: None,
+        update_badge: None,
+        recent_files: ["render.rs", "document.rs", "README.md"]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        bracket_match: if params.scene == CaptureScene::Welcome {
+            None
+        } else {
+            Some(((26, 8), (35, 5)))
+        },
+        column_selection: None,
+        font_size: 13.0,
+        line_width: 100,
+        sidebar_width: SIDEBAR_WIDTH,
+        sidebar_visible: true,
+        tree_entries: capture_tree_entries(params.scene == CaptureScene::Tree),
+        tree_filter: String::new(),
+        tree_filter_focus: false,
+        scrollbar_hover: params.scene == CaptureScene::Tree,
+        maximized: false,
+        command_palette,
+        settings_page,
+    }
 }
 
 fn run_capture(params: &Params) -> Result<(), Box<dyn Error>> {
@@ -4468,27 +5879,7 @@ fn run_capture(params: &Params) -> Result<(), Box<dyn Error>> {
     let height = (720.0 * scale).round() as u32;
     let factory = render::factory().map_err(std::io::Error::other)?;
     let mut renderer = Renderer::new().map_err(std::io::Error::other)?;
-    let model = Model {
-        mode: Mode::Shell,
-        dark: params.dark,
-        top_line: 0,
-        active_line: Some(7),
-        active_text: "    let mut app = App::new();".to_string(),
-        composition: None,
-        preedit: String::new(),
-        find_open: true,
-        document: None,
-        tabs: Vec::new(),
-        hover_tab: None,
-        recent_files: Vec::new(),
-        bracket_match: None,
-        column_selection: None,
-        font_size: 13.0,
-        line_width: 100,
-        sidebar_width: SIDEBAR_WIDTH,
-        command_palette: None,
-        settings_page: None,
-    };
+    let model = capture_model(params);
     capture_frame(
         &factory,
         &mut renderer,
@@ -4559,12 +5950,70 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::ime_commit_required;
+    use super::{edit_damage, ime_commit_required, include_bracket_match, save_png, Damage};
+    use std::io::BufReader;
 
     #[test]
     fn ime_commit_only_runs_with_active_composition() {
         assert!(!ime_commit_required(None));
         assert!(ime_commit_required(Some((0, 0))));
         assert!(ime_commit_required(Some((3, 5))));
+    }
+
+    #[test]
+    fn save_png_writes_bgra_pixels_as_rgba() {
+        let path = std::env::temp_dir().join(format!(
+            "nib-png-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        save_png(&path, 2, 1, &[0xFFFF0000, 0xFF0000FF]).unwrap();
+        let decoder = png::Decoder::new(BufReader::new(std::fs::File::open(&path).unwrap()));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut buffer).unwrap();
+        assert_eq!(
+            &buffer[..frame.buffer_size()],
+            &[255, 0, 0, 255, 0, 0, 255, 255]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn edit_damage_forces_full_frame_for_overlays_and_dirty_changes() {
+        let lines = Damage::Lines {
+            top: 4,
+            first: 3,
+            last: 5,
+        };
+        assert_eq!(edit_damage(4, 4, false, false, 20, 20, false, 3, 5), lines);
+        assert_eq!(
+            edit_damage(4, 4, false, false, 20, 20, true, 3, 5),
+            Damage::Full
+        );
+        assert_eq!(
+            edit_damage(4, 4, false, true, 20, 20, false, 3, 5),
+            Damage::Full
+        );
+        assert_eq!(
+            edit_damage(4, 4, true, true, 20, 21, false, 3, 5),
+            Damage::Full
+        );
+        assert_eq!(
+            edit_damage(4, 3, false, false, 20, 20, false, 3, 5),
+            Damage::Full
+        );
+    }
+
+    #[test]
+    fn edit_damage_keeps_old_and_new_bracket_lines() {
+        let old = Some(((2, 0), (12, 0)));
+        let new = Some(((8, 0), (18, 0)));
+        let (first, last) = include_bracket_match(7, 7, old);
+        let (first, last) = include_bracket_match(first, last, new);
+        assert_eq!((first, last), (2, 18));
     }
 }

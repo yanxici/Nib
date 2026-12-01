@@ -1,0 +1,10 @@
+after_insert=abc\nhello\ndef\n
+after_undo=abc\n\ndef\n
+after_redo=abc\nhello\ndef\n
+after_paste=abc\nhello\ndef\nabc\nhello\ndef\n
+after_paste_undo=abc\nhello\ndef\n
+snapshot=D:\Nib\target\m1-smoke\m1-light.png exists=True
+--- log tail ---
+1796116665469 +8417.176ms app_wm_char code=0xD
+1796116665739 +8687.148ms app_keydown vk=0x1B
+1796116665740 +8688.467ms tsf_keydown eaten=false

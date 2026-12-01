@@ -1,62 +1,62 @@
 {
-  "generated_at": "2026-12-01T13:59:52.9227194+08:00",
+  "generated_at": "2026-12-01T17:14:30.1911815+08:00",
   "executable": {
     "path": "D:\\Nib\\target\\release\\nib-app.exe",
-    "bytes": 11411456,
-    "sha256": "D33A47F5D07301A5842C4BD6E072E25E7ECC02B417895240E8565613007539FA"
+    "bytes": 11493376,
+    "sha256": "2D011DB546AAB01FD3B611368CA3A3CC9D6FDC38A1E7B36AC9CA49E4FE2C6D45"
   },
   "empty": {
     "name": "m4-empty-final",
-    "startup_ms": 163.774,
-    "private_mb": 50.82,
-    "ws_mb": 90.02,
-    "external_sample_private_p50_mb": 50.82,
-    "external_sample_ws_p50_mb": 90.01,
-    "external_peak_private_mb": 50.83,
-    "external_peak_ws_mb": 90.02,
+    "startup_ms": 187.111,
+    "private_mb": 50.92,
+    "ws_mb": 89.54,
+    "external_sample_private_p50_mb": 50.92,
+    "external_sample_ws_p50_mb": 89.53,
+    "external_peak_private_mb": 50.92,
+    "external_peak_ws_mb": 89.54,
     "memory": [
       {
         "name": "render_target",
-        "private_mb": 11.23,
-        "ws_mb": 27.54
+        "private_mb": 11.26,
+        "ws_mb": 28.12
       },
       {
         "name": "first_frame",
-        "private_mb": 17.35,
-        "ws_mb": 42.96
+        "private_mb": 17.33,
+        "ws_mb": 42.89
       },
       {
         "name": "idle",
-        "private_mb": 50.82,
-        "ws_mb": 90.02
+        "private_mb": 50.92,
+        "ws_mb": 89.54
       }
     ],
     "extra": "mode=Document;total=1;rows=64;line_fetches=3;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=0;composition_starts=0;composition_updates=0;tsf_calls=12;syntax=Plain Text;syntax_parse_ms=0.000;syntax_spans=0;syntax_reuse_tree=false;syntax_requests=0;syntax_text_copies=0;tsf_error=none"
   },
   "ten_mb": {
     "name": "m4-10mb-final",
-    "startup_ms": 211.385,
-    "private_mb": 70.1,
-    "ws_mb": 105.69,
-    "external_sample_private_p50_mb": 70.1,
-    "external_sample_ws_p50_mb": 105.68,
-    "external_peak_private_mb": 70.1,
-    "external_peak_ws_mb": 105.69,
+    "startup_ms": 269.125,
+    "private_mb": 66.86,
+    "ws_mb": 104.81,
+    "external_sample_private_p50_mb": 66.86,
+    "external_sample_ws_p50_mb": 104.8,
+    "external_peak_private_mb": 66.87,
+    "external_peak_ws_mb": 104.81,
     "memory": [
       {
         "name": "render_target",
-        "private_mb": 11.25,
-        "ws_mb": 27.55
+        "private_mb": 11.29,
+        "ws_mb": 28.14
       },
       {
         "name": "first_frame",
-        "private_mb": 35.17,
-        "ws_mb": 58.96
+        "private_mb": 31.38,
+        "ws_mb": 56.3
       },
       {
         "name": "idle",
-        "private_mb": 70.1,
-        "ws_mb": 105.69
+        "private_mb": 66.86,
+        "ws_mb": 104.81
       }
     ],
     "extra": "mode=Document;total=81921;rows=64;line_fetches=87;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=12;syntax=Plain Text;syntax_parse_ms=0.000;syntax_spans=0;syntax_reuse_tree=false;syntax_requests=0;syntax_text_copies=0;tsf_error=none"

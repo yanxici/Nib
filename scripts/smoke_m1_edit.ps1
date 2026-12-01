@@ -46,15 +46,6 @@ function Send-Ctrl {
     Start-Sleep -Milliseconds 80
 }
 
-function Send-Shift {
-    param([int]$Vk)
-    [NibSmokeInput]::keybd_event(0x10, 0, 0, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 20
-    Send-Vk -Vk $Vk -GapMs 40
-    [NibSmokeInput]::keybd_event(0x10, 0, 2, [UIntPtr]::Zero)
-    Start-Sleep -Milliseconds 80
-}
-
 function Focus-Nib {
     param([IntPtr]$Hwnd, [int]$ProcessId)
     $shell = New-Object -ComObject WScript.Shell
@@ -126,11 +117,10 @@ try {
     Start-Sleep -Milliseconds 400
     $afterRedo = Get-Content -LiteralPath $file -Raw
 
-    Send-Vk -Vk 0x24
-    Send-Shift -Vk 0x23
+    Send-Ctrl -Vk 0x41
     Send-Ctrl -Vk 0x43
-    Send-Vk -Vk 0x23
-    Send-Vk -Vk 0x0D
+    Send-Vk -Vk 0x27
+    Send-Ctrl -Vk 0x23
     Send-Ctrl -Vk 0x56
     Send-Ctrl -Vk 0x53
     Start-Sleep -Milliseconds 400
@@ -149,6 +139,7 @@ try {
     Send-Vk -Vk 0x0D -HoldMs 60 -GapMs 200
     Send-Vk -Vk 0x0D -HoldMs 60 -GapMs 200
     Send-Vk -Vk 0x1B
+    Focus-Nib $process.MainWindowHandle $process.Id
     Send-Vk -Vk 0x7B
     Start-Sleep -Milliseconds 600
 
@@ -158,6 +149,12 @@ try {
     "after_paste=$($afterPaste -replace "`n", '\n')"
     "after_paste_undo=$($afterPasteUndo -replace "`n", '\n')"
     "snapshot=$snapshot exists=$(Test-Path -LiteralPath $snapshot)"
+    if ($afterPaste -eq $afterRedo) {
+        throw "paste did not change the document"
+    }
+    if ($afterPasteUndo -ne $afterRedo) {
+        throw "paste undo did not restore the pre-paste document"
+    }
     if (Test-Path -LiteralPath $log) {
         "--- log tail ---"
         Get-Content -LiteralPath $log | Select-Object -Last 30

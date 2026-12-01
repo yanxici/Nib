@@ -1,0 +1,22 @@
+
+mode                      : scroll
+file_bytes                : 104857600
+launch_to_exit_ms         : 6694.625
+process_to_first_frame_ms : 359.074
+document_open_ms          : 8.556
+open_to_first_frame_ms    : 48.502
+render_p50_ms             : 10.565
+render_p95_ms             : 13.281
+frame_p95_ms              : 15.432
+key_p95_ms                : 0
+private_first_frame_mb    : 19.34
+private_idle_mb           : 19.34
+external_peak_private_mb  : 57.81
+external_peak_ws_mb       : 197.54
+tsf                       : mode=Document;total=819201;rows=64;line_fetches=8758;scale=1.50;renderer=Direct2D-dc;tsf=off;set_text_calls=0;tsf_window_resets=0;composition_starts=0;composition_updates=0;tsf_calls=0;syntax=Plain Text;syntax_parse_ms=0.000;syntax_spans=0;syntax_reuse_tree=false;syntax_requests=0;syntax_text_copies=0;tsf_error=none
+exe_bytes                 : 11493376
+scroll_timer_ms           : 1
+scroll_tick_ms            : 8
+snapshot                  : D:\Nib\target\m1-100mb\m1-100mb-light.png
+snapshot_exists           : False
+

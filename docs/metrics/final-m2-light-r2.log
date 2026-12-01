@@ -1,0 +1,17 @@
+{
+  "theme": "light",
+  "started_at": "2026-12-01T16:24:16.2986738+08:00",
+  "dpi": 144,
+  "scale": 1.5,
+  "replace_all_text": "omega beta omega\nsecond omega here\nthird line\n",
+  "multicursor_text": "Xomega beta omega\nsecXond omega here\nthiXrd line\n",
+  "multicursor_undo_text": "omega beta omega\nsecond omega here\nthird line\n",
+  "column_text": "QXXX\nQYYY\nQZZZ\n",
+  "regex_text": "mail:42@example.com\nmail:7@test.org\n",
+  "dropped_tab": true,
+  "external_dialog": true,
+  "session_exists": true,
+  "session_contains_alpha": true,
+  "restored": true,
+  "finished_at": "2026-12-01T16:24:47.8629146+08:00"
+}

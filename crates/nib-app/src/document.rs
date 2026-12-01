@@ -4,6 +4,7 @@ use std::io::Read;
 use std::ops::Range;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
@@ -152,6 +153,7 @@ struct IndexState {
 struct LargeText {
     mapping: Arc<Mapping>,
     index: Arc<IndexState>,
+    cancel: Arc<AtomicBool>,
     line_ending: LineEnding,
     line_cache: Mutex<Option<(usize, usize)>>,
 }
@@ -217,9 +219,11 @@ impl LargeText {
             start: bom,
             _file: file,
         });
+        let cancel = Arc::new(AtomicBool::new(false));
         let large = Self {
             mapping: mapping.clone(),
             index: state.clone(),
+            cancel: cancel.clone(),
             line_ending,
             line_cache: Mutex::new(None),
         };
@@ -234,6 +238,9 @@ impl LargeText {
                     )
                 };
                 loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let (start_byte, start_line, start_chars) = {
                         let data = spawned_index.data.lock().unwrap();
                         if data.done {
@@ -403,7 +410,7 @@ impl LargeText {
             .position(|value| *value == b'\n')
             .map(|offset| byte + offset)
             .unwrap_or(bytes.len());
-        let length = String::from_utf8_lossy(&bytes[byte..end]).chars().count();
+        let length = chars_in_line(&bytes[byte..end]);
         Some(chars + position.column.min(length))
     }
 
@@ -446,7 +453,7 @@ impl LargeText {
     fn char_to_byte(&self, char_offset: usize) -> Option<usize> {
         let position = self.char_to_position(char_offset)?;
         let start = self.line_start(position.line)?;
-        let line = &self.bytes()[start..];
+        let line = self.line_bytes(position.line)?;
         let byte_in_line: usize = String::from_utf8_lossy(line)
             .chars()
             .take(position.column)
@@ -464,6 +471,13 @@ impl LargeText {
     fn text_owned(&self) -> String {
         self.finish();
         String::from_utf8_lossy(self.bytes()).into_owned()
+    }
+}
+
+impl Drop for LargeText {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.index.ready.notify_all();
     }
 }
 
@@ -2067,6 +2081,55 @@ mod tests {
         assert_eq!(document.cursor(), Position::new(4_096_000, 0));
 
         drop(document);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_text_crlf_columns_ignore_carriage_return() {
+        let path = std::env::temp_dir().join(format!(
+            "nib-large-crlf-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, "αβγ\r\n第二行\r\nabc").unwrap();
+        let len = fs::metadata(&path).unwrap().len() as usize;
+        let large = LargeText::open(File::open(&path).unwrap(), len, 0).unwrap();
+
+        assert_eq!(large.position_to_char(Position::new(0, 3)), Some(3));
+        assert_eq!(large.position_to_char(Position::new(1, 3)), Some(7));
+        assert_eq!(large.char_to_byte(3), Some(6));
+        assert_eq!(large.char_to_byte(7), Some("αβγ\r\n第二行".len()));
+        assert_eq!(large.slice_chars(1, 3).as_deref(), Some("βγ"));
+
+        drop(large);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_text_slices_front_without_scanning_to_eof() {
+        let path = std::env::temp_dir().join(format!(
+            "nib-large-slice-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut text = String::from("prefix-αβγ\r\n");
+        text.push_str(&"padding line\r\n".repeat(10_000));
+        fs::write(&path, text).unwrap();
+        let len = fs::metadata(&path).unwrap().len() as usize;
+        let large = LargeText::open(File::open(&path).unwrap(), len, 0).unwrap();
+
+        assert_eq!(large.char_to_byte(0), Some(0));
+        assert_eq!(large.char_to_byte(6), Some(6));
+        assert_eq!(large.slice_chars(0, 11).as_deref(), Some("prefix-αβγ\r\n"));
+        assert_eq!(large.slice_chars(7, 10).as_deref(), Some("αβγ"));
+
+        drop(large);
         fs::remove_file(path).unwrap();
     }
 }

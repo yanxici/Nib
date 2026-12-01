@@ -1,0 +1,125 @@
+warning: nib-ui@0.1.0: Properties of type easing are not supported yet for public API. The property will not be exposed
+warning: nib-ui@0.1.0:    --> D:\Nib\ui\tokens.slint:135:19
+warning: nib-ui@0.1.0:     |
+warning: nib-ui@0.1.0: 135 |     out property <easing> ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+warning: nib-ui@0.1.0:     |                   ^^^^^^
+   Compiling nib-app v0.1.0 (D:\Nib\crates\nib-app)
+warning: linker stdout: LINK : warning LNK4199: 已忽略 /DELAYLOAD:comdlg32.dll；未找到来自 comdlg32.dll 的导入␍
+         LINK : warning LNK4199: 已忽略 /DELAYLOAD:ole32.dll；未找到来自 ole32.dll 的导入␍
+         LINK : warning LNK4199: 已忽略 /DELAYLOAD:shell32.dll；未找到来自 shell32.dll 的导入
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `nib-app` (bin "nib-app" test) generated 1 warning
+warning: unused dependency `criterion`
+  --> crates\nib-app\Cargo.toml:43:1
+   |
+43 | criterion = "0.8"
+   | ^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `criterion`
+warning: `nib-app` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.23s
+     Running unittests src\main.rs (target\debug\build\nib-app/f8111205404f1d07\out\nib_app-f8111205404f1d07.exe)
+
+running 35 tests
+test document::tests::goto_line_clamps_to_document ... ok
+test document::tests::edits_and_undo_redo ... ok
+test document::tests::auto_indent_copies_prefix_and_opens_a_level ... ok
+test document::tests::matches_nested_brackets_around_the_cursor ... ok
+test document::tests::multi_cursor_insert_is_one_undo_transaction ... ok
+test document::tests::read_only_document_rejects_edits_and_saves ... ok
+test document::tests::vertical_movement_keeps_preferred_column ... ok
+test document::tests::selection_replaces_and_backspace_deletes_selection ... ok
+test render::tests::title_actions_cover_disjoint_window_control_regions ... ok
+test session::tests::recent_list_deduplicates_and_caps ... ok
+test session::tests::round_trips_paths_and_recent_order ... ok
+test settings::tests::captures_regular_and_function_keys ... ok
+test settings::tests::clamps_sidebar_width_to_drag_range ... ok
+test settings::tests::normalizes_font_size_to_tokens ... ok
+test settings::tests::parses_and_matches_default_shortcuts ... ok
+test settings::tests::settings_keep_shortcut_defaults_for_invalid_values ... ok
+test document::tests::searches_and_selects_matches ... ok
+test tests::edit_damage_forces_full_frame_for_overlays_and_dirty_changes ... ok
+test tests::edit_damage_keeps_old_and_new_bracket_lines ... ok
+test tests::ime_commit_only_runs_with_active_composition ... ok
+test render::tests::target_generation_invalidates_cached_brush ... ok
+test tokens::tests::compiles_tokens_from_slint_source ... ok
+test tsf::tests::accounts_for_hidden_prefix_on_window_start ... ok
+test tsf::tests::clamps_offsets_at_window_edges ... ok
+test tsf::tests::maps_absolute_offsets_across_window_lines ... ok
+test tsf::tests::maps_cjk_caret_using_double_advance ... ok
+test tsf::tests::maps_document_offsets_to_window_acp ... ok
+test tsf::tests::rebuilt_window_lines_track_inserted_newlines ... ok
+test tsf::tests::screen_mapping_clamps_to_line_text ... ok
+test document::tests::large_text_crlf_columns_ignore_carriage_return ... ok
+test document::tests::large_text_slices_front_without_scanning_to_eof ... ok
+test tests::save_png_writes_bgra_pixels_as_rgba ... ok
+test document::tests::detects_and_reloads_external_changes ... ok
+test document::tests::round_trips_utf16_crlf ... ok
+test document::tests::maps_large_utf8_crlf_file_with_sparse_index ... ok
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running unittests src\lib.rs (target\debug\build\nib-core/2ff8c1d9522253f2\out\nib_core-2ff8c1d9522253f2.exe)
+
+running 10 tests
+test buffer::tests::handles_empty_and_single_line ... ok
+test buffer::tests::handles_crlf_and_trailing_newline ... ok
+test buffer::tests::maps_unicode_columns_in_chars ... ok
+test buffer::tests::edits_invalidate_the_line_cache ... ok
+test buffer::tests::maps_utf16_code_units_across_surrogates_and_cjk ... ok
+test buffer::tests::slices_by_character_offset ... ok
+test search::tests::reports_invalid_regex_and_limits_results ... ok
+test search::tests::replaces_only_the_target_match ... ok
+test search::tests::finds_literal_case_insensitively_and_filters_whole_words ... ok
+test search::tests::finds_regex_and_expands_capture_groups ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\line_index.rs (target\debug\build\nib-core/bf106e142ce52471\out\line_index-bf106e142ce52471.exe)
+
+running 2 tests
+test replacement_can_join_lines ... ok
+test cjk_and_ascii_share_character_positions ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\build\nib-syntax/afe13fb9efdcb6b8\out\nib_syntax-afe13fb9efdcb6b8.exe)
+
+running 4 tests
+test tests::detects_supported_extensions ... ok
+test tests::highlights_rust_keywords_strings_and_comments ... ok
+test tests::service_drops_after_unconsumed_request ... ok
+test tests::parses_and_highlights_all_shipped_grammars ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src\lib.rs (target\debug\build\nib-ui/05ebcb90f5d58fcf\out\nib_ui-05ebcb90f5d58fcf.exe)
+
+running 3 tests
+test viewport::tests::million_line_viewport_only_materializes_visible_rows ... ok
+test viewport::tests::ensure_visible_moves_to_last_page ... ok
+test viewport::tests::scrolling_clamps_and_fetches_one_screenful ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests nib_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests nib_syntax
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests nib_ui
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

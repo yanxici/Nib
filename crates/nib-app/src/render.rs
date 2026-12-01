@@ -1,24 +1,29 @@
 use std::collections::HashMap;
 
-use windows::core::{Interface, HSTRING};
+use windows::core::HSTRING;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    ID2D1SimplifiedGeometrySink, D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1HwndRenderTarget, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_FEATURE_LEVEL_DEFAULT, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1GeometrySink, ID2D1HwndRenderTarget,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
@@ -27,6 +32,8 @@ use nib_syntax::{Style as SyntaxStyle, StyleSpan};
 
 use crate::tokens::Tokens;
 
+const LAYOUT_CACHE_LIMIT: usize = 256;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mode {
     Shell,
@@ -34,15 +41,73 @@ pub enum Mode {
     Ime,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Icon {
+    Explorer,
+    Search,
+    Command,
+    Settings,
+    Panel,
+    NewFile,
+    Refresh,
+    Filter,
+    Folder,
+    ChevronRight,
+    ChevronDown,
+    ChevronUp,
+    File,
+    Sun,
+    Moon,
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn resolve_fonts(dwrite: &IDWriteFactory) -> (String, String) {
+    let tokens = Tokens::load();
+    let mut collection: Option<IDWriteFontCollection> = None;
+    let available = unsafe { dwrite.GetSystemFontCollection(&mut collection, false) }.is_ok();
+    let has = |name: &str| -> bool {
+        let Some(collection) = collection.as_ref() else {
+            return false;
+        };
+        let mut index = 0u32;
+        let mut exists = windows::core::BOOL(0);
+        unsafe { collection.FindFamilyName(&HSTRING::from(name), &mut index, &mut exists) }.is_ok()
+            && exists.as_bool()
+    };
+    let sans = [
+        tokens.string("font-sans"),
+        tokens.string("font-sans-fallback"),
+    ]
+    .into_iter()
+    .find(|name| available && has(name))
+    .unwrap_or(tokens.string("font-sans"))
+    .to_string();
+    let mono = [
+        tokens.string("font-mono"),
+        tokens.string("font-mono-fallback"),
+    ]
+    .into_iter()
+    .find(|name| available && has(name))
+    .unwrap_or(tokens.string("font-mono-fallback"))
+    .to_string();
+    (sans, mono)
+}
+
 pub struct DocumentView {
     pub title: String,
     pub lines: Vec<String>,
+    pub total_lines: usize,
+    pub welcome: bool,
     pub cursor: (usize, usize),
     pub selection: Option<((usize, usize), (usize, usize))>,
     pub composition: Option<(usize, usize)>,
     pub selection_len: usize,
-    pub status_right: String,
+    pub status_items: Vec<String>,
     pub find_query: String,
+    pub find_query_focus: bool,
     pub find_count: String,
     pub replace_text: String,
     pub find_replace: bool,
@@ -54,10 +119,38 @@ pub struct DocumentView {
     pub syntax: Vec<Vec<StyleSpan>>,
 }
 
+pub struct TreeEntryView {
+    pub name: String,
+    pub directory: bool,
+    pub depth: usize,
+    pub expanded: bool,
+    pub active: bool,
+}
+
 pub struct TabView {
     pub title: String,
     pub dirty: bool,
     pub active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TitleAction {
+    Settings,
+    Theme,
+    Search,
+    Minimize,
+    Maximize,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusTarget {
+    Position,
+    Selection,
+    Update,
+    Info(usize),
+    Settings,
+    Theme,
 }
 
 pub struct CommandItemView {
@@ -78,8 +171,18 @@ pub struct SettingsRowView {
     pub capturing: bool,
 }
 
+pub struct UpdateSettingsView {
+    pub version: String,
+    pub status: String,
+    pub auto_check: bool,
+    pub action_label: String,
+    pub action_primary: bool,
+    pub busy: bool,
+}
+
 pub struct SettingsView {
     pub rows: Vec<SettingsRowView>,
+    pub update: UpdateSettingsView,
 }
 
 pub struct Model {
@@ -94,14 +197,60 @@ pub struct Model {
     pub document: Option<DocumentView>,
     pub tabs: Vec<TabView>,
     pub hover_tab: Option<usize>,
+    pub hover_tab_close: bool,
+    pub title_hover: Option<TitleAction>,
+    pub status_hover: Option<StatusTarget>,
+    pub update_badge: Option<String>,
     pub recent_files: Vec<String>,
     pub bracket_match: Option<((usize, usize), (usize, usize))>,
     pub column_selection: Option<((usize, usize), (usize, usize))>,
     pub font_size: f32,
     pub line_width: usize,
     pub sidebar_width: f32,
+    pub sidebar_visible: bool,
+    pub tree_entries: Vec<TreeEntryView>,
+    pub tree_filter: String,
+    pub tree_filter_focus: bool,
+    pub scrollbar_hover: bool,
+    pub maximized: bool,
     pub command_palette: Option<CommandPaletteView>,
     pub settings_page: Option<SettingsView>,
+}
+
+pub fn title_action_rect(
+    action: TitleAction,
+    width: f32,
+    title_height: f32,
+) -> (f32, f32, f32, f32) {
+    let (left, button_width) = match action {
+        TitleAction::Settings => (width - 220.0, 32.0),
+        TitleAction::Theme => (width - 184.0, 32.0),
+        TitleAction::Search => (width - 148.0, 32.0),
+        TitleAction::Minimize => (width - 108.0, 36.0),
+        TitleAction::Maximize => (width - 72.0, 36.0),
+        TitleAction::Close => (width - 36.0, 36.0),
+    };
+    (left, 0.0, button_width, title_height)
+}
+
+pub fn title_action_at(width: f32, title_height: f32, x: f32, y: f32) -> Option<TitleAction> {
+    if y < 0.0 || y >= title_height {
+        return None;
+    }
+    [
+        TitleAction::Settings,
+        TitleAction::Theme,
+        TitleAction::Search,
+        TitleAction::Minimize,
+        TitleAction::Maximize,
+        TitleAction::Close,
+    ]
+    .into_iter()
+    .find(|action| {
+        let (left, top, button_width, button_height) =
+            title_action_rect(*action, width, title_height);
+        x >= left && x < left + button_width && y >= top && y < top + button_height
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -125,6 +274,29 @@ pub struct SettingsLayout {
     pub height: f32,
     pub header_height: f32,
     pub row_height: f32,
+    pub theme_top: f32,
+    pub font_top: f32,
+    pub line_top: f32,
+    pub shortcut_top: f32,
+    pub shortcut_row_height: f32,
+    pub column_width: f32,
+    pub update_top: f32,
+}
+
+impl SettingsLayout {
+    pub fn update_toggle_rect(&self) -> (f32, f32, f32, f32) {
+        let button_w = 88.0;
+        let toggle_w = 112.0;
+        let button_x = self.x + self.width - 12.0 - button_w;
+        let toggle_x = button_x - 8.0 - toggle_w;
+        (toggle_x, self.update_top + 4.0, toggle_w, 24.0)
+    }
+
+    pub fn update_button_rect(&self) -> (f32, f32, f32, f32) {
+        let button_w = 88.0;
+        let button_x = self.x + self.width - 12.0 - button_w;
+        (button_x, self.update_top + 4.0, button_w, 24.0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -139,13 +311,22 @@ struct FormatKey {
     size_q: u32,
     mono: bool,
     align: TextAlign,
+    weight: u16,
 }
 
 pub struct Renderer {
     tokens: Tokens,
     dwrite: IDWriteFactory,
+    sans_font: String,
+    mono_font: String,
+    d2d_factory: Option<ID2D1Factory>,
+    stroke_style: Option<ID2D1StrokeStyle>,
+    geometries: HashMap<Icon, ID2D1PathGeometry>,
+    logo_top: Option<ID2D1PathGeometry>,
+    logo_bot: Option<ID2D1PathGeometry>,
     formats: HashMap<FormatKey, IDWriteTextFormat>,
-    brush_target: isize,
+    brush_generation: u64,
+    target_generation: u64,
     brush: Option<ID2D1SolidColorBrush>,
     layouts: HashMap<LayoutKey, LayoutEntry>,
     layout_clock: u64,
@@ -159,6 +340,7 @@ struct LayoutKey {
     size_q: u32,
     mono: bool,
     align: TextAlign,
+    weight: u16,
     width_q: u32,
     height_q: u32,
 }
@@ -172,11 +354,20 @@ struct LayoutEntry {
 impl Renderer {
     pub fn new() -> windows::core::Result<Self> {
         let dwrite = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let (sans_font, mono_font) = resolve_fonts(&dwrite);
         Ok(Self {
             tokens: Tokens::load(),
             dwrite,
+            sans_font,
+            mono_font,
+            d2d_factory: None,
+            stroke_style: None,
+            geometries: HashMap::new(),
+            logo_top: None,
+            logo_bot: None,
             formats: HashMap::new(),
-            brush_target: 0,
+            brush_generation: 0,
+            target_generation: 1,
             brush: None,
             layouts: HashMap::new(),
             layout_clock: 0,
@@ -207,7 +398,8 @@ impl Renderer {
 
     /// Drop device-dependent cached resources before a target is replaced.
     pub fn release_target_resources(&mut self) {
-        self.brush_target = 0;
+        self.target_generation = self.target_generation.wrapping_add(1);
+        self.brush_generation = 0;
         self.brush = None;
     }
 
@@ -220,14 +412,74 @@ impl Renderer {
     }
 
     fn brush(&mut self, target: &ID2D1RenderTarget) -> windows::core::Result<Brush> {
-        let key = target.as_raw() as isize;
-        if self.brush_target != key || self.brush.is_none() {
+        if self.brush_generation != self.target_generation || self.brush.is_none() {
             self.brush = Some(unsafe { target.CreateSolidColorBrush(&color(0x000000), None)? });
-            self.brush_target = key;
+            self.brush_generation = self.target_generation;
         }
         Ok(Brush(
             self.brush.clone().expect("brush cache populated above"),
         ))
+    }
+
+    fn ensure_icon_resources(&mut self, target: &ID2D1RenderTarget) -> windows::core::Result<()> {
+        if self.d2d_factory.is_none() {
+            self.d2d_factory = Some(unsafe { target.GetFactory()? });
+        }
+        if self.stroke_style.is_none() {
+            let factory = self.d2d_factory.as_ref().expect("factory initialized");
+            let properties = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 2.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            self.stroke_style = Some(unsafe { factory.CreateStrokeStyle(&properties, None)? });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn icon(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        kind: Icon,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        color_value: u32,
+        stroke: f32,
+    ) -> windows::core::Result<()> {
+        self.ensure_icon_resources(target)?;
+        if !self.geometries.contains_key(&kind) {
+            let factory = self.d2d_factory.as_ref().expect("factory initialized");
+            let geometry = build_icon(factory, kind)?;
+            self.geometries.insert(kind, geometry);
+        }
+        let geometry = self.geometries.get(&kind).expect("geometry cached").clone();
+        let style = self
+            .stroke_style
+            .as_ref()
+            .expect("stroke style cached")
+            .clone();
+        set_color(brush, color_value)?;
+        let transform = windows_numerics::Matrix3x2 {
+            M11: size,
+            M12: 0.0,
+            M21: 0.0,
+            M22: size,
+            M31: cx - size / 2.0,
+            M32: cy - size / 2.0,
+        };
+        unsafe {
+            target.SetTransform(&transform);
+            target.DrawGeometry(&geometry, &brush.0, (stroke / size).max(0.001), &style);
+            target.SetTransform(&windows_numerics::Matrix3x2::identity());
+        }
+        Ok(())
     }
 
     fn layout(
@@ -239,6 +491,20 @@ impl Renderer {
         width: f32,
         height: f32,
     ) -> windows::core::Result<IDWriteTextLayout> {
+        self.layout_weight(text, size, mono, align, width, height, 400)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_weight(
+        &mut self,
+        text: &str,
+        size: f32,
+        mono: bool,
+        align: TextAlign,
+        width: f32,
+        height: f32,
+        weight: u16,
+    ) -> windows::core::Result<IDWriteTextLayout> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut hasher);
@@ -248,6 +514,7 @@ impl Renderer {
             size_q: (size * 64.0).round() as u32,
             mono,
             align,
+            weight,
             width_q: (width.max(1.0) * 16.0).round() as u32,
             height_q: (height.max(1.0) * 16.0).round() as u32,
         };
@@ -259,13 +526,13 @@ impl Renderer {
                 return Ok(entry.layout.clone());
             }
         }
-        let format = self.format(size, mono, align)?;
+        let format = self.format(size, mono, align, weight)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe {
             self.dwrite
                 .CreateTextLayout(&wide, &format, width.max(1.0), height.max(1.0))?
         };
-        if self.layouts.len() >= 1024 {
+        if self.layouts.len() >= LAYOUT_CACHE_LIMIT {
             if let Some(oldest) = self
                 .layouts
                 .iter()
@@ -321,7 +588,8 @@ impl Renderer {
         let overlay_height = query_height
             + self.tokens.px("space-2")
             + visible.max(1) as f32 * row_height
-            + self.tokens.px("space-2");
+            + self.tokens.px("space-2")
+            + 28.0;
         let overlay_y = (self.tokens.px("titlebar-height")
             + self.tokens.px("tabbar-height")
             + self.tokens.px("space-6") * 2.0)
@@ -360,7 +628,306 @@ impl Renderer {
             height: overlay_height,
             header_height: self.tokens.px("settings-header-height"),
             row_height: self.tokens.px("settings-row-height"),
+            theme_top: (height - overlay_height) / 2.0
+                + self.tokens.px("settings-header-height")
+                + 24.0,
+            font_top: (height - overlay_height) / 2.0
+                + self.tokens.px("settings-header-height")
+                + 24.0
+                + self.tokens.px("settings-row-height")
+                + 28.0,
+            line_top: (height - overlay_height) / 2.0
+                + self.tokens.px("settings-header-height")
+                + 24.0
+                + self.tokens.px("settings-row-height")
+                + 28.0
+                + self.tokens.px("settings-row-height"),
+            shortcut_top: (height - overlay_height) / 2.0
+                + self.tokens.px("settings-header-height")
+                + 24.0
+                + self.tokens.px("settings-row-height")
+                + 28.0
+                + self.tokens.px("settings-row-height") * 2.0
+                + 32.0,
+            shortcut_row_height: 28.0,
+            column_width: (overlay_width - self.tokens.px("space-3") * 3.0) / 2.0,
+            update_top: (height - overlay_height) / 2.0 + overlay_height - 74.0,
         }
+    }
+
+    pub fn status_target_at(
+        &mut self,
+        width: f32,
+        status_top: f32,
+        status_height: f32,
+        x: f32,
+        y: f32,
+        model: &Model,
+    ) -> Option<StatusTarget> {
+        if y < status_top || y >= status_top + status_height {
+            return None;
+        }
+        if (7.0..98.0).contains(&x) {
+            return Some(StatusTarget::Position);
+        }
+        if (104.0..188.0).contains(&x) {
+            return Some(StatusTarget::Selection);
+        }
+        if let Some(badge) = &model.update_badge {
+            let badge_w = (self.measure(badge, 10.5, false).ok()? + 18.0).clamp(72.0, 180.0);
+            if (196.0..196.0 + badge_w).contains(&x) {
+                return Some(StatusTarget::Update);
+            }
+        }
+        if (width - 58.0..width - 30.0).contains(&x) {
+            return Some(StatusTarget::Settings);
+        }
+        if (width - 28.0..width - 4.0).contains(&x) {
+            return Some(StatusTarget::Theme);
+        }
+        let document = model.document.as_ref()?;
+        let mut item_right = width - 62.0;
+        for (index, label) in document.status_items.iter().enumerate().rev() {
+            let item_width = self.measure(label, 11.0, false).ok()? + 16.0;
+            let item_x = item_right - item_width;
+            if x >= item_x && x < item_right {
+                return Some(StatusTarget::Info(index));
+            }
+            item_right = item_x - 4.0;
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_logo_mark(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        x: f32,
+        y: f32,
+        size: f32,
+        dark: bool,
+    ) -> windows::core::Result<()> {
+        if self.d2d_factory.is_none() {
+            self.d2d_factory = Some(unsafe { target.GetFactory()? });
+        }
+        if self.logo_top.is_none() {
+            let factory = self.d2d_factory.as_ref().expect("factory initialized");
+            self.logo_top = Some(build_filled_polygon(
+                factory,
+                &[(50.0, 15.0), (36.0, 22.0), (28.0, 38.0), (32.0, 34.0)],
+            )?);
+            self.logo_bot = Some(build_filled_polygon(
+                factory,
+                &[(50.0, 15.0), (44.0, 31.0), (28.0, 38.0), (34.0, 32.0)],
+            )?);
+        }
+        let bg = self.tokens.color("logo-bg", dark);
+        let border = self.tokens.color("logo-border", dark);
+        let line = self.tokens.color("logo-line", dark);
+        let nib_top = self.tokens.color("logo-nib-light", dark);
+        let nib_bot = self.tokens.color("logo-nib-dark", dark);
+        let caret = self.tokens.color("logo-caret", dark);
+        let bar = (0xD8 << 24) | (nib_top & 0x00FF_FFFF);
+
+        let scale = size / 64.0;
+        let transform = windows_numerics::Matrix3x2 {
+            M11: scale,
+            M12: 0.0,
+            M21: 0.0,
+            M22: scale,
+            M31: x,
+            M32: y,
+        };
+        unsafe { target.SetTransform(&transform) };
+
+        // Outer squircle container (64x64 viewBox)
+        fill_round_rect(target, brush, 2.0, 2.0, 60.0, 60.0, 15.0, bg)?;
+        set_color(brush, border)?;
+        let border_rect = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 2.0,
+                top: 2.0,
+                right: 62.0,
+                bottom: 62.0,
+            },
+            radiusX: 15.0,
+            radiusY: 15.0,
+        };
+        unsafe { target.DrawRoundedRectangle(&border_rect, &brush.0, 2.0, None) };
+
+        // Left minimalist code lines
+        fill_round_rect(target, brush, 13.0, 20.0, 14.0, 3.0, 1.5, line)?;
+        fill_round_rect(target, brush, 13.0, 28.0, 10.0, 3.0, 1.5, line)?;
+        fill_round_rect(target, brush, 13.0, 36.0, 17.0, 3.0, 1.5, line)?;
+
+        // Two-tone faceted nib
+        if let Some(top) = &self.logo_top {
+            set_color(brush, nib_top)?;
+            unsafe { target.FillGeometry(top, &brush.0, None) };
+        }
+        if let Some(bot) = &self.logo_bot {
+            set_color(brush, nib_bot)?;
+            unsafe { target.FillGeometry(bot, &brush.0, None) };
+        }
+
+        // Breather hole
+        set_color(brush, bg)?;
+        let hole = D2D1_ELLIPSE {
+            point: Vector2 { X: 38.0, Y: 27.0 },
+            radiusX: 2.3,
+            radiusY: 2.3,
+        };
+        unsafe { target.FillEllipse(&hole, &brush.0) };
+
+        // Vertical code caret & active line bar
+        fill_round_rect(target, brush, 23.5, 40.0, 3.5, 12.0, 1.75, caret)?;
+        fill_round_rect(target, brush, 30.0, 45.0, 18.0, 3.2, 1.6, bar)?;
+
+        unsafe { target.SetTransform(&windows_numerics::Matrix3x2::identity()) };
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_welcome(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        editor_x: f32,
+        editor_top: f32,
+        width: f32,
+        status_top: f32,
+        model: &Model,
+    ) -> windows::core::Result<()> {
+        let ink = self.tokens.color("ink", model.dark);
+        let ink_2 = self.tokens.color("ink-2", model.dark);
+        let ink_3 = self.tokens.color("ink-3", model.dark);
+        let edge = self.tokens.color("edge", model.dark);
+        let raised = self.tokens.color("raised", model.dark);
+        let center_x = (editor_x + width) / 2.0;
+        let center_y = (editor_top + status_top) / 2.0 - 58.0;
+        self.draw_logo_mark(
+            target,
+            brush,
+            center_x - 26.0,
+            center_y - 24.0,
+            52.0,
+            model.dark,
+        )?;
+        self.text_weight(
+            target,
+            brush,
+            "Nib",
+            center_x - 120.0,
+            center_y + 34.0,
+            240.0,
+            34.0,
+            24.0,
+            ink,
+            false,
+            TextAlign::Center,
+            600,
+        )?;
+        self.text(
+            target,
+            brush,
+            "轻量、克制的 Windows 原生编辑器",
+            center_x - 180.0,
+            center_y + 66.0,
+            360.0,
+            22.0,
+            12.0,
+            ink_3,
+            false,
+            TextAlign::Center,
+        )?;
+        let hints = [
+            ("Ctrl+O", "打开文件"),
+            ("Ctrl+Shift+P", "命令面板"),
+            ("Ctrl+F", "查找"),
+        ];
+        let mut x = center_x - 210.0;
+        for (key, label) in hints {
+            let key_width = self.measure(key, 10.0, true)? + 14.0;
+            fill_round_rect(
+                target,
+                brush,
+                x,
+                center_y + 104.0,
+                key_width,
+                22.0,
+                5.0,
+                raised,
+            )?;
+            stroke_round_rect(
+                target,
+                brush,
+                x,
+                center_y + 104.0,
+                key_width,
+                22.0,
+                5.0,
+                edge,
+            )?;
+            self.text(
+                target,
+                brush,
+                key,
+                x,
+                center_y + 104.0,
+                key_width,
+                22.0,
+                10.0,
+                ink_2,
+                true,
+                TextAlign::Center,
+            )?;
+            self.text(
+                target,
+                brush,
+                label,
+                x + key_width + 6.0,
+                center_y + 104.0,
+                86.0,
+                22.0,
+                11.0,
+                ink_3,
+                false,
+                TextAlign::Leading,
+            )?;
+            x += key_width + 92.0;
+        }
+        if !model.recent_files.is_empty() {
+            self.text(
+                target,
+                brush,
+                "最近文件",
+                center_x - 210.0,
+                center_y + 146.0,
+                120.0,
+                20.0,
+                10.0,
+                ink_3,
+                false,
+                TextAlign::Leading,
+            )?;
+            for (index, name) in model.recent_files.iter().take(3).enumerate() {
+                self.text(
+                    target,
+                    brush,
+                    name,
+                    center_x - 128.0 + index as f32 * 118.0,
+                    center_y + 146.0,
+                    116.0,
+                    20.0,
+                    10.5,
+                    ink_2,
+                    false,
+                    TextAlign::Center,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn draw_inner(
@@ -379,6 +946,7 @@ impl Renderer {
         let app = self.tokens.color("app", model.dark);
         let panel = self.tokens.color("panel", model.dark);
         let raised = self.tokens.color("raised", model.dark);
+        let hover = self.tokens.color("hover", model.dark);
         let edge = self.tokens.color("edge", model.dark);
         let edge_soft = self.tokens.color("edge-soft", model.dark);
         let ink = self.tokens.color("ink", model.dark);
@@ -386,6 +954,9 @@ impl Renderer {
         let ink_3 = self.tokens.color("ink-3", model.dark);
         let brand = self.tokens.color("brand", model.dark);
         let select = self.tokens.color("select", model.dark);
+        let selection = self.tokens.color("selection", model.dark);
+        let danger = self.tokens.color("danger", model.dark);
+        let on_danger = self.tokens.color("on-danger", model.dark);
         let syntax_comment = self.tokens.color("syntax-comment", model.dark);
         let syntax_keyword = self.tokens.color("syntax-keyword", model.dark);
         let syntax_string = self.tokens.color("syntax-string", model.dark);
@@ -403,7 +974,11 @@ impl Renderer {
 
         let title_h = self.tokens.px("titlebar-height");
         let activity_w = self.tokens.px("activity-width");
-        let sidebar_w = model.sidebar_width.clamp(160.0, 420.0);
+        let sidebar_w = if model.sidebar_visible {
+            model.sidebar_width.clamp(160.0, 420.0)
+        } else {
+            0.0
+        };
         let tabbar_h = self.tokens.px("tabbar-height");
         let status_h = self.tokens.px("status-height");
         let gutter_w = self.tokens.px("gutter-width");
@@ -419,22 +994,8 @@ impl Renderer {
 
             // Title bar.
             fill_rect(target, &brush, 0.0, 0.0, width, title_h, chrome)?;
-            set_color(&brush, ink)?;
-            fill_round_rect(target, &brush, 12.0, 8.0, 20.0, 20.0, 4.0, ink)?;
-            self.text(
-                target,
-                &brush,
-                "N",
-                12.0,
-                8.0,
-                20.0,
-                20.0,
-                11.0,
-                app,
-                false,
-                TextAlign::Center,
-            )?;
-            self.text(
+            self.draw_logo_mark(target, &brush, 12.0, 8.0, 20.0, model.dark)?;
+            self.text_weight(
                 target,
                 &brush,
                 "Nib",
@@ -446,6 +1007,7 @@ impl Renderer {
                 ink,
                 false,
                 TextAlign::Leading,
+                600,
             )?;
             set_color(&brush, edge)?;
             fill_rect(target, &brush, 76.0, 12.0, hair, 12.0, edge)?;
@@ -475,21 +1037,117 @@ impl Renderer {
                 TextAlign::Leading,
             )?;
 
-            let close_x = width - 32.0;
-            let action_y = (title_h - 24.0) / 2.0;
-            icon_close(target, &brush, close_x + 12.0, action_y + 12.0, 10.0, ink_3)?;
-            icon_maximize(target, &brush, close_x - 16.0, action_y + 12.0, 10.0, ink_3)?;
-            icon_minimize(target, &brush, close_x - 44.0, action_y + 12.0, 10.0, ink_3)?;
+            let title_hover = model.title_hover;
+            for (action, icon) in [
+                (TitleAction::Settings, Icon::Settings),
+                (
+                    TitleAction::Theme,
+                    if model.dark { Icon::Sun } else { Icon::Moon },
+                ),
+                (TitleAction::Search, Icon::Search),
+            ] {
+                let (x, _, button_width, _) = title_action_rect(action, width, title_h);
+                if title_hover == Some(action) {
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        x + 2.0,
+                        4.0,
+                        button_width - 4.0,
+                        title_h - 8.0,
+                        5.0,
+                        hover,
+                    )?;
+                }
+                self.icon(
+                    target,
+                    &brush,
+                    icon,
+                    x + button_width / 2.0,
+                    title_h / 2.0,
+                    14.0,
+                    if title_hover == Some(action) {
+                        ink
+                    } else {
+                        ink_3
+                    },
+                    tokens_stroke(&self.tokens),
+                )?;
+            }
             set_color(&brush, edge)?;
-            canvas_vline(target, &brush, close_x - 66.0, 10.0, 16.0, hair, edge)?;
-            icon_settings(target, &brush, close_x - 88.0, action_y + 12.0, 14.0, ink_3)?;
-            icon_search(
+            canvas_vline(target, &brush, width - 108.0, 10.0, 16.0, hair, edge)?;
+            for action in [TitleAction::Minimize, TitleAction::Maximize] {
+                let (x, _, button_width, _) = title_action_rect(action, width, title_h);
+                if title_hover == Some(action) {
+                    fill_rect(
+                        target,
+                        &brush,
+                        x + 1.0,
+                        4.0,
+                        button_width - 2.0,
+                        title_h - 8.0,
+                        hover,
+                    )?;
+                }
+            }
+            self.icon(
                 target,
                 &brush,
-                close_x - 116.0,
-                action_y + 12.0,
-                14.0,
-                ink_3,
+                Icon::Minimize,
+                width - 90.0,
+                title_h / 2.0,
+                11.0,
+                if title_hover == Some(TitleAction::Minimize) {
+                    ink
+                } else {
+                    ink_3
+                },
+                tokens_stroke(&self.tokens),
+            )?;
+            self.icon(
+                target,
+                &brush,
+                if model.maximized {
+                    Icon::Restore
+                } else {
+                    Icon::Maximize
+                },
+                width - 54.0,
+                title_h / 2.0,
+                10.0,
+                if title_hover == Some(TitleAction::Maximize) {
+                    ink
+                } else {
+                    ink_3
+                },
+                tokens_stroke(&self.tokens),
+            )?;
+            if title_hover == Some(TitleAction::Close) {
+                let (x, _, button_width, _) = title_action_rect(TitleAction::Close, width, title_h);
+                fill_round_rect(
+                    target,
+                    &brush,
+                    x + 2.0,
+                    4.0,
+                    button_width - 4.0,
+                    title_h - 8.0,
+                    5.0,
+                    danger,
+                )?;
+            }
+            self.icon(
+                target,
+                &brush,
+                Icon::Close,
+                width - 18.0,
+                title_h / 2.0,
+                10.0,
+                if title_hover == Some(TitleAction::Close) {
+                    on_danger
+                } else {
+                    ink_3
+                },
+                tokens_stroke(&self.tokens),
             )?;
             hairline_h(target, &brush, 0.0, title_h, width, hair, edge)?;
 
@@ -507,39 +1165,47 @@ impl Renderer {
             let item_x = (activity_w - item) / 2.0;
             let item_y = title_h + 8.0;
             fill_round_rect(target, &brush, item_x, item_y, item, item, 6.0, select)?;
-            icon_folder(
+            self.icon(
                 target,
                 &brush,
+                Icon::Explorer,
                 item_x + item / 2.0,
                 item_y + item / 2.0,
                 16.0,
-                ink,
+                if model.sidebar_visible { ink } else { ink_3 },
+                tokens_stroke(&self.tokens),
             )?;
             set_color(&brush, brand)?;
-            fill_rect(target, &brush, 0.0, item_y + 6.0, hair, 20.0, brand)?;
-            icon_search(
+            fill_round_rect(target, &brush, 0.0, item_y + 7.0, 2.0, 18.0, 1.0, brand)?;
+            self.icon(
                 target,
                 &brush,
+                Icon::Search,
                 activity_w / 2.0,
-                item_y + item + 20.0,
+                item_y + item + 18.0,
                 16.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
-            icon_outline(
+            self.icon(
                 target,
                 &brush,
+                Icon::Command,
                 activity_w / 2.0,
-                item_y + 2.0 * item + 24.0,
+                item_y + 2.0 * item + 20.0,
                 16.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
-            icon_history(
+            self.icon(
                 target,
                 &brush,
+                Icon::Panel,
                 activity_w / 2.0,
-                item_y + 3.0 * item + 28.0,
+                item_y + 3.0 * item + 22.0,
                 16.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
             let bottom_item_y = status_top - 40.0;
             hairline_h(
@@ -551,13 +1217,15 @@ impl Renderer {
                 hair,
                 edge_soft,
             )?;
-            icon_settings(
+            self.icon(
                 target,
                 &brush,
+                Icon::Settings,
                 activity_w / 2.0,
                 bottom_item_y + 16.0,
                 16.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
             hairline_v(
                 target,
@@ -570,191 +1238,250 @@ impl Renderer {
             )?;
 
             // Sidebar.
-            fill_rect(
-                target,
-                &brush,
-                sidebar_x,
-                title_h,
-                sidebar_w,
-                status_top - title_h,
-                panel,
-            )?;
-            self.text(
-                target,
-                &brush,
-                "资源管理器",
-                sidebar_x + 12.0,
-                title_h,
-                110.0,
-                32.0,
-                10.0,
-                ink_2,
-                false,
-                TextAlign::Leading,
-            )?;
-            icon_panel(
-                target,
-                &brush,
-                sidebar_x + sidebar_w - 72.0,
-                title_h + 16.0,
-                11.0,
-                ink_3,
-            )?;
-            icon_refresh(
-                target,
-                &brush,
-                sidebar_x + sidebar_w - 48.0,
-                title_h + 16.0,
-                11.0,
-                ink_3,
-            )?;
-            icon_plus(
-                target,
-                &brush,
-                sidebar_x + sidebar_w - 24.0,
-                title_h + 16.0,
-                10.0,
-                ink_3,
-            )?;
-
-            let filter_x = sidebar_x + 8.0;
-            let filter_y = title_h + 40.0;
-            let filter_w = sidebar_w - 16.0;
-            let filter_h = 28.0;
-            fill_round_rect(
-                target, &brush, filter_x, filter_y, filter_w, filter_h, 4.0, edge,
-            )?;
-            fill_round_rect(
-                target,
-                &brush,
-                filter_x + 1.0,
-                filter_y + 1.0,
-                filter_w - 2.0,
-                filter_h - 2.0,
-                3.0,
-                raised,
-            )?;
-            icon_search(
-                target,
-                &brush,
-                filter_x + 14.0,
-                filter_y + 14.0,
-                12.0,
-                ink_3,
-            )?;
-            self.text(
-                target,
-                &brush,
-                "筛选文件…",
-                filter_x + 26.0,
-                filter_y,
-                filter_w - 34.0,
-                filter_h,
-                12.0,
-                ink_3,
-                false,
-                TextAlign::Leading,
-            )?;
-
-            let tree_x = sidebar_x + 10.0;
-            let mut tree_y = filter_y + filter_h + 10.0;
-            let tree_rows = [
-                (0, "Nib", true),
-                (1, "src", true),
-                (2, "main.rs", false),
-                (2, "lib.rs", false),
-                (1, "ui", true),
-                (2, "tokens.slint", false),
-                (1, "docs", true),
-                (2, "m0-spike.md", false),
-                (0, "Cargo.toml", false),
-                (0, "README.md", false),
-            ];
-            for (index, (depth, label, directory)) in tree_rows.iter().enumerate() {
-                let x = tree_x + *depth as f32 * 14.0;
-                if *directory {
-                    icon_chevron(target, &brush, x + 4.0, tree_y + 12.0, 5.0, ink_3)?;
-                }
-                let icon_x = x + 14.0;
-                if *directory {
-                    icon_folder(target, &brush, icon_x, tree_y + 12.0, 12.0, ink_3)?;
-                } else {
-                    icon_file(target, &brush, icon_x, tree_y + 12.0, 11.0, ink_3)?;
-                }
-                if index == 2 {
-                    fill_round_rect(
-                        target,
-                        &brush,
-                        sidebar_x + 4.0,
-                        tree_y,
-                        sidebar_w - 8.0,
-                        24.0,
-                        4.0,
-                        select,
-                    )?;
-                }
-                self.text(
+            if model.sidebar_visible {
+                fill_rect(
                     target,
                     &brush,
-                    label,
-                    icon_x + 10.0,
-                    tree_y,
-                    sidebar_w - (icon_x - sidebar_x) - 18.0,
-                    24.0,
-                    12.0,
-                    if index == 2 { ink } else { ink_2 },
-                    false,
-                    TextAlign::Leading,
+                    sidebar_x,
+                    title_h,
+                    sidebar_w,
+                    status_top - title_h,
+                    panel,
                 )?;
-                tree_y += 24.0;
-            }
-            tree_y += 8.0;
-            self.text(
-                target,
-                &brush,
-                "最近文件",
-                sidebar_x + 12.0,
-                tree_y,
-                100.0,
-                24.0,
-                10.0,
-                ink_3,
-                false,
-                TextAlign::Leading,
-            )?;
-            tree_y += 24.0;
-            let fallback_recent = ["main.rs", "m0-spike.md", "tokens.slint", "latency.txt"];
-            let recent_files: Vec<&str> = if model.recent_files.is_empty() {
-                fallback_recent.to_vec()
-            } else {
-                model.recent_files.iter().map(String::as_str).collect()
-            };
-            for label in recent_files.iter().take(8) {
-                icon_file(target, &brush, sidebar_x + 24.0, tree_y + 12.0, 11.0, ink_3)?;
-                self.text(
+                self.text_weight(
                     target,
                     &brush,
-                    label,
-                    sidebar_x + 36.0,
-                    tree_y,
-                    sidebar_w - 46.0,
-                    24.0,
-                    12.0,
+                    "资源管理器",
+                    sidebar_x + 12.0,
+                    title_h,
+                    130.0,
+                    32.0,
+                    11.0,
                     ink_2,
                     false,
                     TextAlign::Leading,
+                    600,
                 )?;
-                tree_y += 24.0;
+                self.icon(
+                    target,
+                    &brush,
+                    Icon::NewFile,
+                    sidebar_x + sidebar_w - 86.0,
+                    title_h + 16.0,
+                    13.0,
+                    ink_3,
+                    tokens_stroke(&self.tokens),
+                )?;
+                self.icon(
+                    target,
+                    &brush,
+                    Icon::Refresh,
+                    sidebar_x + sidebar_w - 60.0,
+                    title_h + 16.0,
+                    12.0,
+                    ink_3,
+                    tokens_stroke(&self.tokens),
+                )?;
+                self.icon(
+                    target,
+                    &brush,
+                    Icon::Panel,
+                    sidebar_x + sidebar_w - 34.0,
+                    title_h + 16.0,
+                    13.0,
+                    ink_3,
+                    tokens_stroke(&self.tokens),
+                )?;
+
+                let filter_x = sidebar_x + 8.0;
+                let filter_y = SIDEBAR_FILTER_Y;
+                let filter_w = sidebar_w - 16.0;
+                let filter_h = SIDEBAR_FILTER_H;
+                let filter_border = if model.tree_filter_focus { brand } else { edge };
+                fill_round_rect(
+                    target,
+                    &brush,
+                    filter_x,
+                    filter_y,
+                    filter_w,
+                    filter_h,
+                    6.0,
+                    filter_border,
+                )?;
+                fill_round_rect(
+                    target,
+                    &brush,
+                    filter_x + hair,
+                    filter_y + hair,
+                    filter_w - hair * 2.0,
+                    filter_h - hair * 2.0,
+                    5.0,
+                    app,
+                )?;
+                self.icon(
+                    target,
+                    &brush,
+                    Icon::Filter,
+                    filter_x + 14.0,
+                    filter_y + 14.0,
+                    12.0,
+                    ink_3,
+                    tokens_stroke(&self.tokens),
+                )?;
+                let filter_text = if model.tree_filter.is_empty() {
+                    "筛选文件…"
+                } else {
+                    model.tree_filter.as_str()
+                };
+                self.text(
+                    target,
+                    &brush,
+                    filter_text,
+                    filter_x + 27.0,
+                    filter_y,
+                    filter_w - 52.0,
+                    filter_h,
+                    11.5,
+                    if model.tree_filter.is_empty() {
+                        ink_3
+                    } else {
+                        ink
+                    },
+                    false,
+                    TextAlign::Leading,
+                )?;
+                if !model.tree_filter.is_empty() {
+                    self.icon(
+                        target,
+                        &brush,
+                        Icon::Close,
+                        filter_x + filter_w - 15.0,
+                        filter_y + 14.0,
+                        9.0,
+                        ink_3,
+                        tokens_stroke(&self.tokens),
+                    )?;
+                }
+
+                unsafe {
+                    target.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: sidebar_x + 4.0,
+                            top: SIDEBAR_TREE_Y,
+                            right: sidebar_x + sidebar_w - 4.0,
+                            bottom: status_top,
+                        },
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                }
+                if model.tree_entries.is_empty() {
+                    self.text(
+                        target,
+                        &brush,
+                        if model.tree_filter.is_empty() {
+                            "目录为空"
+                        } else {
+                            "没有匹配的文件"
+                        },
+                        sidebar_x + 16.0,
+                        SIDEBAR_TREE_Y + 6.0,
+                        sidebar_w - 32.0,
+                        22.0,
+                        11.0,
+                        ink_3,
+                        false,
+                        TextAlign::Leading,
+                    )?;
+                }
+                for (index, entry) in model.tree_entries.iter().enumerate() {
+                    let row_y = SIDEBAR_TREE_Y + index as f32 * SIDEBAR_ROW_H;
+                    if row_y + SIDEBAR_ROW_H > status_top {
+                        break;
+                    }
+                    let x = sidebar_x + 12.0 + entry.depth as f32 * 14.0;
+                    if entry.directory {
+                        self.icon(
+                            target,
+                            &brush,
+                            if entry.expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            x + 3.0,
+                            row_y + 12.0,
+                            8.0,
+                            ink_3,
+                            tokens_stroke(&self.tokens),
+                        )?;
+                    }
+                    let icon_x = x + 14.0;
+                    let icon_color = if entry.directory {
+                        ink_3
+                    } else {
+                        file_icon_color(&self.tokens, &entry.name, model.dark)
+                    };
+                    if entry.active {
+                        fill_round_rect(
+                            target,
+                            &brush,
+                            sidebar_x + 4.0,
+                            row_y,
+                            sidebar_w - 8.0,
+                            SIDEBAR_ROW_H,
+                            4.0,
+                            select,
+                        )?;
+                    }
+                    if entry.directory {
+                        self.icon(
+                            target,
+                            &brush,
+                            Icon::Folder,
+                            icon_x,
+                            row_y + 12.0,
+                            13.0,
+                            icon_color,
+                            tokens_stroke(&self.tokens),
+                        )?;
+                    } else {
+                        self.icon(
+                            target,
+                            &brush,
+                            Icon::File,
+                            icon_x,
+                            row_y + 12.0,
+                            12.0,
+                            icon_color,
+                            tokens_stroke(&self.tokens),
+                        )?;
+                    }
+                    self.text_weight(
+                        target,
+                        &brush,
+                        &entry.name,
+                        icon_x + 11.0,
+                        row_y,
+                        sidebar_x + sidebar_w - icon_x - 18.0,
+                        SIDEBAR_ROW_H,
+                        11.5,
+                        if entry.active { ink } else { ink_2 },
+                        false,
+                        TextAlign::Leading,
+                        if entry.active { 500 } else { 400 },
+                    )?;
+                }
+                unsafe { target.PopAxisAlignedClip() };
+                hairline_v(
+                    target,
+                    &brush,
+                    sidebar_x + sidebar_w,
+                    title_h,
+                    status_top - title_h,
+                    hair,
+                    edge,
+                )?;
             }
-            hairline_v(
-                target,
-                &brush,
-                sidebar_x + sidebar_w,
-                title_h,
-                status_top - title_h,
-                hair,
-                edge,
-            )?;
 
             // Tabs.
             fill_rect(
@@ -769,6 +1496,7 @@ impl Renderer {
             let tab_y = title_h + 4.0;
             let tab_h = 28.0;
             let mut next_tab_x = editor_x + 4.0;
+            let mut hidden_tabs = 0usize;
             if model.tabs.is_empty() {
                 let tab_w = self.tokens.px("tab-width");
                 self.tab(
@@ -782,10 +1510,12 @@ impl Renderer {
                     true,
                     false,
                     false,
+                    false,
                     raised,
                     brand,
                     chrome,
                     edge_soft,
+                    hover,
                     ink,
                     ink_3,
                 )?;
@@ -793,11 +1523,13 @@ impl Renderer {
             } else {
                 let tab_w = tab_width(width - editor_x - 44.0, model.tabs.len());
                 let gap = self.tokens.px("space-1");
+                let mut rendered = 0usize;
                 for (index, tab) in model.tabs.iter().enumerate() {
-                    if next_tab_x + tab_w > width - 28.0 {
+                    if next_tab_x + tab_w > width - 104.0 {
                         break;
                     }
                     let hovered = model.hover_tab == Some(index);
+                    let close_hover = hovered && model.hover_tab_close;
                     self.tab(
                         target,
                         &brush,
@@ -808,18 +1540,62 @@ impl Renderer {
                         &tab.title,
                         tab.active,
                         tab.dirty,
-                        tab.active || hovered,
-                        raised,
+                        hovered,
+                        close_hover,
+                        app,
                         brand,
                         chrome,
                         edge_soft,
+                        hover,
                         ink,
                         ink_3,
                     )?;
                     next_tab_x += tab_w + gap;
+                    rendered += 1;
+                }
+                hidden_tabs = model.tabs.len().saturating_sub(rendered);
+                if hidden_tabs > 0 {
+                    let overflow_x = width - 62.0;
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        overflow_x,
+                        tab_y + 4.0,
+                        30.0,
+                        22.0,
+                        5.0,
+                        edge_soft,
+                    )?;
+                    self.text(
+                        target,
+                        &brush,
+                        &format!("+{hidden_tabs}"),
+                        overflow_x,
+                        tab_y + 4.0,
+                        30.0,
+                        22.0,
+                        9.5,
+                        ink_3,
+                        true,
+                        TextAlign::Center,
+                    )?;
                 }
             }
-            icon_plus(target, &brush, next_tab_x + 12.0, tab_y + 14.0, 10.0, ink_3)?;
+            let plus_x = if hidden_tabs > 0 {
+                width - 96.0
+            } else {
+                next_tab_x + 12.0
+            };
+            self.icon(
+                target,
+                &brush,
+                Icon::NewFile,
+                plus_x,
+                tab_y + 14.0,
+                11.0,
+                ink_3,
+                tokens_stroke(&self.tokens),
+            )?;
             hairline_h(
                 target,
                 &brush,
@@ -832,7 +1608,15 @@ impl Renderer {
         }
 
         // Editor.
-        let visible_rows = ((status_top - editor_top) / line_h).ceil() as usize + 1;
+        let welcome = model
+            .document
+            .as_ref()
+            .is_some_and(|document| document.welcome);
+        let visible_rows = if welcome {
+            0
+        } else {
+            ((status_top - editor_top) / line_h).ceil() as usize + 1
+        };
         if let Some((first, last)) = self.damage_rows {
             let first_row = first.saturating_sub(model.top_line).min(visible_rows);
             let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
@@ -847,15 +1631,17 @@ impl Renderer {
                 (band_bottom - band_top).max(0.0),
                 app,
             )?;
-            hairline_v(
-                target,
-                &brush,
-                editor_x + gutter_w,
-                band_top,
-                (band_bottom - band_top).max(0.0),
-                hair,
-                edge_soft,
-            )?;
+            if !welcome {
+                hairline_v(
+                    target,
+                    &brush,
+                    editor_x + gutter_w,
+                    band_top,
+                    (band_bottom - band_top).max(0.0),
+                    hair,
+                    edge_soft,
+                )?;
+            }
         } else {
             fill_rect(
                 target,
@@ -866,15 +1652,17 @@ impl Renderer {
                 status_top - editor_top,
                 app,
             )?;
-            hairline_v(
-                target,
-                &brush,
-                editor_x + gutter_w,
-                editor_top,
-                status_top - editor_top,
-                hair,
-                edge_soft,
-            )?;
+            if !welcome {
+                hairline_v(
+                    target,
+                    &brush,
+                    editor_x + gutter_w,
+                    editor_top,
+                    status_top - editor_top,
+                    hair,
+                    edge_soft,
+                )?;
+            }
         }
         let font_size = model.font_size;
         let advance = match font_size.round() as i32 {
@@ -890,7 +1678,7 @@ impl Renderer {
             0.0
         };
         let code_left = editor_x + gutter_w + 8.0;
-        if model.line_width > 0 && code_left + guide_offset < width - 8.0 {
+        if !welcome && model.line_width > 0 && code_left + guide_offset < width - 8.0 {
             let (guide_top, guide_bottom) = if let Some((first, last)) = self.damage_rows {
                 let first_row = first.saturating_sub(model.top_line).min(visible_rows);
                 let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
@@ -912,15 +1700,20 @@ impl Renderer {
                     D2D1_ANTIALIAS_MODE_ALIASED,
                 );
             }
-            fill_rect(
-                target,
-                &brush,
-                code_left + guide_offset,
-                guide_top,
-                hair,
-                (guide_bottom - guide_top).max(0.0),
-                edge_soft,
-            )?;
+            let mut guide_y = guide_top;
+            while guide_y < guide_bottom {
+                let segment = (guide_bottom - guide_y).min(5.0);
+                fill_rect(
+                    target,
+                    &brush,
+                    code_left + guide_offset,
+                    guide_y,
+                    hair,
+                    segment,
+                    edge_soft,
+                )?;
+                guide_y += 9.0;
+            }
             unsafe { target.PopAxisAlignedClip() };
         }
         for row in 0..visible_rows {
@@ -985,7 +1778,7 @@ impl Renderer {
                                 y,
                                 selected_w.max(hair),
                                 line_h,
-                                select,
+                                selection,
                             )?;
                         }
                     }
@@ -1011,12 +1804,33 @@ impl Renderer {
                             y,
                             selected_w.max(hair),
                             line_h,
-                            select,
+                            selection,
                         )?;
                     }
                 }
             }
-            self.text(
+            let indent_columns = line
+                .chars()
+                .take_while(|character| *character == ' ')
+                .count();
+            if indent_columns >= 4 {
+                let code_x = editor_x + gutter_w + 8.0;
+                for column in (4..=indent_columns).step_by(4) {
+                    if column >= model.line_width.max(1) {
+                        break;
+                    }
+                    fill_rect(
+                        target,
+                        &brush,
+                        code_x + (column as f32 - 0.5) * advance,
+                        y,
+                        hair,
+                        line_h,
+                        edge_soft,
+                    )?;
+                }
+            }
+            self.text_weight(
                 target,
                 &brush,
                 &format!("{}", index + 1),
@@ -1024,10 +1838,11 @@ impl Renderer {
                 y,
                 gutter_w - 8.0,
                 line_h,
-                10.0,
-                if active { ink_2 } else { ink_3 },
+                self.tokens.px("line-number-size"),
+                if active { ink } else { ink_3 },
                 true,
                 TextAlign::Trailing,
+                if active { 500 } else { 400 },
             )?;
             let code_x = editor_x + gutter_w + 8.0;
             let code_w = width - code_x - 16.0;
@@ -1081,14 +1896,24 @@ impl Renderer {
                     let bracket = char_slice(&line, column, column.saturating_add(1));
                     let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
                     let bracket_w = self.mono_text_advance(&bracket, font_size, advance)?;
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        code_x + prefix_w - 1.0,
+                        y + 3.0,
+                        bracket_w.max(hair) + 2.0,
+                        line_h - 6.0,
+                        4.0,
+                        select,
+                    )?;
                     set_color(&brush, brand)?;
                     fill_rect(
                         target,
                         &brush,
                         code_x + prefix_w,
-                        y + line_h - 2.0,
+                        y + line_h - 3.0,
                         bracket_w.max(hair),
-                        2.0,
+                        hair,
                         brand,
                     )?;
                 }
@@ -1165,7 +1990,15 @@ impl Renderer {
                     caret_x += preedit_w;
                 }
                 set_color(&brush, brand)?;
-                fill_rect(target, &brush, caret_x, y + 3.0, hair, line_h - 6.0, brand)?;
+                fill_rect(
+                    target,
+                    &brush,
+                    caret_x,
+                    y + 3.0,
+                    self.tokens.px("caret-width"),
+                    line_h - 6.0,
+                    brand,
+                )?;
             }
             if let Some(document) = &model.document {
                 for (extra_line, extra_column) in &document.extra_cursors {
@@ -1180,13 +2013,49 @@ impl Renderer {
                         &brush,
                         code_x + prefix_w,
                         y + 3.0,
-                        hair,
+                        self.tokens.px("caret-width"),
                         line_h - 6.0,
                         brand,
                     )?;
                 }
             }
             unsafe { target.PopAxisAlignedClip() };
+        }
+
+        if full_frame {
+            if let Some(document) = &model.document {
+                if document.welcome {
+                    self.draw_welcome(
+                        target, &brush, editor_x, editor_top, width, status_top, model,
+                    )?;
+                }
+                let total = document.total_lines;
+                if !welcome && total > visible_rows {
+                    let track_top = editor_top + 6.0;
+                    let track_height = (status_top - 6.0 - track_top).max(1.0);
+                    let thumb_height = (track_height * visible_rows as f32 / total as f32)
+                        .max(self.tokens.px("scrollbar-min-thumb"))
+                        .min(track_height);
+                    let max_scroll = total.saturating_sub(visible_rows) as f32;
+                    let fraction = (model.top_line.min(max_scroll as usize) as f32
+                        / max_scroll.max(1.0))
+                    .clamp(0.0, 1.0);
+                    let thumb_top = track_top + (track_height - thumb_height) * fraction;
+                    let thumb_width = if model.scrollbar_hover { 6.0 } else { 4.0 };
+                    let thumb_x = width - thumb_width - 4.0;
+                    let thumb_color = self.tokens.color("scrollbar-thumb", model.dark);
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        thumb_x,
+                        thumb_top,
+                        thumb_width,
+                        thumb_height,
+                        thumb_width / 2.0,
+                        thumb_color,
+                    )?;
+                }
+            }
         }
 
         if full_frame && model.find_open {
@@ -1204,6 +2073,19 @@ impl Renderer {
             };
             let find_x = width - find_w - 12.0;
             let find_y = editor_top + 12.0;
+            let shadow = self.tokens.color("shadow-pop-color", model.dark);
+            for offset in [8.0, 4.0] {
+                fill_round_rect(
+                    target,
+                    &brush,
+                    find_x - offset / 2.0,
+                    find_y + offset / 2.0,
+                    find_w + offset,
+                    find_h + offset,
+                    12.0,
+                    shadow,
+                )?;
+            }
             fill_round_rect(target, &brush, find_x, find_y, find_w, find_h, 10.0, edge)?;
             fill_round_rect(
                 target,
@@ -1215,13 +2097,15 @@ impl Renderer {
                 9.0,
                 raised,
             )?;
-            icon_search(
+            self.icon(
                 target,
                 &brush,
+                Icon::Search,
                 find_x + 16.0,
                 find_y + row_h / 2.0,
                 14.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
             let find_text = model
                 .document
@@ -1243,10 +2127,25 @@ impl Renderer {
                 200.0,
                 row_h,
                 12.0,
-                ink_3,
+                ink,
                 false,
                 TextAlign::Leading,
             )?;
+            if model
+                .document
+                .as_ref()
+                .is_some_and(|document| document.find_query_focus)
+            {
+                fill_rect(
+                    target,
+                    &brush,
+                    find_x + 29.0,
+                    find_y + row_h - 3.0,
+                    198.0,
+                    hair,
+                    brand,
+                )?;
+            }
             hairline_v(
                 target,
                 &brush,
@@ -1261,6 +2160,11 @@ impl Renderer {
                 .as_ref()
                 .map(|document| document.find_count.as_str())
                 .unwrap_or("0/0");
+            let count_color = if find_count.starts_with("0/") {
+                self.tokens.color("danger", model.dark)
+            } else {
+                ink_3
+            };
             self.text(
                 target,
                 &brush,
@@ -1270,7 +2174,7 @@ impl Renderer {
                 64.0,
                 row_h,
                 10.0,
-                ink_3,
+                count_color,
                 true,
                 TextAlign::Trailing,
             )?;
@@ -1315,29 +2219,35 @@ impl Renderer {
                 brand,
                 ink_3,
             )?;
-            icon_chevron_up(
+            self.icon(
                 target,
                 &brush,
+                Icon::ChevronUp,
                 find_x + find_w - 56.0,
                 find_y + row_h / 2.0,
-                7.0,
+                10.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
-            icon_chevron_down(
+            self.icon(
                 target,
                 &brush,
+                Icon::ChevronDown,
                 find_x + find_w - 36.0,
                 find_y + row_h / 2.0,
-                7.0,
+                10.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
-            icon_close(
+            self.icon(
                 target,
                 &brush,
+                Icon::Close,
                 find_x + find_w - 16.0,
                 find_y + row_h / 2.0,
                 8.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
             let query_focus = !replace_mode
                 || !model
@@ -1494,49 +2404,190 @@ impl Renderer {
                     0,
                 )
             });
-        self.text(
+        let position_hover = model.status_hover == Some(StatusTarget::Position);
+        if position_hover {
+            fill_round_rect(
+                target,
+                &brush,
+                7.0,
+                status_top + 3.0,
+                91.0,
+                status_h - 6.0,
+                4.0,
+                hover,
+            )?;
+        }
+        self.text_weight(
             target,
             &brush,
             &format!("行 {current_line}，列 {current_column}"),
             12.0,
             status_top,
-            74.0,
+            82.0,
             status_h,
             11.0,
-            ink_3,
+            if position_hover { ink } else { ink_2 },
             false,
             TextAlign::Leading,
+            500,
         )?;
+        hairline_v(
+            target,
+            &brush,
+            100.0,
+            status_top + 7.0,
+            status_h - 14.0,
+            hair,
+            edge_soft,
+        )?;
+        let selection_text = if selection_len == 0 {
+            "无选区".to_string()
+        } else {
+            format!("已选 {selection_len}")
+        };
+        let selection_hover = model.status_hover == Some(StatusTarget::Selection);
+        if selection_hover {
+            fill_round_rect(
+                target,
+                &brush,
+                104.0,
+                status_top + 3.0,
+                84.0,
+                status_h - 6.0,
+                4.0,
+                hover,
+            )?;
+        }
         self.text(
             target,
             &brush,
-            &format!("已选 {selection_len}"),
-            92.0,
+            &selection_text,
+            110.0,
             status_top,
-            60.0,
+            80.0,
             status_h,
             11.0,
-            ink_3,
+            if selection_hover { ink_2 } else { ink_3 },
             false,
             TextAlign::Leading,
         )?;
-        let status_right = model
-            .document
-            .as_ref()
-            .map(|document| document.status_right.as_str())
-            .unwrap_or("Plain Text    空格: 4    UTF-8    LF    977 B");
-        self.text(
+        if let Some(badge) = &model.update_badge {
+            let badge_w = (self.measure(badge, 10.5, false)? + 18.0).clamp(72.0, 180.0);
+            let update_hover = model.status_hover == Some(StatusTarget::Update);
+            fill_round_rect(
+                target,
+                &brush,
+                196.0,
+                status_top + 4.0,
+                badge_w,
+                status_h - 8.0,
+                5.0,
+                if update_hover { hover } else { select },
+            )?;
+            stroke_round_rect(
+                target,
+                &brush,
+                196.0,
+                status_top + 4.0,
+                badge_w,
+                status_h - 8.0,
+                5.0,
+                brand,
+            )?;
+            self.text_weight(
+                target,
+                &brush,
+                badge,
+                196.0,
+                status_top + 4.0,
+                badge_w,
+                status_h - 8.0,
+                10.5,
+                brand,
+                false,
+                TextAlign::Center,
+                500,
+            )?;
+        }
+        if let Some(document) = &model.document {
+            let mut item_right = width - 62.0;
+            for (index, label) in document.status_items.iter().enumerate().rev() {
+                let item_width = self.measure(label, 11.0, false)? + 16.0;
+                let item_x = item_right - item_width;
+                let item_hover = model.status_hover == Some(StatusTarget::Info(index));
+                if item_hover {
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        item_x,
+                        status_top + 3.0,
+                        item_width,
+                        status_h - 6.0,
+                        4.0,
+                        hover,
+                    )?;
+                }
+                self.text(
+                    target,
+                    &brush,
+                    label,
+                    item_x,
+                    status_top,
+                    item_width,
+                    status_h,
+                    11.0,
+                    if item_hover { ink_2 } else { ink_3 },
+                    false,
+                    TextAlign::Center,
+                )?;
+                item_right = item_x - 4.0;
+            }
+        }
+        let settings_hover = model.status_hover == Some(StatusTarget::Settings);
+        if settings_hover {
+            fill_round_rect(
+                target,
+                &brush,
+                width - 58.0,
+                status_top + 3.0,
+                28.0,
+                status_h - 6.0,
+                4.0,
+                hover,
+            )?;
+        }
+        self.icon(
             target,
             &brush,
-            status_right,
-            width - 420.0,
-            status_top,
-            408.0,
-            status_h,
-            11.0,
-            ink_3,
-            false,
-            TextAlign::Trailing,
+            Icon::Settings,
+            width - 42.0,
+            status_top + status_h / 2.0,
+            13.0,
+            if settings_hover { ink } else { ink_3 },
+            tokens_stroke(&self.tokens),
+        )?;
+        let theme_hover = model.status_hover == Some(StatusTarget::Theme);
+        if theme_hover {
+            fill_round_rect(
+                target,
+                &brush,
+                width - 28.0,
+                status_top + 3.0,
+                24.0,
+                status_h - 6.0,
+                4.0,
+                hover,
+            )?;
+        }
+        self.icon(
+            target,
+            &brush,
+            if model.dark { Icon::Sun } else { Icon::Moon },
+            width - 18.0,
+            status_top + status_h / 2.0,
+            13.0,
+            if theme_hover { ink } else { ink_3 },
+            tokens_stroke(&self.tokens),
         )?;
 
         if full_frame {
@@ -1557,6 +2608,7 @@ impl Renderer {
         let edge = self.tokens.color("edge", model.dark);
         let edge_soft = self.tokens.color("edge-soft", model.dark);
         let ink = self.tokens.color("ink", model.dark);
+        let ink_2 = self.tokens.color("ink-2", model.dark);
         let ink_3 = self.tokens.color("ink-3", model.dark);
         let brand = self.tokens.color("brand", model.dark);
         let select = self.tokens.color("select", model.dark);
@@ -1569,7 +2621,22 @@ impl Renderer {
         let brush = self.brush(target)?;
 
         if let Some(palette) = &model.command_palette {
+            let scrim = self.tokens.color("scrim", model.dark);
+            fill_rect(target, &brush, 0.0, 0.0, width, height, scrim)?;
             let layout = self.command_layout(width, height, palette.items.len(), palette.selected);
+            let shadow = self.tokens.color("shadow-pop-color", model.dark);
+            for offset in [18.0, 10.0, 4.0] {
+                fill_round_rect(
+                    target,
+                    &brush,
+                    layout.x - offset / 3.0,
+                    layout.y + offset / 2.0,
+                    layout.width + offset * 2.0 / 3.0,
+                    layout.height + offset,
+                    16.0,
+                    shadow,
+                )?;
+            }
             fill_round_rect(
                 target,
                 &brush,
@@ -1577,7 +2644,7 @@ impl Renderer {
                 layout.y,
                 layout.width,
                 layout.height,
-                10.0,
+                12.0,
                 edge,
             )?;
             fill_round_rect(
@@ -1587,16 +2654,18 @@ impl Renderer {
                 layout.y + hair,
                 layout.width - hair * 2.0,
                 layout.height - hair * 2.0,
-                9.0,
+                11.0,
                 raised,
             )?;
-            icon_search(
+            self.icon(
                 target,
                 &brush,
+                Icon::Search,
                 layout.x + space_3 + 4.0,
                 layout.y + layout.query_height / 2.0,
                 14.0,
                 ink_3,
+                tokens_stroke(&self.tokens),
             )?;
             let query = if palette.query.is_empty() {
                 "输入命令…".to_string()
@@ -1671,37 +2740,155 @@ impl Renderer {
                         brand,
                     )?;
                 }
-                self.text(
+                let label_x = layout.x + space_3 + 8.0;
+                let label_width = layout.width - space_3 * 2.0 - 160.0;
+                let query = palette.query.to_lowercase();
+                let label_lower = item.label.to_lowercase();
+                if !query.is_empty() {
+                    if let Some(byte_start) = label_lower.find(&query) {
+                        let prefix_chars = label_lower[..byte_start].chars().count();
+                        let query_chars = query.chars().count();
+                        let prefix = char_prefix(&item.label, prefix_chars);
+                        let matched = char_prefix(&item.label[prefix.len()..], query_chars);
+                        let prefix_w = self.measure(&prefix, 12.0, false)?;
+                        let matched_w = self.measure(&matched, 12.0, false)?;
+                        self.text(
+                            target,
+                            &brush,
+                            &prefix,
+                            label_x,
+                            row_y,
+                            label_width,
+                            layout.row_height,
+                            12.0,
+                            ink,
+                            false,
+                            TextAlign::Leading,
+                        )?;
+                        self.text(
+                            target,
+                            &brush,
+                            &matched,
+                            label_x + prefix_w,
+                            row_y,
+                            label_width - prefix_w,
+                            layout.row_height,
+                            12.0,
+                            brand,
+                            false,
+                            TextAlign::Leading,
+                        )?;
+                        self.text(
+                            target,
+                            &brush,
+                            &item.label[prefix.len() + matched.len()..],
+                            label_x + prefix_w + matched_w,
+                            row_y,
+                            label_width - prefix_w - matched_w,
+                            layout.row_height,
+                            12.0,
+                            ink,
+                            false,
+                            TextAlign::Leading,
+                        )?;
+                    } else {
+                        self.text(
+                            target,
+                            &brush,
+                            &item.label,
+                            label_x,
+                            row_y,
+                            label_width,
+                            layout.row_height,
+                            12.0,
+                            ink,
+                            false,
+                            TextAlign::Leading,
+                        )?;
+                    }
+                } else {
+                    self.text(
+                        target,
+                        &brush,
+                        &item.label,
+                        label_x,
+                        row_y,
+                        label_width,
+                        layout.row_height,
+                        12.0,
+                        ink,
+                        false,
+                        TextAlign::Leading,
+                    )?;
+                }
+                let badge_width = (self.measure(&item.shortcut, 9.5, true)? + 14.0).max(34.0);
+                let badge_x = layout.x + layout.width - badge_width - space_3;
+                fill_round_rect(
                     target,
                     &brush,
-                    &item.label,
-                    layout.x + space_3 + 8.0,
-                    row_y,
-                    layout.width - space_3 * 2.0 - 150.0,
-                    layout.row_height,
-                    12.0,
-                    ink,
-                    false,
-                    TextAlign::Leading,
+                    badge_x,
+                    row_y + (layout.row_height - 20.0) / 2.0,
+                    badge_width,
+                    20.0,
+                    5.0,
+                    edge_soft,
                 )?;
                 self.text(
                     target,
                     &brush,
                     &item.shortcut,
-                    layout.x + layout.width - 156.0,
-                    row_y,
-                    132.0,
-                    layout.row_height,
-                    10.0,
+                    badge_x,
+                    row_y + (layout.row_height - 20.0) / 2.0,
+                    badge_width,
+                    20.0,
+                    9.5,
                     ink_3,
                     true,
-                    TextAlign::Trailing,
+                    TextAlign::Center,
                 )?;
             }
+            let footer_y = layout.y + layout.height - 28.0;
+            hairline_h(
+                target,
+                &brush,
+                layout.x + space_2,
+                footer_y,
+                layout.width - space_2 * 2.0,
+                hair,
+                edge_soft,
+            )?;
+            self.text(
+                target,
+                &brush,
+                "↑↓ 选择    Enter 执行    Esc 关闭",
+                layout.x + space_3,
+                footer_y,
+                layout.width - space_3 * 2.0,
+                28.0,
+                10.0,
+                ink_3,
+                false,
+                TextAlign::Trailing,
+            )?;
         }
 
         if let Some(settings) = &model.settings_page {
             let layout = self.settings_layout(width, height);
+            let scrim = self.tokens.color("scrim", model.dark);
+            fill_rect(target, &brush, 0.0, 0.0, width, height, scrim)?;
+            let shadow = self.tokens.color("shadow-pop-color", model.dark);
+            for offset in [18.0, 10.0, 4.0] {
+                fill_round_rect(
+                    target,
+                    &brush,
+                    layout.x - offset / 3.0,
+                    layout.y + offset / 2.0,
+                    layout.width + offset * 2.0 / 3.0,
+                    layout.height + offset,
+                    16.0,
+                    shadow,
+                )?;
+            }
             fill_round_rect(
                 target,
                 &brush,
@@ -1709,7 +2896,7 @@ impl Renderer {
                 layout.y,
                 layout.width,
                 layout.height,
-                10.0,
+                12.0,
                 edge,
             )?;
             fill_round_rect(
@@ -1719,10 +2906,10 @@ impl Renderer {
                 layout.y + hair,
                 layout.width - hair * 2.0,
                 layout.height - hair * 2.0,
-                9.0,
+                11.0,
                 raised,
             )?;
-            self.text(
+            self.text_weight(
                 target,
                 &brush,
                 "设置",
@@ -1730,10 +2917,11 @@ impl Renderer {
                 layout.y + space_2,
                 layout.width - space_3 * 2.0,
                 30.0,
-                15.0,
+                18.0,
                 ink,
                 false,
                 TextAlign::Leading,
+                600,
             )?;
             self.text(
                 target,
@@ -1748,6 +2936,16 @@ impl Renderer {
                 false,
                 TextAlign::Leading,
             )?;
+            self.icon(
+                target,
+                &brush,
+                Icon::Close,
+                layout.x + layout.width - 24.0,
+                layout.y + 24.0,
+                10.0,
+                ink_3,
+                tokens_stroke(&self.tokens),
+            )?;
             hairline_h(
                 target,
                 &brush,
@@ -1757,22 +2955,109 @@ impl Renderer {
                 hair,
                 edge_soft,
             )?;
-            for (index, row) in settings.rows.iter().enumerate() {
-                let row_y = layout.y + layout.header_height + index as f32 * layout.row_height;
-                if row_y + layout.row_height > layout.y + layout.height - 32.0 {
-                    break;
-                }
-                if index == 3 {
-                    hairline_h(
+            let danger = self.tokens.color("danger", model.dark);
+            self.text_weight(
+                target,
+                &brush,
+                "外观",
+                layout.x + space_3,
+                layout.theme_top - 24.0,
+                160.0,
+                20.0,
+                10.0,
+                ink_3,
+                false,
+                TextAlign::Leading,
+                600,
+            )?;
+            let theme_row_y = layout.theme_top;
+            if settings.rows[0].selected {
+                fill_round_rect(
+                    target,
+                    &brush,
+                    layout.x + space_2,
+                    theme_row_y,
+                    layout.width - space_2 * 2.0,
+                    layout.row_height,
+                    6.0,
+                    select,
+                )?;
+            }
+            self.text(
+                target,
+                &brush,
+                &settings.rows[0].label,
+                layout.x + space_3 + 4.0,
+                theme_row_y,
+                200.0,
+                layout.row_height,
+                11.5,
+                ink,
+                false,
+                TextAlign::Leading,
+            )?;
+            let segment_width = 72.0;
+            let segment_x = layout.x + layout.width - space_3 - segment_width * 2.0 - 4.0;
+            for (index, label) in ["浅色", "暗色"].iter().enumerate() {
+                let active = (index == 1) == model.dark;
+                let x = segment_x + index as f32 * (segment_width + 4.0);
+                fill_round_rect(
+                    target,
+                    &brush,
+                    x,
+                    theme_row_y + 4.0,
+                    segment_width,
+                    24.0,
+                    5.0,
+                    if active { select } else { edge_soft },
+                )?;
+                if active {
+                    stroke_round_rect(
                         target,
                         &brush,
-                        layout.x + space_3,
-                        row_y,
-                        layout.width - space_3 * 2.0,
-                        hair,
-                        edge_soft,
+                        x,
+                        theme_row_y + 4.0,
+                        segment_width,
+                        24.0,
+                        5.0,
+                        brand,
                     )?;
                 }
+                self.text(
+                    target,
+                    &brush,
+                    label,
+                    x,
+                    theme_row_y + 4.0,
+                    segment_width,
+                    24.0,
+                    10.5,
+                    if active { ink } else { ink_3 },
+                    false,
+                    TextAlign::Center,
+                )?;
+            }
+
+            self.text_weight(
+                target,
+                &brush,
+                "编辑器",
+                layout.x + space_3,
+                layout.font_top - 24.0,
+                160.0,
+                20.0,
+                10.0,
+                ink_3,
+                false,
+                TextAlign::Leading,
+                600,
+            )?;
+            for (index, row) in settings.rows.iter().enumerate().take(3).skip(1) {
+                let row_y = if index == 1 {
+                    layout.font_top
+                } else {
+                    layout.line_top
+                };
                 if row.selected {
                     fill_round_rect(
                         target,
@@ -1781,60 +3066,313 @@ impl Renderer {
                         row_y,
                         layout.width - space_2 * 2.0,
                         layout.row_height,
-                        4.0,
+                        6.0,
                         select,
-                    )?;
-                    fill_rect(
-                        target,
-                        &brush,
-                        layout.x + space_2,
-                        row_y + 6.0,
-                        hair * 2.0,
-                        layout.row_height - 12.0,
-                        brand,
                     )?;
                 }
                 self.text(
                     target,
                     &brush,
                     &row.label,
-                    layout.x + space_3 + 8.0,
+                    layout.x + space_3 + 4.0,
                     row_y,
-                    280.0,
+                    200.0,
                     layout.row_height,
-                    12.0,
-                    if row.selected { ink } else { ink_3 },
+                    11.5,
+                    ink,
                     false,
                     TextAlign::Leading,
                 )?;
+                let (values, width, active_value): ([f32; 5], f32, f32) = if index == 1 {
+                    (
+                        [10.0, 11.0, 12.0, 13.0, 15.0],
+                        30.0,
+                        row.value
+                            .split_whitespace()
+                            .next()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(13.0),
+                    )
+                } else {
+                    (
+                        [60.0, 80.0, 100.0, 120.0, 160.0],
+                        46.0,
+                        row.value
+                            .split_whitespace()
+                            .next()
+                            .and_then(|value| value.parse().ok())
+                            .unwrap_or(100.0),
+                    )
+                };
+                let total_width = values.len() as f32 * width + (values.len() - 1) as f32 * 4.0;
+                let start_x = layout.x + layout.width - space_3 - total_width;
+                for (slot, value) in values.iter().enumerate() {
+                    let x = start_x + slot as f32 * (width + 4.0);
+                    let active = (*value - active_value).abs() < 0.5;
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        x,
+                        row_y + 4.0,
+                        width,
+                        24.0,
+                        5.0,
+                        if active { select } else { edge_soft },
+                    )?;
+                    if active {
+                        stroke_round_rect(target, &brush, x, row_y + 4.0, width, 24.0, 5.0, brand)?;
+                    }
+                    self.text(
+                        target,
+                        &brush,
+                        &format!("{value:.0}"),
+                        x,
+                        row_y + 4.0,
+                        width,
+                        24.0,
+                        9.5,
+                        if active { ink } else { ink_3 },
+                        false,
+                        TextAlign::Center,
+                    )?;
+                }
+            }
+
+            self.text_weight(
+                target,
+                &brush,
+                "快捷键",
+                layout.x + space_3,
+                layout.shortcut_top - 26.0,
+                160.0,
+                20.0,
+                10.0,
+                ink_3,
+                false,
+                TextAlign::Leading,
+                600,
+            )?;
+            for (slot, row) in settings.rows.iter().enumerate().skip(3) {
+                let shortcut = slot - 3;
+                let column = shortcut % 2;
+                let line = shortcut / 2;
+                let x = layout.x + space_3 + column as f32 * (layout.column_width + space_3);
+                let y = layout.shortcut_top + line as f32 * layout.shortcut_row_height;
+                if y + layout.shortcut_row_height > layout.update_top - 26.0 {
+                    break;
+                }
+                if row.selected {
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        x - 4.0,
+                        y,
+                        layout.column_width + 8.0,
+                        layout.shortcut_row_height,
+                        5.0,
+                        select,
+                    )?;
+                }
                 self.text(
                     target,
                     &brush,
-                    if row.capturing {
-                        "按快捷键… (Esc 取消)"
-                    } else {
-                        &row.value
-                    },
-                    layout.x + layout.width - 290.0,
-                    row_y,
-                    266.0,
-                    layout.row_height,
+                    &row.label,
+                    x,
+                    y,
+                    layout.column_width - 90.0,
+                    layout.shortcut_row_height,
                     11.0,
-                    if row.capturing { brand } else { ink },
+                    if row.selected { ink } else { ink_2 },
+                    false,
+                    TextAlign::Leading,
+                )?;
+                let value = if row.capturing {
+                    "按快捷键…".to_string()
+                } else {
+                    row.value.clone()
+                };
+                let badge_width = (self.measure(&value, 9.5, true)? + 14.0).max(44.0);
+                let badge_x = x + layout.column_width - badge_width;
+                fill_round_rect(
+                    target,
+                    &brush,
+                    badge_x,
+                    y + 4.0,
+                    badge_width,
+                    20.0,
+                    5.0,
+                    if row.capturing { select } else { edge_soft },
+                )?;
+                if row.capturing {
+                    stroke_round_rect(
+                        target,
+                        &brush,
+                        badge_x,
+                        y + 4.0,
+                        badge_width,
+                        20.0,
+                        5.0,
+                        brand,
+                    )?;
+                }
+                self.text(
+                    target,
+                    &brush,
+                    &value,
+                    badge_x,
+                    y + 4.0,
+                    badge_width,
+                    20.0,
+                    9.5,
+                    if row.capturing { brand } else { ink_3 },
                     true,
-                    TextAlign::Trailing,
+                    TextAlign::Center,
+                )?;
+            }
+            hairline_h(
+                target,
+                &brush,
+                layout.x + space_2,
+                layout.update_top - 26.0,
+                layout.width - space_2 * 2.0,
+                hair,
+                edge_soft,
+            )?;
+            self.text_weight(
+                target,
+                &brush,
+                "更新",
+                layout.x + space_3,
+                layout.update_top - 22.0,
+                160.0,
+                18.0,
+                10.0,
+                ink_3,
+                false,
+                TextAlign::Leading,
+                600,
+            )?;
+            let update_summary = format!(
+                "Nib v{} · {}",
+                settings.update.version, settings.update.status
+            );
+            let (toggle_x, toggle_y, toggle_w, toggle_h) = layout.update_toggle_rect();
+            let (btn_x, btn_y, btn_w, btn_h) = layout.update_button_rect();
+            self.text(
+                target,
+                &brush,
+                &update_summary,
+                layout.x + space_3,
+                layout.update_top,
+                (toggle_x - (layout.x + space_3) - 8.0).max(120.0),
+                layout.row_height,
+                11.0,
+                if settings.update.action_primary {
+                    brand
+                } else {
+                    ink_2
+                },
+                false,
+                TextAlign::Leading,
+            )?;
+            let toggle_label = if settings.update.auto_check {
+                "启动检查: 开"
+            } else {
+                "启动检查: 关"
+            };
+            fill_round_rect(
+                target,
+                &brush,
+                toggle_x,
+                toggle_y,
+                toggle_w,
+                toggle_h,
+                5.0,
+                if settings.update.auto_check {
+                    select
+                } else {
+                    edge_soft
+                },
+            )?;
+            if settings.update.auto_check {
+                stroke_round_rect(
+                    target, &brush, toggle_x, toggle_y, toggle_w, toggle_h, 5.0, brand,
                 )?;
             }
             self.text(
                 target,
                 &brush,
-                "上下选择 · 左右调整 · Enter 重绑快捷键 · Esc 关闭",
+                toggle_label,
+                toggle_x,
+                toggle_y,
+                toggle_w,
+                toggle_h,
+                10.0,
+                if settings.update.auto_check {
+                    ink
+                } else {
+                    ink_3
+                },
+                false,
+                TextAlign::Center,
+            )?;
+            fill_round_rect(
+                target,
+                &brush,
+                btn_x,
+                btn_y,
+                btn_w,
+                btn_h,
+                5.0,
+                if settings.update.action_primary {
+                    brand
+                } else {
+                    edge_soft
+                },
+            )?;
+            if !settings.update.action_primary {
+                stroke_round_rect(target, &brush, btn_x, btn_y, btn_w, btn_h, 5.0, edge)?;
+            }
+            self.text_weight(
+                target,
+                &brush,
+                &settings.update.action_label,
+                btn_x,
+                btn_y,
+                btn_w,
+                btn_h,
+                10.5,
+                if settings.update.action_primary {
+                    self.tokens.color("app", model.dark)
+                } else if settings.update.busy {
+                    ink_3
+                } else {
+                    ink
+                },
+                false,
+                TextAlign::Center,
+                if settings.update.action_primary {
+                    600
+                } else {
+                    500
+                },
+            )?;
+            let capturing = settings.rows.iter().any(|row| row.capturing);
+            let capture_hint = if capturing {
+                "正在捕获快捷键 · 按下组合键完成 · Esc 取消"
+            } else {
+                "上下选择 · 左右调整 · Enter 重绑快捷键 · Esc 关闭"
+            };
+            self.text(
+                target,
+                &brush,
+                capture_hint,
                 layout.x + space_3,
                 layout.y + layout.height - 32.0,
                 layout.width - space_3 * 2.0,
                 24.0,
                 10.0,
-                ink_3,
+                if capturing { danger } else { ink_3 },
                 false,
                 TextAlign::Leading,
             )?;
@@ -1959,6 +3497,35 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn text_weight(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        text: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        size: f32,
+        color: u32,
+        mono: bool,
+        align: TextAlign,
+        weight: u16,
+    ) -> windows::core::Result<()> {
+        set_color(brush, color)?;
+        let layout = self.layout_weight(text, size, mono, align, width, height, weight)?;
+        unsafe {
+            target.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                &layout,
+                &brush.0,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+
     fn measure(&mut self, text: &str, size: f32, mono: bool) -> windows::core::Result<f32> {
         let layout = self.layout(text, size, mono, TextAlign::Leading, 10_000.0, 100.0)?;
         let mut metrics = unsafe { std::mem::zeroed() };
@@ -1987,22 +3554,28 @@ impl Renderer {
         size: f32,
         mono: bool,
         align: TextAlign,
+        weight: u16,
     ) -> windows::core::Result<IDWriteTextFormat> {
         let key = FormatKey {
             size_q: (size * 64.0).round() as u32,
             mono,
             align,
+            weight,
         };
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
         }
-        let family = HSTRING::from(if mono { "Consolas" } else { "Segoe UI" });
+        let family = HSTRING::from(if mono {
+            self.mono_font.as_str()
+        } else {
+            self.sans_font.as_str()
+        });
         let locale = HSTRING::from("zh-cn");
         let format = unsafe {
             self.dwrite.CreateTextFormat(
                 &family,
                 None,
-                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_WEIGHT(weight as i32),
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
                 size,
@@ -2035,27 +3608,52 @@ impl Renderer {
         active: bool,
         dirty: bool,
         show_close: bool,
+        close_hover: bool,
         raised: u32,
         brand: u32,
         chrome: u32,
         edge_soft: u32,
+        hover_bg: u32,
         ink: u32,
         ink_3: u32,
     ) -> windows::core::Result<()> {
-        let border = if active { brand } else { edge_soft };
-        let fill = if active { raised } else { chrome };
-        fill_round_rect(target, brush, x, y, width, height, 6.0, border)?;
-        fill_round_rect(
+        if active {
+            fill_rect(target, brush, x, y, width, height, raised)?;
+            fill_round_rect(target, brush, x, y + 1.0, width, 2.0, 1.0, brand)?;
+        } else {
+            fill_rect(target, brush, x, y, width, height, chrome)?;
+            if show_close {
+                fill_round_rect(
+                    target,
+                    brush,
+                    x + 2.0,
+                    y + 3.0,
+                    width - 4.0,
+                    height - 6.0,
+                    5.0,
+                    edge_soft,
+                )?;
+            }
+            hairline_v(
+                target,
+                brush,
+                x + width,
+                y + 8.0,
+                height - 16.0,
+                1.0,
+                edge_soft,
+            )?;
+        }
+        self.icon(
             target,
             brush,
-            x + 1.0,
-            y + 1.0,
-            width - 2.0,
-            height - 2.0,
-            5.0,
-            fill,
+            Icon::File,
+            x + 14.0,
+            y + height / 2.0,
+            12.0,
+            ink_3,
+            tokens_stroke(&self.tokens),
         )?;
-        icon_file(target, brush, x + 14.0, y + height / 2.0, 12.0, ink_3)?;
         let title_width = if show_close {
             width - 48.0
         } else {
@@ -2069,27 +3667,48 @@ impl Renderer {
             y,
             title_width,
             height,
-            12.0,
+            11.5,
             if active { ink } else { ink_3 },
             false,
             TextAlign::Leading,
         )?;
-        if dirty {
+        if dirty && !show_close {
             let dot_x = if show_close {
                 x + width - 24.0
             } else {
                 x + width - 12.0
             };
-            circle(target, brush, dot_x, y + height / 2.0, 2.2, brand)?;
-        }
-        if show_close {
-            icon_close(
+            fill_round_rect(
                 target,
                 brush,
-                x + width - 13.0,
+                dot_x - 2.2,
+                y + height / 2.0 - 2.2,
+                4.4,
+                4.4,
+                2.2,
+                brand,
+            )?;
+        }
+        if show_close {
+            fill_round_rect(
+                target,
+                brush,
+                x + width - 23.0,
+                y + height / 2.0 - 8.0,
+                16.0,
+                16.0,
+                4.0,
+                if close_hover { hover_bg } else { edge_soft },
+            )?;
+            self.icon(
+                target,
+                brush,
+                Icon::Close,
+                x + width - 15.0,
                 y + height / 2.0,
-                6.0,
-                ink_3,
+                7.0,
+                if close_hover { ink } else { ink_3 },
+                tokens_stroke(&self.tokens),
             )?;
         }
         Ok(())
@@ -2141,7 +3760,411 @@ impl Renderer {
     }
 }
 
+fn build_icon(factory: &ID2D1Factory, icon: Icon) -> windows::core::Result<ID2D1PathGeometry> {
+    let geometry = unsafe { factory.CreatePathGeometry()? };
+    let sink = unsafe { geometry.Open()? };
+    let simplified: &ID2D1SimplifiedGeometrySink = (&sink).into();
+    match icon {
+        Icon::Explorer => {
+            figure(
+                &sink,
+                simplified,
+                &[
+                    (0.1, 0.3),
+                    (0.38, 0.3),
+                    (0.46, 0.38),
+                    (0.9, 0.38),
+                    (0.9, 0.8),
+                    (0.1, 0.8),
+                ],
+                true,
+            );
+        }
+        Icon::Search => {
+            circle_path(&sink, simplified, 0.42, 0.42, 0.28);
+            figure(&sink, simplified, &[(0.64, 0.64), (0.88, 0.88)], false);
+        }
+        Icon::Command => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.3, 0.3), (0.7, 0.3), (0.7, 0.7), (0.3, 0.7)],
+                true,
+            );
+            for (x, y) in [(0.22, 0.22), (0.78, 0.22), (0.22, 0.78), (0.78, 0.78)] {
+                circle_path(&sink, simplified, x, y, 0.12);
+            }
+        }
+        Icon::Settings => {
+            let mut points = Vec::with_capacity(16);
+            for index in 0..16 {
+                let angle = index as f32 * std::f32::consts::TAU / 16.0;
+                let radius = if index % 2 == 0 { 0.38 } else { 0.26 };
+                points.push((0.5 + angle.cos() * radius, 0.5 + angle.sin() * radius));
+            }
+            figure(&sink, simplified, &points, true);
+            circle_path(&sink, simplified, 0.5, 0.5, 0.11);
+        }
+        Icon::Panel => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.12, 0.18), (0.88, 0.18), (0.88, 0.82), (0.12, 0.82)],
+                true,
+            );
+            figure(&sink, simplified, &[(0.38, 0.18), (0.38, 0.82)], false);
+        }
+        Icon::NewFile => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.2, 0.1), (0.58, 0.1), (0.8, 0.32), (0.8, 0.9), (0.2, 0.9)],
+                true,
+            );
+            figure(
+                &sink,
+                simplified,
+                &[(0.58, 0.1), (0.58, 0.32), (0.8, 0.32)],
+                false,
+            );
+            figure(&sink, simplified, &[(0.5, 0.5), (0.5, 0.74)], false);
+            figure(&sink, simplified, &[(0.38, 0.62), (0.62, 0.62)], false);
+        }
+        Icon::Refresh => {
+            arc(&sink, simplified, 0.5, 0.5, 0.3, -0.45, 4.4);
+            figure(&sink, simplified, &[(0.62, 0.14), (0.84, 0.14)], false);
+            figure(&sink, simplified, &[(0.84, 0.14), (0.84, 0.36)], false);
+        }
+        Icon::Filter => {
+            figure(&sink, simplified, &[(0.16, 0.28), (0.84, 0.28)], false);
+            figure(&sink, simplified, &[(0.3, 0.5), (0.7, 0.5)], false);
+            figure(&sink, simplified, &[(0.43, 0.72), (0.57, 0.72)], false);
+        }
+        Icon::Folder => {
+            figure(
+                &sink,
+                simplified,
+                &[
+                    (0.12, 0.28),
+                    (0.4, 0.28),
+                    (0.48, 0.38),
+                    (0.88, 0.38),
+                    (0.88, 0.78),
+                    (0.12, 0.78),
+                ],
+                true,
+            );
+        }
+        Icon::ChevronRight => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.36, 0.2), (0.64, 0.5), (0.36, 0.8)],
+                false,
+            );
+        }
+        Icon::ChevronDown => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.2, 0.36), (0.5, 0.64), (0.8, 0.36)],
+                false,
+            );
+        }
+        Icon::ChevronUp => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.2, 0.64), (0.5, 0.36), (0.8, 0.64)],
+                false,
+            );
+        }
+        Icon::File => {
+            figure(
+                &sink,
+                simplified,
+                &[
+                    (0.22, 0.1),
+                    (0.58, 0.1),
+                    (0.8, 0.32),
+                    (0.8, 0.9),
+                    (0.22, 0.9),
+                ],
+                true,
+            );
+            figure(
+                &sink,
+                simplified,
+                &[(0.58, 0.1), (0.58, 0.32), (0.8, 0.32)],
+                false,
+            );
+        }
+        Icon::Sun => {
+            circle_path(&sink, simplified, 0.5, 0.5, 0.18);
+            for index in 0..8 {
+                let angle = index as f32 * std::f32::consts::TAU / 8.0;
+                let inner = 0.31;
+                let outer = 0.44;
+                figure(
+                    &sink,
+                    simplified,
+                    &[
+                        (0.5 + angle.cos() * inner, 0.5 + angle.sin() * inner),
+                        (0.5 + angle.cos() * outer, 0.5 + angle.sin() * outer),
+                    ],
+                    false,
+                );
+            }
+        }
+        Icon::Moon => {
+            bezier_figure(
+                &sink,
+                simplified,
+                (0.64, 0.12),
+                &[
+                    ((0.3, 0.18), (0.14, 0.5), (0.24, 0.74)),
+                    ((0.34, 0.94), (0.66, 0.98), (0.84, 0.78)),
+                    ((0.62, 0.72), (0.5, 0.4), (0.74, 0.18)),
+                ],
+                true,
+            );
+        }
+        Icon::Minimize => {
+            figure(&sink, simplified, &[(0.16, 0.5), (0.84, 0.5)], false);
+        }
+        Icon::Maximize => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.18, 0.18), (0.82, 0.18), (0.82, 0.82), (0.18, 0.82)],
+                true,
+            );
+        }
+        Icon::Restore => {
+            figure(
+                &sink,
+                simplified,
+                &[(0.16, 0.3), (0.7, 0.3), (0.7, 0.84), (0.16, 0.84)],
+                true,
+            );
+            figure(
+                &sink,
+                simplified,
+                &[
+                    (0.3, 0.3),
+                    (0.3, 0.16),
+                    (0.84, 0.16),
+                    (0.84, 0.7),
+                    (0.7, 0.7),
+                ],
+                false,
+            );
+        }
+        Icon::Close => {
+            figure(&sink, simplified, &[(0.2, 0.2), (0.8, 0.8)], false);
+            figure(&sink, simplified, &[(0.2, 0.8), (0.8, 0.2)], false);
+        }
+    }
+    unsafe { simplified.Close()? };
+    Ok(geometry)
+}
+
+fn build_filled_polygon(
+    factory: &ID2D1Factory,
+    points: &[(f32, f32)],
+) -> windows::core::Result<ID2D1PathGeometry> {
+    let geometry = unsafe { factory.CreatePathGeometry()? };
+    let sink = unsafe { geometry.Open()? };
+    let simplified: &ID2D1SimplifiedGeometrySink = (&sink).into();
+    if let Some((x, y)) = points.first() {
+        unsafe {
+            simplified.BeginFigure(Vector2 { X: *x, Y: *y }, D2D1_FIGURE_BEGIN_FILLED);
+            for (px, py) in &points[1..] {
+                sink.AddLine(Vector2 { X: *px, Y: *py });
+            }
+            simplified.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+    }
+    unsafe { simplified.Close()? };
+    Ok(geometry)
+}
+
+fn figure(
+    sink: &ID2D1GeometrySink,
+    simplified: &ID2D1SimplifiedGeometrySink,
+    points: &[(f32, f32)],
+    closed: bool,
+) {
+    let Some((x, y)) = points.first() else {
+        return;
+    };
+    unsafe {
+        simplified.BeginFigure(Vector2 { X: *x, Y: *y }, D2D1_FIGURE_BEGIN_HOLLOW);
+        for (x, y) in &points[1..] {
+            sink.AddLine(Vector2 { X: *x, Y: *y });
+        }
+        simplified.EndFigure(if closed {
+            D2D1_FIGURE_END_CLOSED
+        } else {
+            D2D1_FIGURE_END_OPEN
+        });
+    }
+}
+
+type CubicSegment = ((f32, f32), (f32, f32), (f32, f32));
+
+fn bezier_figure(
+    sink: &ID2D1GeometrySink,
+    simplified: &ID2D1SimplifiedGeometrySink,
+    start: (f32, f32),
+    segments: &[CubicSegment],
+    closed: bool,
+) {
+    unsafe {
+        simplified.BeginFigure(
+            Vector2 {
+                X: start.0,
+                Y: start.1,
+            },
+            D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        for (control1, control2, end) in segments {
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    X: control1.0,
+                    Y: control1.1,
+                },
+                point2: Vector2 {
+                    X: control2.0,
+                    Y: control2.1,
+                },
+                point3: Vector2 { X: end.0, Y: end.1 },
+            });
+        }
+        simplified.EndFigure(if closed {
+            D2D1_FIGURE_END_CLOSED
+        } else {
+            D2D1_FIGURE_END_OPEN
+        });
+    }
+}
+
+fn circle_path(
+    sink: &ID2D1GeometrySink,
+    simplified: &ID2D1SimplifiedGeometrySink,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) {
+    let k = 0.552_284_8 * radius;
+    bezier_figure(
+        sink,
+        simplified,
+        (cx + radius, cy),
+        &[
+            (
+                (cx + radius, cy + k),
+                (cx + k, cy + radius),
+                (cx, cy + radius),
+            ),
+            (
+                (cx - k, cy + radius),
+                (cx - radius, cy + k),
+                (cx - radius, cy),
+            ),
+            (
+                (cx - radius, cy - k),
+                (cx - k, cy - radius),
+                (cx, cy - radius),
+            ),
+            (
+                (cx + k, cy - radius),
+                (cx + radius, cy - k),
+                (cx + radius, cy),
+            ),
+        ],
+        true,
+    );
+}
+
+fn arc(
+    sink: &ID2D1GeometrySink,
+    simplified: &ID2D1SimplifiedGeometrySink,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    start: f32,
+    end: f32,
+) {
+    let steps = ((end - start).abs() / (std::f32::consts::FRAC_PI_2)).ceil() as usize;
+    let steps = steps.max(1);
+    let step = (end - start) / steps as f32;
+    let start_point = (cx + radius * start.cos(), cy + radius * start.sin());
+    unsafe {
+        simplified.BeginFigure(
+            Vector2 {
+                X: start_point.0,
+                Y: start_point.1,
+            },
+            D2D1_FIGURE_BEGIN_HOLLOW,
+        );
+        for index in 0..steps {
+            let a0 = start + step * index as f32;
+            let a1 = a0 + step;
+            let k = 4.0 / 3.0 * (step / 4.0).tan();
+            let p0 = (cx + radius * a0.cos(), cy + radius * a0.sin());
+            let p3 = (cx + radius * a1.cos(), cy + radius * a1.sin());
+            let t0 = (-a0.sin(), a0.cos());
+            let t1 = (-a1.sin(), a1.cos());
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    X: p0.0 + t0.0 * radius * k,
+                    Y: p0.1 + t0.1 * radius * k,
+                },
+                point2: Vector2 {
+                    X: p3.0 - t1.0 * radius * k,
+                    Y: p3.1 - t1.1 * radius * k,
+                },
+                point3: Vector2 { X: p3.0, Y: p3.1 },
+            });
+        }
+        simplified.EndFigure(D2D1_FIGURE_END_OPEN);
+    }
+}
+
 struct Brush(ID2D1SolidColorBrush);
+
+fn tokens_stroke(tokens: &Tokens) -> f32 {
+    tokens.px("icon-stroke")
+}
+
+fn file_icon_color(tokens: &Tokens, name: &str, dark: bool) -> u32 {
+    let lower = name.to_lowercase();
+    let token = if lower.ends_with(".rs") {
+        "file-rust"
+    } else if lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+    {
+        "file-script"
+    } else if lower.ends_with(".py") {
+        "file-python"
+    } else if lower.ends_with(".json") || lower.ends_with(".toml") || lower.ends_with(".yaml") {
+        "file-data"
+    } else if lower.ends_with(".md") {
+        "file-markdown"
+    } else if lower.ends_with(".c")
+        || lower.ends_with(".h")
+        || lower.ends_with(".cpp")
+        || lower.ends_with(".hpp")
+    {
+        "file-native"
+    } else {
+        "syntax-comment"
+    };
+    tokens.color(token, dark)
+}
 
 fn render_target_properties(scale: f32) -> D2D1_RENDER_TARGET_PROPERTIES {
     D2D1_RENDER_TARGET_PROPERTIES {
@@ -2190,12 +4213,38 @@ pub fn color(value: u32) -> D2D1_COLOR_F {
         r: ((value >> 16) & 0xFF) as f32 / 255.0,
         g: ((value >> 8) & 0xFF) as f32 / 255.0,
         b: (value & 0xFF) as f32 / 255.0,
-        a: 1.0,
+        a: ((value >> 24) & 0xFF) as f32 / 255.0,
     }
 }
 
 fn set_color(brush: &Brush, value: u32) -> windows::core::Result<()> {
     unsafe { brush.0.SetColor(&color(value)) };
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_round_rect(
+    target: &ID2D1RenderTarget,
+    brush: &Brush,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    value: u32,
+) -> windows::core::Result<()> {
+    set_color(brush, value)?;
+    let rect = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + width,
+            bottom: y + height,
+        },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe { target.DrawRoundedRectangle(&rect, &brush.0, 1.0, None) };
     Ok(())
 }
 
@@ -2290,426 +4339,6 @@ fn canvas_vline(
     hairline_v(target, brush, x, y, height, hair, value)
 }
 
-fn line(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    x1: f32,
-    y1: f32,
-    x2: f32,
-    y2: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    set_color(brush, color_value)?;
-    unsafe {
-        target.DrawLine(
-            Vector2::new(x1, y1),
-            Vector2::new(x2, y2),
-            &brush.0,
-            1.5,
-            None,
-        );
-    }
-    Ok(())
-}
-
-fn stroke_rect(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    set_color(brush, color_value)?;
-    let rect = D2D_RECT_F {
-        left: x,
-        top: y,
-        right: x + width,
-        bottom: y + height,
-    };
-    unsafe { target.DrawRectangle(&rect, &brush.0, 1.5, None) };
-    Ok(())
-}
-
-fn circle(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    set_color(brush, color_value)?;
-    let ellipse = D2D1_ELLIPSE {
-        point: Vector2::new(cx, cy),
-        radiusX: radius,
-        radiusY: radius,
-    };
-    unsafe { target.DrawEllipse(&ellipse, &brush.0, 1.5, None) };
-    Ok(())
-}
-
-fn icon_search(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let radius = (size / 3.0).max(2.0);
-    circle(target, brush, cx - 1.0, cy - 1.0, radius, color_value)?;
-    line(
-        target,
-        brush,
-        cx - 1.0 + radius,
-        cy - 1.0 + radius,
-        cx + size / 2.0,
-        cy + size / 2.0,
-        color_value,
-    )
-}
-
-fn icon_settings(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let radius = (size / 4.0).max(2.0);
-    circle(target, brush, cx, cy, radius, color_value)?;
-    for index in 0..8 {
-        let angle = index as f32 * std::f32::consts::TAU / 8.0;
-        line(
-            target,
-            brush,
-            cx + angle.cos() * (radius + 1.0),
-            cy + angle.sin() * (radius + 1.0),
-            cx + angle.cos() * (size / 2.0),
-            cy + angle.sin() * (size / 2.0),
-            color_value,
-        )?;
-    }
-    Ok(())
-}
-
-fn icon_minimize(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    line(
-        target,
-        brush,
-        cx - size / 2.0,
-        cy,
-        cx + size / 2.0,
-        cy,
-        color_value,
-    )
-}
-
-fn icon_maximize(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    stroke_rect(
-        target,
-        brush,
-        cx - size / 2.0,
-        cy - size / 2.0,
-        size,
-        size,
-        color_value,
-    )
-}
-
-fn icon_close(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let half = size / 2.0;
-    line(
-        target,
-        brush,
-        cx - half,
-        cy - half,
-        cx + half,
-        cy + half,
-        color_value,
-    )?;
-    line(
-        target,
-        brush,
-        cx - half,
-        cy + half,
-        cx + half,
-        cy - half,
-        color_value,
-    )
-}
-
-fn icon_folder(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let width = size;
-    let height = size * 0.75;
-    let x = cx - width / 2.0;
-    let y = cy - height / 2.0;
-    stroke_rect(target, brush, x, y, width, height, color_value)
-}
-
-fn icon_outline(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let left = cx - size / 2.0;
-    let right = cx + size / 2.0;
-    line(
-        target,
-        brush,
-        left,
-        cy - size / 3.0,
-        right,
-        cy - size / 3.0,
-        color_value,
-    )?;
-    line(
-        target,
-        brush,
-        left + size / 5.0,
-        cy,
-        right - size / 5.0,
-        cy,
-        color_value,
-    )?;
-    line(
-        target,
-        brush,
-        left,
-        cy + size / 3.0,
-        right,
-        cy + size / 3.0,
-        color_value,
-    )
-}
-
-fn icon_history(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let radius = (size / 3.0).max(2.0);
-    circle(target, brush, cx, cy, radius, color_value)?;
-    line(target, brush, cx, cy, cx, cy - radius / 2.0, color_value)?;
-    line(target, brush, cx, cy, cx + radius / 2.0, cy, color_value)
-}
-
-fn icon_plus(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    line(
-        target,
-        brush,
-        cx - size / 2.0,
-        cy,
-        cx + size / 2.0,
-        cy,
-        color_value,
-    )?;
-    line(
-        target,
-        brush,
-        cx,
-        cy - size / 2.0,
-        cx,
-        cy + size / 2.0,
-        color_value,
-    )
-}
-
-fn icon_refresh(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let radius = (size / 3.0).max(2.0);
-    circle(target, brush, cx, cy, radius, color_value)?;
-    line(
-        target,
-        brush,
-        cx + radius - 1.0,
-        cy - radius,
-        cx + radius,
-        cy - radius + 3.0,
-        color_value,
-    )
-}
-
-fn icon_panel(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let x = cx - size / 2.0;
-    let y = cy - size / 3.0;
-    stroke_rect(target, brush, x, y, size, size * 2.0 / 3.0, color_value)?;
-    line(
-        target,
-        brush,
-        x + size / 3.0,
-        y,
-        x + size / 3.0,
-        y + size * 2.0 / 3.0,
-        color_value,
-    )
-}
-
-fn icon_chevron(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    line(
-        target,
-        brush,
-        cx - radius / 2.0,
-        cy - radius,
-        cx + radius / 2.0,
-        cy,
-        color_value,
-    )?;
-    line(
-        target,
-        brush,
-        cx + radius / 2.0,
-        cy,
-        cx - radius / 2.0,
-        cy + radius,
-        color_value,
-    )
-}
-
-fn icon_chevron_up(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    line(
-        target,
-        brush,
-        cx - radius / 2.0,
-        cy + radius / 2.0,
-        cx,
-        cy - radius / 2.0,
-        color_value,
-    )?;
-    line(
-        target,
-        brush,
-        cx,
-        cy - radius / 2.0,
-        cx + radius / 2.0,
-        cy + radius / 2.0,
-        color_value,
-    )
-}
-
-fn icon_chevron_down(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    line(
-        target,
-        brush,
-        cx - radius / 2.0,
-        cy - radius / 2.0,
-        cx,
-        cy + radius / 2.0,
-        color_value,
-    )?;
-    line(
-        target,
-        brush,
-        cx,
-        cy + radius / 2.0,
-        cx + radius / 2.0,
-        cy - radius / 2.0,
-        color_value,
-    )
-}
-
-fn icon_file(
-    target: &ID2D1RenderTarget,
-    brush: &Brush,
-    cx: f32,
-    cy: f32,
-    size: f32,
-    color_value: u32,
-) -> windows::core::Result<()> {
-    let width = size * 0.75;
-    let height = size;
-    let x = cx - width / 2.0;
-    let y = cy - height / 2.0;
-    stroke_rect(target, brush, x, y, width, height, color_value)?;
-    line(
-        target,
-        brush,
-        x + 2.0,
-        y + height / 2.0,
-        x + width - 2.0,
-        y + height / 2.0,
-        color_value,
-    )
-}
-
 fn line_text(mode: Mode, index: usize) -> String {
     match mode {
         Mode::Virtual => virtual_line(index),
@@ -2788,4 +4417,55 @@ pub fn tab_width(available_width: f32, count: usize) -> f32 {
     }
     let fitted = (available_width - 4.0) / count as f32 - 4.0;
     fitted.clamp(96.0, 160.0)
+}
+
+pub const SIDEBAR_FILTER_Y: f32 = 76.0;
+pub const SIDEBAR_FILTER_H: f32 = 28.0;
+pub const SIDEBAR_TREE_Y: f32 = 112.0;
+pub const SIDEBAR_ROW_H: f32 = 24.0;
+
+#[cfg(test)]
+mod tests {
+    use super::{title_action_at, title_action_rect, Renderer, TitleAction};
+
+    #[test]
+    fn target_generation_invalidates_cached_brush() {
+        let mut renderer = Renderer::new().expect("DirectWrite factory");
+        let generation = renderer.target_generation;
+        renderer.brush_generation = generation;
+
+        renderer.release_target_resources();
+
+        assert_ne!(renderer.target_generation, generation);
+        assert_ne!(renderer.brush_generation, renderer.target_generation);
+        assert!(renderer.brush.is_none());
+    }
+
+    #[test]
+    fn title_actions_cover_disjoint_window_control_regions() {
+        let width = 1280.0;
+        let title_height = 36.0;
+        let actions = [
+            TitleAction::Settings,
+            TitleAction::Theme,
+            TitleAction::Search,
+            TitleAction::Minimize,
+            TitleAction::Maximize,
+            TitleAction::Close,
+        ];
+        for action in actions {
+            let (left, _, button_width, _) = title_action_rect(action, width, title_height);
+            assert_eq!(
+                title_action_at(width, title_height, left + button_width / 2.0, 18.0),
+                Some(action)
+            );
+        }
+        let (close_x, _, close_width, _) =
+            title_action_rect(TitleAction::Close, width, title_height);
+        assert_eq!(close_x + close_width, width);
+        assert_eq!(
+            title_action_at(width, title_height, close_x - 1.0, 18.0),
+            Some(TitleAction::Maximize)
+        );
+    }
 }

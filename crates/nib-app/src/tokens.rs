@@ -17,6 +17,10 @@ impl Tokens {
     pub fn px(&self, name: &str) -> f32 {
         length_token(name)
     }
+
+    pub fn string(&self, name: &str) -> &'static str {
+        string_token(name)
+    }
 }
 
 #[cfg(test)]
