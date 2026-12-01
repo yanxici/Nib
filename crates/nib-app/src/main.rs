@@ -445,6 +445,7 @@ struct TabSlot {
     document: Option<Document>,
     top_line: usize,
     scroll_x: f32,
+    max_content_px: f32,
     external_ack: Option<FileStamp>,
     external_missing_ack: bool,
 }
@@ -672,6 +673,38 @@ fn ime_commit_required(composition: Option<(i32, i32)>) -> bool {
     composition.is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_horizontal_scroll(
+    current_scroll_x: f32,
+    sticky_max_content_px: f32,
+    visible_max_line_px: f32,
+    doc_max_line_px: f32,
+    cursor_px: f32,
+    viewport_w: f32,
+    mono_advance: f32,
+    follow_cursor_x: bool,
+) -> (f32, f32, f32) {
+    let next_max_content_px = sticky_max_content_px
+        .max(visible_max_line_px)
+        .max(doc_max_line_px)
+        .max(cursor_px);
+    let max_scroll_x = (next_max_content_px + 32.0 - viewport_w).max(0.0);
+    let mut scroll_x = current_scroll_x;
+    if follow_cursor_x {
+        let margin = (mono_advance * 4.0).min(viewport_w * 0.25);
+        if cursor_px < scroll_x {
+            scroll_x = (cursor_px - margin).max(0.0);
+        } else if cursor_px > scroll_x + viewport_w - margin {
+            scroll_x = (cursor_px - viewport_w + margin).max(0.0);
+        }
+    }
+    (
+        scroll_x.clamp(0.0, max_scroll_x),
+        max_scroll_x,
+        next_max_content_px,
+    )
+}
+
 fn read_tree_dir(path: &Path) -> Option<Vec<TreeFileEntry>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(path)
@@ -831,7 +864,8 @@ struct App {
     hscrollbar_hover: bool,
     hscrollbar_dragging: bool,
     hscrollbar_drag_offset: f32,
-    last_cursor: (usize, usize),
+    max_content_px: f32,
+    follow_cursor_x: bool,
     damage: Damage,
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateEvent>>,
@@ -997,6 +1031,7 @@ impl App {
                     document: None,
                     top_line: 0,
                     scroll_x: 0.0,
+                    max_content_px: 0.0,
                     external_ack,
                     external_missing_ack: false,
                 }
@@ -1005,6 +1040,7 @@ impl App {
                     document: Some(document),
                     top_line: 0,
                     scroll_x: 0.0,
+                    max_content_px: 0.0,
                     external_ack,
                     external_missing_ack: false,
                 }
@@ -1231,7 +1267,8 @@ impl App {
             hscrollbar_hover: false,
             hscrollbar_dragging: false,
             hscrollbar_drag_offset: 0.0,
-            last_cursor: (0, 0),
+            max_content_px: 0.0,
+            follow_cursor_x: false,
             damage: Damage::Full,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -1367,6 +1404,7 @@ impl App {
                 let (line_height, advance) = render::editor_metrics(self.font_size);
                 self.line_height = line_height;
                 self.mono_advance = advance;
+                self.max_content_px = 0.0;
                 let _ = self.settings.save();
                 self.render();
             }
@@ -1847,6 +1885,7 @@ impl App {
         }
         self.tabs[self.active_tab].top_line = self.model.top_line;
         self.tabs[self.active_tab].scroll_x = self.model.scroll_x;
+        self.tabs[self.active_tab].max_content_px = self.max_content_px;
         let Some(target) = self.tabs[index].document.take() else {
             return;
         };
@@ -1856,8 +1895,8 @@ impl App {
         self.reset_syntax();
         self.model.top_line = self.tabs[index].top_line;
         self.model.scroll_x = self.tabs[index].scroll_x;
-        let cursor = self.document.cursor();
-        self.last_cursor = (cursor.line, cursor.column);
+        self.max_content_px = self.tabs[index].max_content_px;
+        self.follow_cursor_x = false;
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
@@ -1873,11 +1912,13 @@ impl App {
     fn add_document_tab(&mut self, document: Document) {
         self.tabs[self.active_tab].top_line = self.model.top_line;
         self.tabs[self.active_tab].scroll_x = self.model.scroll_x;
+        self.tabs[self.active_tab].max_content_px = self.max_content_px;
         let external_ack = document.disk_stamp();
         self.tabs.push(TabSlot {
             document: Some(document),
             top_line: 0,
             scroll_x: 0.0,
+            max_content_px: 0.0,
             external_ack,
             external_missing_ack: false,
         });
@@ -2027,6 +2068,7 @@ impl App {
                 document: None,
                 top_line: 0,
                 scroll_x: 0.0,
+                max_content_px: 0.0,
                 external_ack: None,
                 external_missing_ack: false,
             };
@@ -2034,7 +2076,8 @@ impl App {
             self.reset_syntax();
             self.model.top_line = 0;
             self.model.scroll_x = 0.0;
-            self.last_cursor = (0, 0);
+            self.max_content_px = 0.0;
+            self.follow_cursor_x = false;
             self.model.find_open = false;
             self.find_focus = false;
             self.goto_mode = false;
@@ -2056,8 +2099,8 @@ impl App {
             self.reset_syntax();
             self.model.top_line = self.tabs[next].top_line;
             self.model.scroll_x = self.tabs[next].scroll_x;
-            let cursor = self.document.cursor();
-            self.last_cursor = (cursor.line, cursor.column);
+            self.max_content_px = self.tabs[next].max_content_px;
+            self.follow_cursor_x = false;
             self.model.find_open = false;
             self.find_focus = false;
             self.goto_mode = false;
@@ -2116,7 +2159,8 @@ impl App {
                     Ok(()) => {
                         self.model.top_line = 0;
                         self.model.scroll_x = 0.0;
-                        self.last_cursor = (0, 0);
+                        self.max_content_px = 0.0;
+                        self.follow_cursor_x = false;
                         self.model.find_open = false;
                         self.find_focus = false;
                         self.goto_mode = false;
@@ -2219,13 +2263,14 @@ impl App {
             .map(|row| self.document.line_text(self.model.top_line + row))
             .collect();
         let viewport_w = self.editor_code_width();
-        let max_line_px = lines
+        let visible_max_line_px = lines
             .iter()
             .map(|line| {
                 let units: f32 = line.chars().map(tsf::char_width_units).sum();
                 units * self.mono_advance
             })
             .fold(0.0f32, f32::max);
+        let doc_max_line_px = self.document.max_line_chars() as f32 * self.mono_advance;
         let cursor_line_text = self.document.cursor_line_text();
         let cursor_px = cursor_line_text
             .chars()
@@ -2233,18 +2278,20 @@ impl App {
             .map(tsf::char_width_units)
             .sum::<f32>()
             * self.mono_advance;
-        let max_scroll_x = (max_line_px.max(cursor_px) + 32.0 - viewport_w).max(0.0);
-        if (cursor.line, cursor.column) != self.last_cursor {
-            let margin = (self.mono_advance * 4.0).min(viewport_w * 0.25);
-            if cursor_px < self.model.scroll_x {
-                self.model.scroll_x = (cursor_px - margin).max(0.0);
-            } else if cursor_px > self.model.scroll_x + viewport_w - margin {
-                self.model.scroll_x = (cursor_px - viewport_w + margin).max(0.0);
-            }
-            self.last_cursor = (cursor.line, cursor.column);
-        }
-        self.model.scroll_x = self.model.scroll_x.clamp(0.0, max_scroll_x);
+        let follow_x = std::mem::take(&mut self.follow_cursor_x);
+        let (scroll_x, max_scroll_x, next_max_content_px) = compute_horizontal_scroll(
+            self.model.scroll_x,
+            self.max_content_px,
+            visible_max_line_px,
+            doc_max_line_px,
+            cursor_px,
+            viewport_w,
+            self.mono_advance,
+            follow_x,
+        );
+        self.model.scroll_x = scroll_x;
         self.model.max_scroll_x = max_scroll_x;
+        self.max_content_px = next_max_content_px;
         self.model.hscrollbar_hover = self.hscrollbar_hover || self.hscrollbar_dragging;
         let selection = self
             .document
@@ -2758,10 +2805,12 @@ impl App {
         let syntax_changed = self.poll_syntax();
         self.maybe_request_syntax();
         let before_scroll_x = self.model.scroll_x;
-        let before_has_hscroll = self.model.max_scroll_x > 0.5;
+        let before_max_scroll_x = self.model.max_scroll_x;
+        let before_has_hscroll = before_max_scroll_x > 0.5;
         self.sync_model();
         let hscroll_changed = (self.model.scroll_x - before_scroll_x).abs() > 0.01
-            || (self.model.max_scroll_x > 0.5) != before_has_hscroll;
+            || (self.model.max_scroll_x > 0.5) != before_has_hscroll
+            || (self.model.max_scroll_x - before_max_scroll_x).abs() > 0.5;
         if let Err(error) = self.ensure_target() {
             eprintln!("render target: {error}");
             return;
@@ -3079,6 +3128,7 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
+        self.follow_cursor_x = true;
         self.render_edit(
             before_lines,
             before_top,
@@ -3101,6 +3151,7 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
+        self.follow_cursor_x = true;
         self.render_edit(
             before_lines,
             before_top,
@@ -3119,6 +3170,7 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
+        self.follow_cursor_x = true;
         self.render_edit(
             before_lines,
             before_top,
@@ -3155,6 +3207,7 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
+        self.follow_cursor_x = true;
         self.render_edit(
             before_lines,
             before_top,
@@ -3391,6 +3444,7 @@ impl App {
             0x0D => self.insert_newline_auto(),
             0x25 => {
                 self.document.move_all(MoveDirection::Left, shift);
+                self.follow_cursor_x = true;
                 self.render();
             }
             0x26 => {
@@ -3399,6 +3453,7 @@ impl App {
             }
             0x27 => {
                 self.document.move_all(MoveDirection::Right, shift);
+                self.follow_cursor_x = true;
                 self.render();
             }
             0x28 => {
@@ -3423,6 +3478,7 @@ impl App {
                 } else {
                     self.document.move_all(MoveDirection::Home, shift);
                 }
+                self.follow_cursor_x = true;
                 self.render();
             }
             0x23 => {
@@ -3431,6 +3487,7 @@ impl App {
                 } else {
                     self.document.move_all(MoveDirection::End, shift);
                 }
+                self.follow_cursor_x = true;
                 self.render();
             }
             0x2E => self.delete_forward(),
@@ -3448,11 +3505,13 @@ impl App {
                 } else {
                     self.document.undo();
                 }
+                self.follow_cursor_x = true;
                 self.sync_tsf_from_document();
                 self.render();
             }
             0x59 if control => {
                 self.document.redo();
+                self.follow_cursor_x = true;
                 self.sync_tsf_from_document();
                 self.render();
             }
@@ -3567,6 +3626,7 @@ impl App {
         };
         self.find_index = index;
         self.document.select_char_offsets(found.start, found.end);
+        self.follow_cursor_x = true;
         self.find_count = format!(
             "{}/{}{}",
             index + 1,
@@ -3736,6 +3796,7 @@ impl App {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
+        self.follow_cursor_x = true;
         self.render();
     }
 
@@ -4346,8 +4407,6 @@ impl App {
         let fraction = ((y - track_top - thumb_height / 2.0) / travel).clamp(0.0, 1.0);
         let line = (fraction * max_scroll).round() as usize;
         self.document.goto_line(line);
-        let cursor = self.document.cursor();
-        self.last_cursor = (cursor.line, cursor.column);
         self.sync_tsf_from_document();
         self.render();
     }
@@ -4874,6 +4933,7 @@ impl App {
                 let (line_height, advance) = render::editor_metrics(self.font_size);
                 self.line_height = line_height;
                 self.mono_advance = advance;
+                self.max_content_px = 0.0;
                 let _ = self.settings.save();
                 self.render();
             }
@@ -4942,8 +5002,6 @@ impl App {
                 self.document.move_down(false);
             }
         }
-        let cursor = self.document.cursor();
-        self.last_cursor = (cursor.line, cursor.column);
         self.render();
     }
 
@@ -6374,7 +6432,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{edit_damage, ime_commit_required, include_bracket_match, save_png, Damage};
+    use super::{
+        compute_horizontal_scroll, edit_damage, ime_commit_required, include_bracket_match,
+        save_png, Damage,
+    };
     use std::io::BufReader;
 
     #[test]
@@ -6439,5 +6500,21 @@ mod tests {
         let (first, last) = include_bracket_match(7, 7, old);
         let (first, last) = include_bracket_match(first, last, new);
         assert_eq!((first, last), (2, 18));
+    }
+
+    #[test]
+    fn horizontal_scroll_stays_fixed_across_short_lines_during_vertical_scroll() {
+        // User scrolled right to 900 px on a wide log line (2000 px), then scrolled down
+        // into a section where visible lines are only 200 px wide and cursor is at col 0.
+        let (scroll_x, max_scroll_x, sticky) =
+            compute_horizontal_scroll(900.0, 2000.0, 200.0, 0.0, 0.0, 800.0, 8.0, false);
+        assert!((scroll_x - 900.0).abs() < 0.01);
+        assert!((max_scroll_x - 1232.0).abs() < 0.01);
+        assert!((sticky - 2000.0).abs() < 0.01);
+
+        // When user explicitly presses Left/Right/Home or edits, cursor following kicks in.
+        let (followed, _, _) =
+            compute_horizontal_scroll(scroll_x, sticky, 200.0, 0.0, 0.0, 800.0, 8.0, true);
+        assert!((followed - 0.0).abs() < 0.01);
     }
 }

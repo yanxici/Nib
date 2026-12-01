@@ -20,6 +20,7 @@ pub struct Buffer {
 
 struct LineIndex {
     starts: Vec<usize>,
+    max_line_chars: usize,
     dirty: bool,
 }
 
@@ -34,6 +35,7 @@ impl Buffer {
             rope,
             index: RefCell::new(LineIndex {
                 starts: Vec::new(),
+                max_line_chars: 0,
                 dirty: true,
             }),
         };
@@ -75,6 +77,11 @@ impl Buffer {
     pub fn len_lines(&self) -> usize {
         self.ensure_index();
         self.index.borrow().starts.len()
+    }
+
+    pub fn max_line_chars(&self) -> usize {
+        self.ensure_index();
+        self.index.borrow().max_line_chars
     }
 
     pub fn line_text(&self, line: usize) -> Option<String> {
@@ -174,37 +181,49 @@ impl Buffer {
         if !index.dirty {
             return;
         }
-        index.starts.clear();
-        index.starts.push(0);
-        let mut char_offset = 0;
-        for chunk in self.rope.chunks() {
-            for ch in chunk.chars() {
-                char_offset += 1;
-                if ch == '\n' {
-                    index.starts.push(char_offset);
-                }
-            }
-        }
+        let (starts, max_line_chars) = scan_line_starts(&self.rope);
+        index.starts = starts;
+        index.max_line_chars = max_line_chars;
         index.dirty = false;
     }
 
     fn rebuild_line_index(&mut self) {
-        let mut starts = Vec::with_capacity(self.rope.len_lines() + 1);
-        starts.push(0);
-        let mut char_offset = 0;
-        for chunk in self.rope.chunks() {
-            for ch in chunk.chars() {
-                char_offset += 1;
-                if ch == '\n' {
-                    starts.push(char_offset);
-                }
-            }
-        }
+        let (starts, max_line_chars) = scan_line_starts(&self.rope);
         self.index = RefCell::new(LineIndex {
             starts,
+            max_line_chars,
             dirty: false,
         });
     }
+}
+
+fn scan_line_starts(rope: &Rope) -> (Vec<usize>, usize) {
+    let mut starts = Vec::with_capacity(rope.len_lines() + 1);
+    starts.push(0);
+    let mut char_offset = 0;
+    let mut line_chars = 0usize;
+    let mut max_line_chars = 0usize;
+    let mut prev_cr = false;
+    for chunk in rope.chunks() {
+        for ch in chunk.chars() {
+            char_offset += 1;
+            if ch == '\n' {
+                let effective = if prev_cr {
+                    line_chars.saturating_sub(1)
+                } else {
+                    line_chars
+                };
+                max_line_chars = max_line_chars.max(effective);
+                starts.push(char_offset);
+                line_chars = 0;
+                prev_cr = false;
+            } else {
+                line_chars += 1;
+                prev_cr = ch == '\r';
+            }
+        }
+    }
+    (starts, max_line_chars.max(line_chars))
 }
 
 impl fmt::Display for Buffer {
@@ -284,5 +303,17 @@ mod tests {
         assert_eq!(buffer.utf16_to_char(4), 3);
         assert_eq!(buffer.utf16_to_char(5), 4);
         assert_eq!(buffer.char_at_utf16(2), Some('𝄞'));
+    }
+
+    #[test]
+    fn tracks_max_line_chars_across_edits() {
+        let mut buffer = Buffer::from_text("short\nvery long log line 12345\nmid\r\n");
+        assert_eq!(buffer.max_line_chars(), 24);
+        buffer.replace_range(0..5, "tiny").unwrap();
+        assert_eq!(buffer.max_line_chars(), 24);
+        buffer
+            .replace_range(buffer.len_chars()..buffer.len_chars(), &"x".repeat(40))
+            .unwrap();
+        assert_eq!(buffer.max_line_chars(), 40);
     }
 }

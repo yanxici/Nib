@@ -1,28 +1,28 @@
 {
-  "generated_at": "2026-12-01T19:47:58.1001247+08:00",
-  "version": "0.1.1",
+  "generated_at": "2026-12-01T20:49:14.6511163+08:00",
+  "version": "0.1.2",
   "exe": {
     "path": "D:\\Nib\\target\\release\\nib-app.exe",
-    "bytes": 11675136,
-    "sha256": "FB07DDCBCA5AF47DFE85739CE5E54AF5FDF8A3FBDE62273AAA18A5740AE66B66",
+    "bytes": 11676160,
+    "sha256": "7DBBB6D635FD9A316641069379DC0856A3CDFAD4CA7DD7220CC6AEDE4BC80253",
     "signature": "NotSigned"
   },
   "portable_zip": {
-    "path": "D:\\Nib\\dist\\Nib-0.1.1-portable.zip",
-    "bytes": 2073241,
-    "sha256": "74FF05C0074444D126084E63529E4DB35DEADCAF1A6BC170FA1BA6FE77D67D1F",
+    "path": "D:\\Nib\\dist\\Nib-0.1.2-portable.zip",
+    "bytes": 2073923,
+    "sha256": "54A6ED6D494C6419201FC4C95F29B3FAE063EBFF68AC7CCBDD511C0B9F16352C",
     "signature": "UnknownError"
   },
   "installer": {
-    "path": "D:\\Nib\\dist\\Nib-Setup-0.1.1.exe",
-    "bytes": 3370624,
-    "sha256": "A9C6D862A127E2BBBA37267E04BCC697C1CDA52B84A2F007DC9F7F6C7000BA0F",
+    "path": "D:\\Nib\\dist\\Nib-Setup-0.1.2.exe",
+    "bytes": 3370188,
+    "sha256": "A1171FABAD943B47D3D1808E361408953B4749CCECAFC69DCA6122D762324550",
     "signature": "NotSigned"
   },
   "sha256sums": {
     "path": "D:\\Nib\\dist\\SHA256SUMS.txt",
     "bytes": 176,
-    "sha256": "5506CA3DDA06CD8115B6273C370E69A5253DBF6FF84DA0DEAE22CE2DEF7093A4",
+    "sha256": "D46A5389CCEB3D26A134E34A6C6D1F8C356DEC8A5F601B6F47B790DD6A53C189",
     "signature": "UnknownError"
   },
   "inno_setup": "C:\\Users\\yuzhu22\\AppData\\Local\\Programs\\Inno Setup 6\\ISCC.exe",
