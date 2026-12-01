@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod baseline;
+mod dialog;
 mod document;
 mod render;
 mod session;
@@ -76,13 +77,12 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetSystemMetrics, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
-    MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDNO, IDYES,
-    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MSG, PM_REMOVE, SM_CXSCREEN,
-    SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MSG, PM_REMOVE,
+    SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
@@ -146,6 +146,8 @@ enum CaptureScene {
     Multitab,
     Palette,
     Settings,
+    Dialog,
+    Unsaved,
     Tree,
 }
 
@@ -203,6 +205,8 @@ impl Params {
                     "palette" => CaptureScene::Palette,
                     "settings" => CaptureScene::Settings,
                     "tree" => CaptureScene::Tree,
+                    "dialog" => CaptureScene::Dialog,
+                    "unsaved" => CaptureScene::Unsaved,
                     _ => CaptureScene::Code,
                 };
             } else if let Some(value) = arg.strip_prefix("--out=") {
@@ -450,6 +454,7 @@ struct TabSlot {
     external_missing_ack: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TabHit {
     Tab(usize),
     Close(usize),
@@ -782,6 +787,10 @@ struct App {
     ui_pressed: Option<render::UiButton>,
     settings_hover: Option<render::SettingsTarget>,
     settings_pressed: Option<render::SettingsTarget>,
+    dialog: Option<dialog::Dialog>,
+    dialog_hover: Option<usize>,
+    dialog_pressed: Option<usize>,
+    dialog_tab: Option<usize>,
     recent: Vec<PathBuf>,
     session_enabled: bool,
     state: Option<Rc<RefCell<TextState>>>,
@@ -903,6 +912,52 @@ struct TreeRow {
     directory: bool,
     depth: usize,
     expanded: bool,
+}
+
+fn tab_hit_layout(
+    x: f32,
+    y: f32,
+    logical_width: f32,
+    sidebar_visible: bool,
+    sidebar_width: f32,
+    tab_count: usize,
+) -> Option<TabHit> {
+    if tab_count == 0 {
+        return None;
+    }
+    let editor_x = ACTIVITY_WIDTH + if sidebar_visible { sidebar_width } else { 0.0 };
+    let tab_y = TITLE_HEIGHT + 4.0;
+    let tab_h = 28.0;
+    if y < tab_y || y >= tab_y + tab_h || x < editor_x + 4.0 {
+        return None;
+    }
+    let tab_w = render::tab_width(logical_width - editor_x - 44.0, tab_count);
+    let gap = 4.0;
+    let mut tab_x = editor_x + 4.0;
+    let mut rendered = 0usize;
+    for index in 0..tab_count {
+        if tab_x + tab_w > logical_width - 104.0 {
+            break;
+        }
+        if x >= tab_x && x < tab_x + tab_w {
+            if x >= tab_x + tab_w - 20.0 {
+                return Some(TabHit::Close(index));
+            }
+            return Some(TabHit::Tab(index));
+        }
+        tab_x += tab_w + gap;
+        rendered += 1;
+    }
+    if rendered < tab_count {
+        if x >= logical_width - 108.0 && x < logical_width - 84.0 {
+            return Some(TabHit::Plus);
+        }
+        return None;
+    }
+    if x >= tab_x && x < tab_x + 24.0 {
+        return Some(TabHit::Plus);
+    }
+    None
 }
 
 impl App {
@@ -1111,6 +1166,7 @@ impl App {
             maximized: false,
             command_palette: None,
             settings_page: None,
+            dialog: None,
         };
 
         let state = if params.probe == Probe::Virtual || document.is_read_only() {
@@ -1185,6 +1241,10 @@ impl App {
             ui_pressed: None,
             settings_hover: None,
             settings_pressed: None,
+            dialog: None,
+            dialog_hover: None,
+            dialog_pressed: None,
+            dialog_tab: None,
             recent,
             session_enabled,
             state,
@@ -1673,35 +1733,18 @@ impl App {
             "Nib v{} 已下载就绪。\n{}\n{}\n\n现在退出并更新吗？",
             prepared.version, verify_note, mode_note
         );
-        let title_w = HSTRING::from("应用内更新");
-        let body_w = HSTRING::from(&message);
-        if unsafe { MessageBoxW(Some(self.hwnd), &body_w, &title_w, MB_YESNO) } != IDYES {
-            return;
-        }
-        if !self.confirm_all_discard() {
-            return;
-        }
-        self.save_session();
-        let _ = self.settings.save();
-        match updater::launch_prepared_update(prepared) {
-            Ok(()) => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
-            Err(error) => {
-                self.update_state = UpdateState::Error(error.clone());
-                self.render();
-                let err_title = HSTRING::from("更新失败");
-                let err_body = HSTRING::from(&error);
-                unsafe {
-                    MessageBoxW(
-                        Some(self.hwnd),
-                        &err_body,
-                        &err_title,
-                        MB_OK | MB_ICONWARNING,
-                    );
-                }
-            }
-        }
+        self.dialog = Some(dialog::Dialog::confirm(
+            "应用内更新",
+            message,
+            dialog::Tone::Info,
+            "立即更新",
+            dialog::Intent::InstallUpdate(prepared.clone()),
+        ));
+        self.dialog_hover = None;
+        self.dialog_pressed = None;
+        self.dialog_tab = None;
+        self.damage = Damage::Full;
+        self.render();
     }
 
     fn update_badge_text(&self) -> Option<String> {
@@ -1838,6 +1881,9 @@ impl App {
     }
 
     fn wants_global_key(&self, key: u32) -> bool {
+        if self.dialog.is_some() {
+            return true;
+        }
         if self.command_open || self.settings_open {
             return false;
         }
@@ -1982,7 +2028,7 @@ impl App {
                 self.record_recent(&path);
                 self.add_document_tab(document);
             }
-            Err(error) => show_message(self.hwnd, "打开失败", &error),
+            Err(error) => self.show_notice("打开失败", &error, dialog::Tone::Warning),
         }
     }
 
@@ -2028,38 +2074,208 @@ impl App {
         }
     }
 
-    fn confirm_tab_discard(&mut self, index: usize) -> bool {
-        if !self.tab_dirty(index) {
-            return true;
-        }
-        let title = self.tab_title(index);
-        let result = message_box(
-            self.hwnd,
-            &format!("“{title}”有未保存的更改。"),
-            "Nib",
-            MESSAGEBOX_STYLE(MB_YESNOCANCEL.0 | MB_ICONWARNING.0),
-        );
-        if result == IDYES {
-            if index != self.active_tab {
-                self.activate_tab(index);
+    fn show_notice(&mut self, title: &str, text: &str, tone: dialog::Tone) {
+        self.dialog = Some(dialog::Dialog::notice(title, text, tone));
+        self.dialog_hover = None;
+        self.dialog_pressed = None;
+        self.dialog_tab = None;
+        self.damage = Damage::Full;
+        self.render();
+    }
+
+    fn open_unsaved_dialog(&mut self, next: dialog::UnsavedNext, from: usize) {
+        for index in from..self.tabs.len() {
+            if !self.tab_dirty(index) {
+                continue;
             }
-            self.save_document(false)
-        } else {
-            result == IDNO
+            let title = self.tab_title(index);
+            self.dialog_tab = Some(index);
+            self.dialog = Some(dialog::Dialog::unsaved(
+                "保存更改？",
+                format!("“{title}”有未保存的更改。"),
+                next,
+            ));
+            self.dialog_hover = None;
+            self.dialog_pressed = None;
+            self.damage = Damage::Full;
+            self.render();
+            return;
+        }
+        self.finish_dialog_flow(next);
+    }
+
+    fn finish_dialog_flow(&mut self, next: dialog::UnsavedNext) {
+        match next {
+            dialog::UnsavedNext::CloseTab(index) => self.close_tab_now(index),
+            dialog::UnsavedNext::CloseWindow => {
+                self.save_session();
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+            dialog::UnsavedNext::InstallUpdate(prepared) => {
+                self.save_session();
+                let _ = self.settings.save();
+                match updater::launch_prepared_update(&prepared) {
+                    Ok(()) => unsafe {
+                        let _ = DestroyWindow(self.hwnd);
+                    },
+                    Err(error) => {
+                        self.update_state = UpdateState::Error(error.clone());
+                        self.show_notice("更新失败", &error, dialog::Tone::Danger);
+                    }
+                }
+            }
         }
     }
 
-    fn confirm_all_discard(&mut self) -> bool {
-        for index in 0..self.tabs.len() {
-            if !self.confirm_tab_discard(index) {
-                return false;
+    fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.dialog_hover = None;
+        self.dialog_pressed = None;
+        self.dialog_tab = None;
+        self.damage = Damage::Full;
+        self.render();
+    }
+
+    fn activate_dialog(&mut self, index: usize) {
+        let Some(view) = self.dialog.as_ref() else {
+            return;
+        };
+        let Some((intent, response)) = view.activation(index) else {
+            return;
+        };
+        let tab = self.dialog_tab;
+        self.dialog = None;
+        self.dialog_hover = None;
+        self.dialog_pressed = None;
+        self.dialog_tab = None;
+        self.damage = Damage::Full;
+        match intent {
+            dialog::Intent::Notice => self.render(),
+            dialog::Intent::ReloadExternal(index) => {
+                if response == dialog::Response::Accept && index == self.active_tab {
+                    match self.document.reload_from_disk() {
+                        Ok(()) => {
+                            self.model.top_line = 0;
+                            self.model.scroll_x = 0.0;
+                            self.max_content_px = 0.0;
+                            self.follow_cursor_x = false;
+                            self.model.find_open = false;
+                            self.find_focus = false;
+                            self.goto_mode = false;
+                            self.rebind_tsf_for_document();
+                        }
+                        Err(error) => {
+                            self.show_notice("重新加载失败", &error, dialog::Tone::Danger);
+                            return;
+                        }
+                    }
+                }
+                self.render();
             }
+            dialog::Intent::InstallUpdate(prepared) => {
+                if response == dialog::Response::Accept {
+                    self.open_unsaved_dialog(dialog::UnsavedNext::InstallUpdate(prepared), 0);
+                } else {
+                    self.render();
+                }
+            }
+            dialog::Intent::Unsaved(next) => {
+                let resume = tab.map(|index| index + 1).unwrap_or(0);
+                match response {
+                    dialog::Response::Cancel => self.render(),
+                    dialog::Response::Accept | dialog::Response::Decline => {
+                        if response == dialog::Response::Accept {
+                            if let Some(index) = tab {
+                                if index != self.active_tab {
+                                    self.activate_tab(index);
+                                }
+                                if !self.save_document(false) {
+                                    self.render();
+                                    return;
+                                }
+                            }
+                        }
+                        match &next {
+                            dialog::UnsavedNext::CloseTab(index) => self.close_tab_now(*index),
+                            _ => self.open_unsaved_dialog(next, resume),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn dialog_layout(&mut self) -> Option<dialog::Layout> {
+        let dialog = self.dialog.as_ref()?;
+        let width = self.target_size.0 as f32 / self.scale.max(0.1);
+        let height = self.target_size.1 as f32 / self.scale.max(0.1);
+        Some(self.renderer.dialog_layout(width, height, dialog))
+    }
+
+    fn move_dialog_selection(&mut self, delta: isize) {
+        let Some(dialog) = self.dialog.as_mut() else {
+            return;
+        };
+        dialog.move_selection(delta);
+        self.damage = Damage::Full;
+        self.render();
+    }
+
+    fn dialog_key(&mut self, key: u32) -> bool {
+        if self.dialog.is_none() {
+            return false;
+        }
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+        match key {
+            0x1B => {
+                let cancel = self.dialog.as_ref().and_then(|dialog| {
+                    dialog
+                        .buttons
+                        .iter()
+                        .position(|button| button.response == dialog::Response::Cancel)
+                });
+                match cancel {
+                    Some(index) => self.activate_dialog(index),
+                    None => self.close_dialog(),
+                }
+            }
+            0x0D | 0x20 => {
+                let selected = self
+                    .dialog
+                    .as_ref()
+                    .map(dialog::Dialog::selected)
+                    .unwrap_or(0);
+                self.activate_dialog(selected);
+            }
+            0x25 | 0x26 => self.move_dialog_selection(-1),
+            0x27 | 0x28 => self.move_dialog_selection(1),
+            0x09 => {
+                if shift {
+                    self.move_dialog_selection(-1);
+                } else {
+                    self.move_dialog_selection(1);
+                }
+            }
+            _ => {}
         }
         true
     }
 
     fn close_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() || !self.confirm_tab_discard(index) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tab_dirty(index) {
+            self.open_unsaved_dialog(dialog::UnsavedNext::CloseTab(index), index);
+            return;
+        }
+        self.close_tab_now(index);
+    }
+
+    fn close_tab_now(&mut self, index: usize) {
+        if index >= self.tabs.len() {
             return;
         }
         if self.tabs.len() == 1 {
@@ -2118,6 +2334,9 @@ impl App {
     }
 
     fn check_external_change(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
         let Some(path) = self.document.path().map(Path::to_path_buf) else {
             return;
         };
@@ -2136,39 +2355,29 @@ impl App {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         if self.document.is_dirty() {
-            show_message(
-                self.hwnd,
+            self.show_notice(
                 "磁盘上的文件已被外部修改",
                 &format!("“{name}”在 Nib 外被修改或删除。继续编辑并在之后保存会覆盖磁盘内容。"),
+                dialog::Tone::Warning,
             );
         } else if current.is_none() {
-            show_message(
-                self.hwnd,
+            self.show_notice(
                 "文件已被删除",
                 &format!("“{name}”已不在磁盘上。当前缓冲区仍保留。"),
+                dialog::Tone::Warning,
             );
         } else {
-            let result = message_box(
-                self.hwnd,
-                &format!("“{name}”已在磁盘上被修改，是否重新加载？"),
-                "Nib",
-                MESSAGEBOX_STYLE(MB_YESNO.0 | MB_ICONWARNING.0),
-            );
-            if result == IDYES {
-                match self.document.reload_from_disk() {
-                    Ok(()) => {
-                        self.model.top_line = 0;
-                        self.model.scroll_x = 0.0;
-                        self.max_content_px = 0.0;
-                        self.follow_cursor_x = false;
-                        self.model.find_open = false;
-                        self.find_focus = false;
-                        self.goto_mode = false;
-                        self.rebind_tsf_for_document();
-                    }
-                    Err(error) => show_message(self.hwnd, "重新加载失败", &error),
-                }
-            }
+            self.dialog = Some(dialog::Dialog::confirm(
+                "文件已在磁盘上更改",
+                format!("“{name}”已在磁盘上被修改，是否重新加载？"),
+                dialog::Tone::Warning,
+                "重新加载",
+                dialog::Intent::ReloadExternal(self.active_tab),
+            ));
+            self.dialog_hover = None;
+            self.dialog_pressed = None;
+            self.dialog_tab = None;
+            self.damage = Damage::Full;
         }
         let current = self.document.current_disk_stamp();
         self.tabs[self.active_tab].external_ack = current;
@@ -2330,6 +2539,11 @@ impl App {
         self.model.ui_pressed = self.ui_pressed;
         self.model.settings_hover = self.settings_hover;
         self.model.settings_pressed = self.settings_pressed;
+        self.model.dialog = self.dialog.as_ref().map(|dialog| render::DialogView {
+            dialog: dialog.clone(),
+            hover: self.dialog_hover,
+            pressed: self.dialog_pressed,
+        });
         self.model.update_badge = self.update_badge_text();
         self.model.bracket_match = self
             .document
@@ -3218,6 +3432,9 @@ impl App {
     }
 
     fn on_char(&mut self, code: u32) {
+        if self.dialog.is_some() {
+            return;
+        }
         if let Some(state) = &self.state {
             tsf::log(state, "app_wm_char", &format!("code=0x{code:X}"));
         }
@@ -3265,6 +3482,9 @@ impl App {
     }
 
     fn on_key(&mut self, key: u32) {
+        if self.dialog_key(key) {
+            return;
+        }
         let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
@@ -3679,14 +3899,14 @@ impl App {
 
     fn replace_current(&mut self) {
         if self.document.is_read_only() {
-            show_message(self.hwnd, "无法替换", "该文档以只读模式打开。");
+            self.show_notice("无法替换", "该文档以只读模式打开。", dialog::Tone::Warning);
             return;
         }
         if self.document.byte_len() > SEARCH_TEXT_LIMIT_BYTES {
-            show_message(
-                self.hwnd,
+            self.show_notice(
                 "无法替换",
                 "文件超过 32 MB，当前版本暂不支持替换。",
+                dialog::Tone::Warning,
             );
             return;
         }
@@ -3726,7 +3946,7 @@ impl App {
             }
             Err(error) => {
                 self.find_count = "正则错误".to_string();
-                show_message(self.hwnd, "替换失败", &error);
+                self.show_notice("替换失败", &error, dialog::Tone::Danger);
                 self.render();
             }
         }
@@ -3734,14 +3954,14 @@ impl App {
 
     fn replace_all(&mut self) {
         if self.document.is_read_only() {
-            show_message(self.hwnd, "无法替换", "该文档以只读模式打开。");
+            self.show_notice("无法替换", "该文档以只读模式打开。", dialog::Tone::Warning);
             return;
         }
         if self.document.byte_len() > SEARCH_TEXT_LIMIT_BYTES {
-            show_message(
-                self.hwnd,
+            self.show_notice(
                 "无法替换",
                 "文件超过 32 MB，当前版本暂不支持替换。",
+                dialog::Tone::Warning,
             );
             return;
         }
@@ -3764,7 +3984,7 @@ impl App {
             }
             Err(error) => {
                 self.find_count = "正则错误".to_string();
-                show_message(self.hwnd, "替换失败", &error);
+                self.show_notice("替换失败", &error, dialog::Tone::Danger);
             }
         }
         self.render();
@@ -3808,7 +4028,7 @@ impl App {
             return;
         }
         if let Err(error) = set_clipboard_text(self.hwnd, &text) {
-            show_message(self.hwnd, "复制失败", &error);
+            self.show_notice("复制失败", &error, dialog::Tone::Danger);
         }
     }
 
@@ -3825,18 +4045,12 @@ impl App {
         match get_clipboard_text(self.hwnd) {
             Ok(text) if !text.is_empty() => self.insert_text(&text),
             Ok(_) => {}
-            Err(error) => show_message(self.hwnd, "粘贴失败", &error),
+            Err(error) => self.show_notice("粘贴失败", &error, dialog::Tone::Danger),
         }
     }
 
     fn request_close(&mut self) {
-        if !self.confirm_all_discard() {
-            return;
-        }
-        self.save_session();
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
+        self.open_unsaved_dialog(dialog::UnsavedNext::CloseWindow, 0);
     }
 
     fn save_document(&mut self, save_as: bool) -> bool {
@@ -3865,7 +4079,7 @@ impl App {
                 true
             }
             Err(error) => {
-                show_message(self.hwnd, "保存失败", &error);
+                self.show_notice("保存失败", &error, dialog::Tone::Danger);
                 false
             }
         }
@@ -3943,6 +4157,20 @@ impl App {
         let logical_y = y as f32 / self.scale;
         let logical_width = self.target_size.0 as f32 / self.scale;
         let logical_height = self.target_size.1 as f32 / self.scale;
+        if self.dialog.is_some() {
+            if let Some(layout) = self.dialog_layout() {
+                if let Some(index) = layout.button_at(logical_x, logical_y) {
+                    self.dialog_hover = Some(index);
+                    self.dialog_pressed = Some(index);
+                    if let Some(dialog) = self.dialog.as_mut() {
+                        dialog.select(index);
+                    }
+                    self.damage = Damage::Full;
+                    self.render();
+                }
+            }
+            return;
+        }
         if self.command_open {
             if !self.command_contains(logical_x, logical_y, logical_width, logical_height) {
                 self.close_command_palette();
@@ -4280,6 +4508,17 @@ impl App {
         let height = self.target_size.1 as f32 / self.scale.max(0.1);
         let status_top = height - STATUS_HEIGHT;
         let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
+        if self.dialog.is_some() {
+            return if self
+                .dialog_layout()
+                .and_then(|layout| layout.button_at(x, y))
+                .is_some()
+            {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+        }
         if self.settings_open {
             let layout = self.renderer.settings_layout(width, height);
             return if layout.target_at(x, y, settings::ACTION_COUNT).is_some() {
@@ -4487,6 +4726,19 @@ impl App {
             self.render();
             return;
         }
+        if self.dialog.is_some() {
+            let logical_x = x as f32 / self.scale;
+            let logical_y = y as f32 / self.scale;
+            let hover = self
+                .dialog_layout()
+                .and_then(|layout| layout.button_at(logical_x, logical_y));
+            if hover != self.dialog_hover {
+                self.dialog_hover = hover;
+                self.damage = Damage::Full;
+                self.render();
+            }
+            return;
+        }
         if self.column_selecting {
             if let Some(position) = self.editor_position_at(x, y) {
                 self.column_cursor = Some(position);
@@ -4586,6 +4838,18 @@ impl App {
 
     fn finish_mouse_selection(&mut self) {
         self.mouse_selecting = false;
+        if self.dialog.is_some() {
+            let pressed = self.dialog_pressed.take();
+            if let Some(index) = pressed {
+                if self.dialog_hover == Some(index) {
+                    self.activate_dialog(index);
+                    return;
+                }
+            }
+            self.damage = Damage::Full;
+            self.render();
+            return;
+        }
         let pressed_settings = self.settings_pressed.take();
         let had_press = pressed_settings.is_some()
             || self.ui_pressed.take().is_some()
@@ -4646,43 +4910,15 @@ impl App {
     }
 
     fn tab_hit_at(&self, x: f32, y: f32) -> Option<TabHit> {
-        if self.tabs.is_empty() {
-            return None;
-        }
-        let editor_x = ACTIVITY_WIDTH + self.sidebar_width;
         let logical_width = self.target_size.0 as f32 / self.scale;
-        let tab_y = TITLE_HEIGHT + 4.0;
-        let tab_h = 28.0;
-        if y < tab_y || y >= tab_y + tab_h || x < editor_x + 4.0 {
-            return None;
-        }
-        let tab_w = render::tab_width(logical_width - editor_x - 44.0, self.tabs.len());
-        let gap = 4.0;
-        let mut tab_x = editor_x + 4.0;
-        let mut rendered = 0usize;
-        for index in 0..self.tabs.len() {
-            if tab_x + tab_w > logical_width - 104.0 {
-                break;
-            }
-            if x >= tab_x && x < tab_x + tab_w {
-                if x >= tab_x + tab_w - 20.0 {
-                    return Some(TabHit::Close(index));
-                }
-                return Some(TabHit::Tab(index));
-            }
-            tab_x += tab_w + gap;
-            rendered += 1;
-        }
-        if rendered < self.tabs.len() {
-            if x >= logical_width - 108.0 && x < logical_width - 84.0 {
-                return Some(TabHit::Plus);
-            }
-            return None;
-        }
-        if x >= tab_x && x < tab_x + 24.0 {
-            return Some(TabHit::Plus);
-        }
-        None
+        tab_hit_layout(
+            x,
+            y,
+            logical_width,
+            self.sidebar_visible,
+            self.sidebar_width,
+            self.tabs.len(),
+        )
     }
 
     fn recent_hit_at(&self, x: f32, y: f32) -> Option<usize> {
@@ -4982,7 +5218,7 @@ impl App {
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
-        if self.settings_open || self.command_open {
+        if self.dialog.is_some() || self.settings_open || self.command_open {
             return;
         }
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
@@ -5006,7 +5242,7 @@ impl App {
     }
 
     fn on_mouse_hwheel(&mut self, delta: i16) {
-        if self.settings_open || self.command_open {
+        if self.dialog.is_some() || self.settings_open || self.command_open {
             return;
         }
         let delta_px = (delta as f32 / 120.0) * self.mono_advance * 6.0;
@@ -5205,33 +5441,6 @@ impl App {
             let _ = std::fs::write(path, format!("[{items}]\n"));
         }
     }
-}
-
-fn message_box(
-    hwnd: HWND,
-    text: &str,
-    title: &str,
-    style: MESSAGEBOX_STYLE,
-) -> windows::Win32::UI::WindowsAndMessaging::MESSAGEBOX_RESULT {
-    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            style,
-        )
-    }
-}
-
-fn show_message(hwnd: HWND, title: &str, text: &str) {
-    let _ = message_box(
-        hwnd,
-        text,
-        title,
-        MESSAGEBOX_STYLE(MB_OK.0 | MB_ICONWARNING.0),
-    );
 }
 
 fn set_clipboard_text(hwnd: HWND, text: &str) -> Result<(), String> {
@@ -6349,6 +6558,27 @@ fn capture_model(params: &Params) -> Model {
         maximized: false,
         command_palette,
         settings_page,
+        dialog: match params.scene {
+            CaptureScene::Dialog => Some(render::DialogView {
+                dialog: dialog::Dialog::notice(
+                    "打开失败",
+                    "暂不支持非 UTF-8/UTF-16 编码的文本文件。请先将文件转换为 UTF-8 后再打开。",
+                    dialog::Tone::Warning,
+                ),
+                hover: None,
+                pressed: None,
+            }),
+            CaptureScene::Unsaved => Some(render::DialogView {
+                dialog: dialog::Dialog::unsaved(
+                    "保存更改？",
+                    "“render.rs”有未保存的更改。关闭前要保存吗？",
+                    dialog::UnsavedNext::CloseTab(0),
+                ),
+                hover: None,
+                pressed: None,
+            }),
+            _ => None,
+        },
     }
 }
 
@@ -6434,9 +6664,60 @@ fn main() {
 mod tests {
     use super::{
         compute_horizontal_scroll, edit_damage, ime_commit_required, include_bracket_match,
-        save_png, Damage,
+        save_png, tab_hit_layout, Damage, TabHit, ACTIVITY_WIDTH, SIDEBAR_WIDTH, TITLE_HEIGHT,
     };
     use std::io::BufReader;
+
+    #[test]
+    fn tab_hit_uses_the_visible_sidebar_width() {
+        let width = 1280.0;
+        let y = TITLE_HEIGHT + 10.0;
+
+        // Hidden sidebar: the first tab starts right after the activity bar.
+        assert_eq!(
+            tab_hit_layout(ACTIVITY_WIDTH + 8.0, y, width, false, SIDEBAR_WIDTH, 2),
+            Some(TabHit::Tab(0))
+        );
+        assert_eq!(
+            tab_hit_layout(
+                ACTIVITY_WIDTH + 4.0 + 160.0 + 4.0 + 8.0,
+                y,
+                width,
+                false,
+                SIDEBAR_WIDTH,
+                2
+            ),
+            Some(TabHit::Tab(1))
+        );
+        assert_eq!(
+            tab_hit_layout(
+                ACTIVITY_WIDTH + 4.0 + 160.0 - 10.0,
+                y,
+                width,
+                false,
+                SIDEBAR_WIDTH,
+                2
+            ),
+            Some(TabHit::Close(0))
+        );
+
+        // Visible sidebar: the same origin is inside the sidebar, not the tab bar.
+        assert_eq!(
+            tab_hit_layout(ACTIVITY_WIDTH + 8.0, y, width, true, SIDEBAR_WIDTH, 2),
+            None
+        );
+        assert_eq!(
+            tab_hit_layout(
+                ACTIVITY_WIDTH + SIDEBAR_WIDTH + 8.0,
+                y,
+                width,
+                true,
+                SIDEBAR_WIDTH,
+                2
+            ),
+            Some(TabHit::Tab(0))
+        );
+    }
 
     #[test]
     fn ime_commit_only_runs_with_active_composition() {

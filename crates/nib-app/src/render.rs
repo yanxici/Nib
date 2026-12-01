@@ -23,13 +23,14 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
 
 use nib_syntax::{Style as SyntaxStyle, StyleSpan};
 
+use crate::dialog::{ButtonStyle, Dialog, Tone};
 use crate::tokens::Tokens;
 
 const LAYOUT_CACHE_LIMIT: usize = 256;
@@ -202,6 +203,12 @@ pub struct SettingsView {
     pub update: UpdateSettingsView,
 }
 
+pub struct DialogView {
+    pub dialog: Dialog,
+    pub hover: Option<usize>,
+    pub pressed: Option<usize>,
+}
+
 pub struct Model {
     pub mode: Mode,
     pub dark: bool,
@@ -240,6 +247,7 @@ pub struct Model {
     pub maximized: bool,
     pub command_palette: Option<CommandPaletteView>,
     pub settings_page: Option<SettingsView>,
+    pub dialog: Option<DialogView>,
 }
 
 pub fn title_action_rect(
@@ -443,6 +451,7 @@ struct FormatKey {
     mono: bool,
     align: TextAlign,
     weight: u16,
+    wrap: bool,
 }
 
 pub struct Renderer {
@@ -474,6 +483,7 @@ struct LayoutKey {
     weight: u16,
     width_q: u32,
     height_q: u32,
+    wrap: bool,
 }
 
 struct LayoutEntry {
@@ -636,6 +646,42 @@ impl Renderer {
         height: f32,
         weight: u16,
     ) -> windows::core::Result<IDWriteTextLayout> {
+        self.layout_block(text, size, mono, align, width, height, weight, false)
+    }
+
+    fn layout_wrapped(
+        &mut self,
+        text: &str,
+        size: f32,
+        mono: bool,
+        width: f32,
+        height: f32,
+        weight: u16,
+    ) -> windows::core::Result<IDWriteTextLayout> {
+        self.layout_block(
+            text,
+            size,
+            mono,
+            TextAlign::Leading,
+            width,
+            height,
+            weight,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_block(
+        &mut self,
+        text: &str,
+        size: f32,
+        mono: bool,
+        align: TextAlign,
+        width: f32,
+        height: f32,
+        weight: u16,
+        wrap: bool,
+    ) -> windows::core::Result<IDWriteTextLayout> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         text.hash(&mut hasher);
@@ -648,6 +694,7 @@ impl Renderer {
             weight,
             width_q: (width.max(1.0) * 16.0).round() as u32,
             height_q: (height.max(1.0) * 16.0).round() as u32,
+            wrap,
         };
         self.layout_clock = self.layout_clock.wrapping_add(1);
         let clock = self.layout_clock;
@@ -657,7 +704,7 @@ impl Renderer {
                 return Ok(entry.layout.clone());
             }
         }
-        let format = self.format(size, mono, align, weight)?;
+        let format = self.format(size, mono, align, weight, wrap)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe {
             self.dwrite
@@ -741,6 +788,30 @@ impl Renderer {
             first,
             count,
         }
+    }
+
+    pub fn dialog_layout(
+        &mut self,
+        width: f32,
+        height: f32,
+        dialog: &Dialog,
+    ) -> crate::dialog::Layout {
+        let pad = self.tokens.px("space-6");
+        let panel_width = self
+            .tokens
+            .px("dialog-width")
+            .min((width - pad * 2.0).max(260.0));
+        let body_width = (panel_width - pad * 2.0).max(80.0);
+        let body_height = self.wrapped_height(&dialog.body, 13.0, body_width);
+        let chrome = 66.0 + 24.0 + 32.0 + 24.0;
+        let panel_height = (body_height + chrome).clamp(172.0, (height - 96.0).max(172.0));
+        crate::dialog::Layout::new(
+            width,
+            height,
+            dialog.buttons.len(),
+            panel_width,
+            panel_height,
+        )
     }
 
     pub fn settings_layout(&self, width: f32, height: f32) -> SettingsLayout {
@@ -3650,6 +3721,212 @@ impl Renderer {
                 TextAlign::Leading,
             )?;
         }
+        if let Some(view) = &model.dialog {
+            let scrim = self.tokens.color("scrim", model.dark);
+            fill_rect(target, &brush, 0.0, 0.0, width, height, scrim)?;
+            let layout = self.dialog_layout(width, height, &view.dialog);
+            let panel = layout.panel;
+            let shadow = self.tokens.color("shadow-pop-color", model.dark);
+            let shadow = with_alpha(shadow, if model.dark { 0x2E } else { 0x14 });
+            for offset in [18.0, 9.0, 4.0] {
+                let spread = offset * 0.45;
+                fill_round_rect(
+                    target,
+                    &brush,
+                    panel.x - spread,
+                    panel.y - spread + offset * 0.5,
+                    panel.width + spread * 2.0,
+                    panel.height + spread * 2.0,
+                    12.0 + spread,
+                    shadow,
+                )?;
+            }
+            fill_round_rect(
+                target,
+                &brush,
+                panel.x,
+                panel.y,
+                panel.width,
+                panel.height,
+                12.0,
+                edge,
+            )?;
+            fill_round_rect(
+                target,
+                &brush,
+                panel.x + hair,
+                panel.y + hair,
+                panel.width - hair * 2.0,
+                panel.height - hair * 2.0,
+                11.0,
+                raised,
+            )?;
+            let pad = self.tokens.px("space-6");
+            let icon_size = self.tokens.px("dialog-icon");
+            let warning = self.tokens.color("warning", model.dark);
+            let danger = self.tokens.color("danger", model.dark);
+            let on_brand = self.tokens.color("app", model.dark);
+            let focus = self.tokens.color("focus-ring", model.dark);
+            let hover = self.tokens.color("hover", model.dark);
+            let tone = match view.dialog.tone {
+                Tone::Info => brand,
+                Tone::Warning => warning,
+                Tone::Danger => danger,
+            };
+            let badge_x = panel.x + pad;
+            let badge_y = panel.y + pad;
+            fill_round_rect(
+                target,
+                &brush,
+                badge_x,
+                badge_y,
+                icon_size,
+                icon_size,
+                icon_size * 0.5,
+                with_alpha(tone, 0x24),
+            )?;
+            self.text_weight(
+                target,
+                &brush,
+                match view.dialog.tone {
+                    Tone::Info => "i",
+                    Tone::Warning | Tone::Danger => "!",
+                },
+                badge_x,
+                badge_y,
+                icon_size,
+                icon_size,
+                15.0,
+                tone,
+                false,
+                TextAlign::Center,
+                600,
+            )?;
+            let title_x = badge_x + icon_size + 12.0;
+            self.text_weight(
+                target,
+                &brush,
+                &view.dialog.title,
+                title_x,
+                badge_y,
+                (panel.x + panel.width - pad - title_x).max(60.0),
+                icon_size,
+                15.0,
+                ink,
+                false,
+                TextAlign::Leading,
+                600,
+            )?;
+            self.text_wrapped(
+                target,
+                &brush,
+                &view.dialog.body,
+                panel.x + pad,
+                layout.body_top,
+                (panel.width - pad * 2.0).max(80.0),
+                layout.body_height,
+                13.0,
+                ink_2,
+                400,
+            )?;
+            for (index, button) in view.dialog.buttons.iter().enumerate() {
+                let Some(rect) = layout.buttons.get(index).copied() else {
+                    continue;
+                };
+                let hovered = view.hover == Some(index);
+                let pressed = view.pressed == Some(index) && hovered;
+                let (fill, label) = match button.style {
+                    ButtonStyle::Primary => (
+                        if pressed {
+                            mix(brand, 0xFF00_0000, 0.18)
+                        } else if hovered {
+                            mix(brand, 0xFF00_0000, 0.08)
+                        } else {
+                            brand
+                        },
+                        on_brand,
+                    ),
+                    ButtonStyle::Destructive => (
+                        if pressed {
+                            with_alpha(danger, 0x2E)
+                        } else if hovered {
+                            with_alpha(danger, 0x24)
+                        } else {
+                            with_alpha(danger, 0x14)
+                        },
+                        danger,
+                    ),
+                    ButtonStyle::Neutral => (
+                        if pressed {
+                            mix(hover, ink, 0.08)
+                        } else if hovered {
+                            hover
+                        } else {
+                            raised
+                        },
+                        ink,
+                    ),
+                };
+                if fill >> 24 != 0 {
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        rect.x,
+                        rect.y,
+                        rect.width,
+                        rect.height,
+                        6.0,
+                        fill,
+                    )?;
+                }
+                let border = match button.style {
+                    ButtonStyle::Neutral => Some(edge),
+                    ButtonStyle::Destructive => Some(with_alpha(
+                        danger,
+                        if hovered || pressed { 0x4A } else { 0x30 },
+                    )),
+                    _ => None,
+                };
+                if let Some(border) = border {
+                    stroke_round_rect(
+                        target,
+                        &brush,
+                        rect.x + hair * 0.5,
+                        rect.y + hair * 0.5,
+                        rect.width - hair,
+                        rect.height - hair,
+                        6.0,
+                        border,
+                    )?;
+                }
+                if view.dialog.buttons.len() > 1 && view.dialog.selected() == index {
+                    stroke_round_rect(
+                        target,
+                        &brush,
+                        rect.x - 2.0,
+                        rect.y - 2.0,
+                        rect.width + 4.0,
+                        rect.height + 4.0,
+                        8.0,
+                        focus,
+                    )?;
+                }
+                self.text_weight(
+                    target,
+                    &brush,
+                    &button.label,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    13.0,
+                    label,
+                    false,
+                    TextAlign::Center,
+                    500,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -3806,6 +4083,44 @@ impl Renderer {
         Ok(metrics.widthIncludingTrailingWhitespace)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn text_wrapped(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        text: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        size: f32,
+        color: u32,
+        weight: u16,
+    ) -> windows::core::Result<()> {
+        set_color(brush, color)?;
+        let layout = self.layout_wrapped(text, size, false, width, height, weight)?;
+        unsafe {
+            target.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                &layout,
+                &brush.0,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+        Ok(())
+    }
+
+    fn wrapped_height(&mut self, text: &str, size: f32, width: f32) -> f32 {
+        let Ok(layout) = self.layout_wrapped(text, size, false, width, 4_000.0, 400) else {
+            return size * 1.6;
+        };
+        let mut metrics = unsafe { std::mem::zeroed() };
+        if unsafe { layout.GetMetrics(&mut metrics) }.is_err() {
+            return size * 1.6;
+        }
+        metrics.height.max(size * 1.4)
+    }
+
     fn mono_text_advance(
         &mut self,
         text: &str,
@@ -3828,12 +4143,14 @@ impl Renderer {
         mono: bool,
         align: TextAlign,
         weight: u16,
+        wrap: bool,
     ) -> windows::core::Result<IDWriteTextFormat> {
         let key = FormatKey {
             size_q: (size * 64.0).round() as u32,
             mono,
             align,
             weight,
+            wrap,
         };
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
@@ -3857,7 +4174,11 @@ impl Renderer {
         };
         unsafe {
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            })?;
             format.SetTextAlignment(match align {
                 TextAlign::Leading => DWRITE_TEXT_ALIGNMENT_LEADING,
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -4488,6 +4809,20 @@ pub fn color(value: u32) -> D2D1_COLOR_F {
         b: (value & 0xFF) as f32 / 255.0,
         a: ((value >> 24) & 0xFF) as f32 / 255.0,
     }
+}
+
+fn with_alpha(value: u32, alpha: u8) -> u32 {
+    (value & 0x00FF_FFFF) | ((alpha as u32) << 24)
+}
+
+fn mix(from: u32, to: u32, amount: f32) -> u32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let channel = |shift: u32| {
+        let a = ((from >> shift) & 0xFF) as f32;
+        let b = ((to >> shift) & 0xFF) as f32;
+        (((a + (b - a) * amount).round() as i32).clamp(0, 255) as u32) << shift
+    };
+    channel(0) | channel(8) | channel(16) | channel(24)
 }
 
 fn set_color(brush: &Brush, value: u32) -> windows::core::Result<()> {
