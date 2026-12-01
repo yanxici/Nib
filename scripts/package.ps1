@@ -23,9 +23,10 @@ if (-not (Test-Path -LiteralPath $exe)) {
     throw "missing $exe"
 }
 
+$version = "0.1.1"
 $dist = Join-Path $root "dist"
-$portableDir = Join-Path $dist "Nib-0.1.0-portable"
-$portableZip = Join-Path $dist "Nib-0.1.0-portable.zip"
+$portableDir = Join-Path $dist "Nib-$version-portable"
+$portableZip = Join-Path $dist "Nib-$version-portable.zip"
 if (Test-Path -LiteralPath $portableDir) {
     Remove-Item -LiteralPath $portableDir -Recurse -Force
 }
@@ -87,7 +88,7 @@ if ($null -eq $iscc) {
         $iscc = $command.Source
     }
 }
-$setup = Join-Path $dist "Nib-Setup-0.1.0.exe"
+$setup = Join-Path $dist "Nib-Setup-$version.exe"
 if ($null -ne $iscc) {
     & $iscc (Join-Path $root "packaging\nib.iss")
     if ($LASTEXITCODE -ne 0) {
@@ -135,7 +136,7 @@ Set-Content -LiteralPath $sha256Path -Value ($sumLines -join "`n") -Encoding asc
 
 $report = [pscustomobject]@{
     generated_at = (Get-Date).ToString("o")
-    version = "0.1.0"
+    version = $version
     exe = Get-FileReport $exe
     portable_zip = Get-FileReport $portableZip
     installer = Get-FileReport $setup

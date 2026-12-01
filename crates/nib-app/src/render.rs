@@ -153,6 +153,23 @@ pub enum StatusTarget {
     Theme,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsTarget {
+    Close,
+    Theme(bool),
+    FontSize(usize),
+    LineWidth(usize),
+    Shortcut(usize),
+    UpdateToggle,
+    UpdateAction,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UiButton {
+    Activity(usize),
+    SidebarAction(usize),
+}
+
 pub struct CommandItemView {
     pub label: String,
     pub shortcut: String,
@@ -189,6 +206,8 @@ pub struct Model {
     pub mode: Mode,
     pub dark: bool,
     pub top_line: usize,
+    pub scroll_x: f32,
+    pub max_scroll_x: f32,
     pub active_line: Option<usize>,
     pub active_text: String,
     pub composition: Option<(usize, usize)>,
@@ -199,7 +218,12 @@ pub struct Model {
     pub hover_tab: Option<usize>,
     pub hover_tab_close: bool,
     pub title_hover: Option<TitleAction>,
+    pub title_pressed: Option<TitleAction>,
     pub status_hover: Option<StatusTarget>,
+    pub ui_hover: Option<UiButton>,
+    pub ui_pressed: Option<UiButton>,
+    pub settings_hover: Option<SettingsTarget>,
+    pub settings_pressed: Option<SettingsTarget>,
     pub update_badge: Option<String>,
     pub recent_files: Vec<String>,
     pub bracket_match: Option<((usize, usize), (usize, usize))>,
@@ -212,6 +236,7 @@ pub struct Model {
     pub tree_filter: String,
     pub tree_filter_focus: bool,
     pub scrollbar_hover: bool,
+    pub hscrollbar_hover: bool,
     pub maximized: bool,
     pub command_palette: Option<CommandPaletteView>,
     pub settings_page: Option<SettingsView>,
@@ -284,6 +309,10 @@ pub struct SettingsLayout {
 }
 
 impl SettingsLayout {
+    pub fn close_button_rect(&self) -> (f32, f32, f32, f32) {
+        (self.x + self.width - 38.0, self.y + 10.0, 28.0, 28.0)
+    }
+
     pub fn update_toggle_rect(&self) -> (f32, f32, f32, f32) {
         let button_w = 88.0;
         let toggle_w = 112.0;
@@ -297,6 +326,108 @@ impl SettingsLayout {
         let button_x = self.x + self.width - 12.0 - button_w;
         (button_x, self.update_top + 4.0, button_w, 24.0)
     }
+
+    pub fn target_at(&self, x: f32, y: f32, shortcut_count: usize) -> Option<SettingsTarget> {
+        let in_rect = |(rx, ry, rw, rh): (f32, f32, f32, f32)| {
+            x >= rx && x < rx + rw && y >= ry && y < ry + rh
+        };
+        if in_rect(self.close_button_rect()) {
+            return Some(SettingsTarget::Close);
+        }
+        if in_rect(self.update_toggle_rect()) {
+            return Some(SettingsTarget::UpdateToggle);
+        }
+        if in_rect(self.update_button_rect()) {
+            return Some(SettingsTarget::UpdateAction);
+        }
+        if (self.theme_top + 4.0..self.theme_top + 28.0).contains(&y) {
+            let seg_w = 72.0;
+            let start_x = self.x + self.width - 12.0 - seg_w * 2.0 - 4.0;
+            if x >= start_x && x < start_x + seg_w {
+                return Some(SettingsTarget::Theme(false));
+            }
+            if x >= start_x + seg_w + 4.0 && x < start_x + seg_w * 2.0 + 4.0 {
+                return Some(SettingsTarget::Theme(true));
+            }
+        }
+        if (self.font_top + 4.0..self.font_top + 28.0).contains(&y) {
+            let pill_w = 30.0;
+            let total = 5.0 * pill_w + 4.0 * 4.0;
+            let start_x = self.x + self.width - 12.0 - total;
+            for slot in 0..5 {
+                let px = start_x + slot as f32 * (pill_w + 4.0);
+                if x >= px && x < px + pill_w {
+                    return Some(SettingsTarget::FontSize(slot));
+                }
+            }
+        }
+        if (self.line_top + 4.0..self.line_top + 28.0).contains(&y) {
+            let pill_w = 46.0;
+            let total = 5.0 * pill_w + 4.0 * 4.0;
+            let start_x = self.x + self.width - 12.0 - total;
+            for slot in 0..5 {
+                let px = start_x + slot as f32 * (pill_w + 4.0);
+                if x >= px && x < px + pill_w {
+                    return Some(SettingsTarget::LineWidth(slot));
+                }
+            }
+        }
+        if y >= self.shortcut_top && y < self.update_top - 26.0 {
+            let line = ((y - self.shortcut_top) / self.shortcut_row_height) as usize;
+            let space_3 = 12.0;
+            for column in 0..2 {
+                let col_x = self.x + space_3 + column as f32 * (self.column_width + space_3);
+                if x >= col_x - 4.0 && x < col_x + self.column_width + 4.0 {
+                    let slot = line * 2 + column;
+                    if slot < shortcut_count {
+                        return Some(SettingsTarget::Shortcut(slot));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+pub fn ui_button_at(
+    x: f32,
+    y: f32,
+    title_h: f32,
+    activity_w: f32,
+    sidebar_visible: bool,
+    sidebar_w: f32,
+    status_top: f32,
+) -> Option<UiButton> {
+    if x >= 0.0 && x < activity_w && y > title_h && y < status_top {
+        let item = 32.0;
+        let item_y = title_h + 8.0;
+        let centers = [
+            item_y + item / 2.0,
+            item_y + item + 18.0,
+            item_y + 2.0 * item + 20.0,
+            item_y + 3.0 * item + 22.0,
+            status_top - 40.0 + 16.0,
+        ];
+        for (index, cy) in centers.into_iter().enumerate() {
+            if (y - cy).abs() <= 16.0 {
+                return Some(UiButton::Activity(index));
+            }
+        }
+    }
+    if sidebar_visible && (title_h..title_h + 32.0).contains(&y) {
+        let sidebar_right = activity_w + sidebar_w;
+        let centers = [
+            sidebar_right - 86.0,
+            sidebar_right - 60.0,
+            sidebar_right - 34.0,
+        ];
+        for (index, cx) in centers.into_iter().enumerate() {
+            if (x - cx).abs() <= 12.0 {
+                return Some(UiButton::SidebarAction(index));
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1038,6 +1169,7 @@ impl Renderer {
             )?;
 
             let title_hover = model.title_hover;
+            let title_pressed = model.title_pressed;
             for (action, icon) in [
                 (TitleAction::Settings, Icon::Settings),
                 (
@@ -1047,7 +1179,9 @@ impl Renderer {
                 (TitleAction::Search, Icon::Search),
             ] {
                 let (x, _, button_width, _) = title_action_rect(action, width, title_h);
-                if title_hover == Some(action) {
+                let pressed = title_pressed == Some(action);
+                let hovered = title_hover == Some(action);
+                if pressed || hovered {
                     fill_round_rect(
                         target,
                         &brush,
@@ -1056,7 +1190,7 @@ impl Renderer {
                         button_width - 4.0,
                         title_h - 8.0,
                         5.0,
-                        hover,
+                        if pressed { select } else { hover },
                     )?;
                 }
                 self.icon(
@@ -1064,13 +1198,9 @@ impl Renderer {
                     &brush,
                     icon,
                     x + button_width / 2.0,
-                    title_h / 2.0,
+                    title_h / 2.0 + if pressed { 1.0 } else { 0.0 },
                     14.0,
-                    if title_hover == Some(action) {
-                        ink
-                    } else {
-                        ink_3
-                    },
+                    if pressed || hovered { ink } else { ink_3 },
                     tokens_stroke(&self.tokens),
                 )?;
             }
@@ -1164,49 +1294,47 @@ impl Renderer {
             let item = 32.0;
             let item_x = (activity_w - item) / 2.0;
             let item_y = title_h + 8.0;
-            fill_round_rect(target, &brush, item_x, item_y, item, item, 6.0, select)?;
-            self.icon(
-                target,
-                &brush,
-                Icon::Explorer,
-                item_x + item / 2.0,
-                item_y + item / 2.0,
-                16.0,
-                if model.sidebar_visible { ink } else { ink_3 },
-                tokens_stroke(&self.tokens),
-            )?;
-            set_color(&brush, brand)?;
-            fill_round_rect(target, &brush, 0.0, item_y + 7.0, 2.0, 18.0, 1.0, brand)?;
-            self.icon(
-                target,
-                &brush,
-                Icon::Search,
-                activity_w / 2.0,
-                item_y + item + 18.0,
-                16.0,
-                ink_3,
-                tokens_stroke(&self.tokens),
-            )?;
-            self.icon(
-                target,
-                &brush,
-                Icon::Command,
-                activity_w / 2.0,
-                item_y + 2.0 * item + 20.0,
-                16.0,
-                ink_3,
-                tokens_stroke(&self.tokens),
-            )?;
-            self.icon(
-                target,
-                &brush,
-                Icon::Panel,
-                activity_w / 2.0,
-                item_y + 3.0 * item + 22.0,
-                16.0,
-                ink_3,
-                tokens_stroke(&self.tokens),
-            )?;
+            let activity_items = [
+                (0usize, item_y + item / 2.0, Icon::Explorer),
+                (1usize, item_y + item + 18.0, Icon::Search),
+                (2usize, item_y + 2.0 * item + 20.0, Icon::Command),
+                (3usize, item_y + 3.0 * item + 22.0, Icon::Panel),
+            ];
+            for (idx, cy, icon) in activity_items {
+                let is_active = idx == 0 && model.sidebar_visible;
+                let hovered = model.ui_hover == Some(UiButton::Activity(idx));
+                let pressed = model.ui_pressed == Some(UiButton::Activity(idx));
+                if is_active || hovered || pressed {
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        item_x,
+                        cy - item / 2.0,
+                        item,
+                        item,
+                        6.0,
+                        if pressed || is_active { select } else { hover },
+                    )?;
+                }
+                self.icon(
+                    target,
+                    &brush,
+                    icon,
+                    activity_w / 2.0,
+                    cy + if pressed { 1.0 } else { 0.0 },
+                    16.0,
+                    if is_active || hovered || pressed {
+                        ink
+                    } else {
+                        ink_3
+                    },
+                    tokens_stroke(&self.tokens),
+                )?;
+                if is_active {
+                    set_color(&brush, brand)?;
+                    fill_round_rect(target, &brush, 0.0, cy - 9.0, 2.0, 18.0, 1.0, brand)?;
+                }
+            }
             let bottom_item_y = status_top - 40.0;
             hairline_h(
                 target,
@@ -1217,14 +1345,32 @@ impl Renderer {
                 hair,
                 edge_soft,
             )?;
+            let settings_hovered = model.ui_hover == Some(UiButton::Activity(4));
+            let settings_pressed = model.ui_pressed == Some(UiButton::Activity(4));
+            if settings_hovered || settings_pressed {
+                fill_round_rect(
+                    target,
+                    &brush,
+                    item_x,
+                    bottom_item_y,
+                    item,
+                    item,
+                    6.0,
+                    if settings_pressed { select } else { hover },
+                )?;
+            }
             self.icon(
                 target,
                 &brush,
                 Icon::Settings,
                 activity_w / 2.0,
-                bottom_item_y + 16.0,
+                bottom_item_y + 16.0 + if settings_pressed { 1.0 } else { 0.0 },
                 16.0,
-                ink_3,
+                if settings_hovered || settings_pressed {
+                    ink
+                } else {
+                    ink_3
+                },
                 tokens_stroke(&self.tokens),
             )?;
             hairline_v(
@@ -1262,36 +1408,36 @@ impl Renderer {
                     TextAlign::Leading,
                     600,
                 )?;
-                self.icon(
-                    target,
-                    &brush,
-                    Icon::NewFile,
-                    sidebar_x + sidebar_w - 86.0,
-                    title_h + 16.0,
-                    13.0,
-                    ink_3,
-                    tokens_stroke(&self.tokens),
-                )?;
-                self.icon(
-                    target,
-                    &brush,
-                    Icon::Refresh,
-                    sidebar_x + sidebar_w - 60.0,
-                    title_h + 16.0,
-                    12.0,
-                    ink_3,
-                    tokens_stroke(&self.tokens),
-                )?;
-                self.icon(
-                    target,
-                    &brush,
-                    Icon::Panel,
-                    sidebar_x + sidebar_w - 34.0,
-                    title_h + 16.0,
-                    13.0,
-                    ink_3,
-                    tokens_stroke(&self.tokens),
-                )?;
+                for (idx, cx, icon, size) in [
+                    (0usize, sidebar_x + sidebar_w - 86.0, Icon::NewFile, 13.0),
+                    (1usize, sidebar_x + sidebar_w - 60.0, Icon::Refresh, 12.0),
+                    (2usize, sidebar_x + sidebar_w - 34.0, Icon::Panel, 13.0),
+                ] {
+                    let hovered = model.ui_hover == Some(UiButton::SidebarAction(idx));
+                    let pressed = model.ui_pressed == Some(UiButton::SidebarAction(idx));
+                    if hovered || pressed {
+                        fill_round_rect(
+                            target,
+                            &brush,
+                            cx - 12.0,
+                            title_h + 4.0,
+                            24.0,
+                            24.0,
+                            5.0,
+                            if pressed { select } else { hover },
+                        )?;
+                    }
+                    self.icon(
+                        target,
+                        &brush,
+                        icon,
+                        cx,
+                        title_h + 16.0 + if pressed { 1.0 } else { 0.0 },
+                        size,
+                        if hovered || pressed { ink } else { ink_3 },
+                        tokens_stroke(&self.tokens),
+                    )?;
+                }
 
                 let filter_x = sidebar_x + 8.0;
                 let filter_y = SIDEBAR_FILTER_Y;
@@ -1678,7 +1824,15 @@ impl Renderer {
             0.0
         };
         let code_left = editor_x + gutter_w + 8.0;
-        if !welcome && model.line_width > 0 && code_left + guide_offset < width - 8.0 {
+        let code_w = (width - code_left - 16.0).max(1.0);
+        let scroll_x = model.scroll_x.max(0.0);
+        let origin_x = code_left - scroll_x;
+        let guide_x = origin_x + guide_offset;
+        if !welcome
+            && model.line_width > 0
+            && guide_x > editor_x + gutter_w
+            && guide_x < width - 8.0
+        {
             let (guide_top, guide_bottom) = if let Some((first, last)) = self.damage_rows {
                 let first_row = first.saturating_sub(model.top_line).min(visible_rows);
                 let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
@@ -1703,15 +1857,7 @@ impl Renderer {
             let mut guide_y = guide_top;
             while guide_y < guide_bottom {
                 let segment = (guide_bottom - guide_y).min(5.0);
-                fill_rect(
-                    target,
-                    &brush,
-                    code_left + guide_offset,
-                    guide_y,
-                    hair,
-                    segment,
-                    edge_soft,
-                )?;
+                fill_rect(target, &brush, guide_x, guide_y, hair, segment, edge_soft)?;
                 guide_y += 9.0;
             }
             unsafe { target.PopAxisAlignedClip() };
@@ -1755,6 +1901,31 @@ impl Renderer {
                     select,
                 )?;
             }
+            self.text_weight(
+                target,
+                &brush,
+                &format!("{}", index + 1),
+                editor_x,
+                y,
+                gutter_w - 8.0,
+                line_h,
+                self.tokens.px("line-number-size"),
+                if active { ink } else { ink_3 },
+                true,
+                TextAlign::Trailing,
+                if active { 500 } else { 400 },
+            )?;
+            unsafe {
+                target.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: editor_x + gutter_w,
+                        top: editor_top,
+                        right: code_left + code_w,
+                        bottom: status_top,
+                    },
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
             if let Some(document) = &model.document {
                 if let Some(((start_line, start_col), (end_line, end_col))) = document.selection {
                     if index >= start_line && index <= end_line {
@@ -1770,11 +1941,10 @@ impl Renderer {
                             let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
                             let selected_w =
                                 self.mono_text_advance(&selected, font_size, advance)?;
-                            let code_x = editor_x + gutter_w + 8.0;
                             fill_rect(
                                 target,
                                 &brush,
-                                code_x + prefix_w,
+                                origin_x + prefix_w,
                                 y,
                                 selected_w.max(hair),
                                 line_h,
@@ -1796,11 +1966,10 @@ impl Renderer {
                         let selected = char_slice(&line, start, end);
                         let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
                         let selected_w = self.mono_text_advance(&selected, font_size, advance)?;
-                        let code_x = editor_x + gutter_w + 8.0;
                         fill_rect(
                             target,
                             &brush,
-                            code_x + prefix_w,
+                            origin_x + prefix_w,
                             y,
                             selected_w.max(hair),
                             line_h,
@@ -1814,7 +1983,6 @@ impl Renderer {
                 .take_while(|character| *character == ' ')
                 .count();
             if indent_columns >= 4 {
-                let code_x = editor_x + gutter_w + 8.0;
                 for column in (4..=indent_columns).step_by(4) {
                     if column >= model.line_width.max(1) {
                         break;
@@ -1822,7 +1990,7 @@ impl Renderer {
                     fill_rect(
                         target,
                         &brush,
-                        code_x + (column as f32 - 0.5) * advance,
+                        origin_x + (column as f32 - 0.5) * advance,
                         y,
                         hair,
                         line_h,
@@ -1830,47 +1998,21 @@ impl Renderer {
                     )?;
                 }
             }
-            self.text_weight(
-                target,
-                &brush,
-                &format!("{}", index + 1),
-                editor_x,
-                y,
-                gutter_w - 8.0,
-                line_h,
-                self.tokens.px("line-number-size"),
-                if active { ink } else { ink_3 },
-                true,
-                TextAlign::Trailing,
-                if active { 500 } else { 400 },
-            )?;
-            let code_x = editor_x + gutter_w + 8.0;
-            let code_w = width - code_x - 16.0;
-            unsafe {
-                target.PushAxisAlignedClip(
-                    &D2D_RECT_F {
-                        left: code_x,
-                        top: editor_top,
-                        right: code_x + code_w,
-                        bottom: status_top,
-                    },
-                    D2D1_ANTIALIAS_MODE_ALIASED,
-                );
-            }
             let syntax = model
                 .document
                 .as_ref()
                 .and_then(|document| document.syntax.get(row))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let layout_w = (code_w + scroll_x + 4096.0).max(code_w);
             self.code_line(
                 target,
                 &brush,
                 &line,
                 syntax,
-                code_x,
+                origin_x,
                 y,
-                code_w,
+                layout_w,
                 line_h,
                 font_size,
                 advance,
@@ -1899,7 +2041,7 @@ impl Renderer {
                     fill_round_rect(
                         target,
                         &brush,
-                        code_x + prefix_w - 1.0,
+                        origin_x + prefix_w - 1.0,
                         y + 3.0,
                         bracket_w.max(hair) + 2.0,
                         line_h - 6.0,
@@ -1910,7 +2052,7 @@ impl Renderer {
                     fill_rect(
                         target,
                         &brush,
-                        code_x + prefix_w,
+                        origin_x + prefix_w,
                         y + line_h - 3.0,
                         bracket_w.max(hair),
                         hair,
@@ -1926,7 +2068,7 @@ impl Renderer {
                     .unwrap_or_else(|| line.chars().count());
                 let prefix = char_prefix(&line, caret_column);
                 let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
-                let mut caret_x = code_x + prefix_w;
+                let mut caret_x = origin_x + prefix_w;
                 let composition = model
                     .document
                     .as_ref()
@@ -1955,7 +2097,7 @@ impl Renderer {
                     fill_rect(
                         target,
                         &brush,
-                        code_x + prefix_w,
+                        origin_x + prefix_w,
                         y + line_h - 3.0,
                         marked_w.max(hair),
                         hair,
@@ -1969,7 +2111,7 @@ impl Renderer {
                         &model.preedit,
                         caret_x,
                         y,
-                        (code_w - prefix_w).max(1.0),
+                        (layout_w - prefix_w).max(1.0),
                         line_h,
                         font_size,
                         brand,
@@ -2011,7 +2153,7 @@ impl Renderer {
                     fill_rect(
                         target,
                         &brush,
-                        code_x + prefix_w,
+                        origin_x + prefix_w,
                         y + 3.0,
                         self.tokens.px("caret-width"),
                         line_h - 6.0,
@@ -2032,7 +2174,7 @@ impl Renderer {
                 let total = document.total_lines;
                 if !welcome && total > visible_rows {
                     let track_top = editor_top + 6.0;
-                    let track_height = (status_top - 6.0 - track_top).max(1.0);
+                    let track_height = (status_top - 14.0 - track_top).max(1.0);
                     let thumb_height = (track_height * visible_rows as f32 / total as f32)
                         .max(self.tokens.px("scrollbar-min-thumb"))
                         .min(track_height);
@@ -2052,6 +2194,29 @@ impl Renderer {
                         thumb_width,
                         thumb_height,
                         thumb_width / 2.0,
+                        thumb_color,
+                    )?;
+                }
+                if !welcome && model.max_scroll_x > 0.5 {
+                    let track_left = editor_x + gutter_w + 6.0;
+                    let track_width = (width - 14.0 - track_left).max(1.0);
+                    let content_width = code_w + model.max_scroll_x;
+                    let thumb_width = (track_width * (code_w / content_width))
+                        .max(self.tokens.px("scrollbar-min-thumb"))
+                        .min(track_width);
+                    let fraction = (scroll_x / model.max_scroll_x).clamp(0.0, 1.0);
+                    let thumb_left = track_left + (track_width - thumb_width) * fraction;
+                    let thumb_height = if model.hscrollbar_hover { 6.0 } else { 4.0 };
+                    let thumb_y = status_top - thumb_height - 4.0;
+                    let thumb_color = self.tokens.color("scrollbar-thumb", model.dark);
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        thumb_left,
+                        thumb_y,
+                        thumb_width,
+                        thumb_height,
+                        thumb_height / 2.0,
                         thumb_color,
                     )?;
                 }
@@ -2936,14 +3101,32 @@ impl Renderer {
                 false,
                 TextAlign::Leading,
             )?;
+            let hover = self.tokens.color("hover", model.dark);
+            let danger = self.tokens.color("danger", model.dark);
+            let on_danger = self.tokens.color("on-danger", model.dark);
+            let (cx, cy, cw, ch) = layout.close_button_rect();
+            let close_hover = model.settings_hover == Some(SettingsTarget::Close);
+            let close_pressed = model.settings_pressed == Some(SettingsTarget::Close);
+            if close_pressed {
+                fill_round_rect(target, &brush, cx, cy, cw, ch, 6.0, danger)?;
+            } else if close_hover {
+                fill_round_rect(target, &brush, cx, cy, cw, ch, 6.0, hover)?;
+                stroke_round_rect(target, &brush, cx, cy, cw, ch, 6.0, edge)?;
+            }
             self.icon(
                 target,
                 &brush,
                 Icon::Close,
-                layout.x + layout.width - 24.0,
-                layout.y + 24.0,
+                cx + cw / 2.0,
+                cy + ch / 2.0 + if close_pressed { 1.0 } else { 0.0 },
                 10.0,
-                ink_3,
+                if close_pressed {
+                    on_danger
+                } else if close_hover {
+                    ink
+                } else {
+                    ink_3
+                },
                 tokens_stroke(&self.tokens),
             )?;
             hairline_h(
@@ -2955,7 +3138,6 @@ impl Renderer {
                 hair,
                 edge_soft,
             )?;
-            let danger = self.tokens.color("danger", model.dark);
             self.text_weight(
                 target,
                 &brush,
@@ -2999,40 +3181,47 @@ impl Renderer {
             let segment_width = 72.0;
             let segment_x = layout.x + layout.width - space_3 - segment_width * 2.0 - 4.0;
             for (index, label) in ["浅色", "暗色"].iter().enumerate() {
-                let active = (index == 1) == model.dark;
+                let is_dark = index == 1;
+                let active = is_dark == model.dark;
+                let hovered = model.settings_hover == Some(SettingsTarget::Theme(is_dark));
+                let pressed = model.settings_pressed == Some(SettingsTarget::Theme(is_dark));
                 let x = segment_x + index as f32 * (segment_width + 4.0);
+                let py = theme_row_y + 4.0 + if pressed { 1.0 } else { 0.0 };
                 fill_round_rect(
                     target,
                     &brush,
                     x,
-                    theme_row_y + 4.0,
+                    py,
                     segment_width,
                     24.0,
                     5.0,
-                    if active { select } else { edge_soft },
+                    if pressed || active {
+                        select
+                    } else if hovered {
+                        hover
+                    } else {
+                        edge_soft
+                    },
                 )?;
-                if active {
-                    stroke_round_rect(
-                        target,
-                        &brush,
-                        x,
-                        theme_row_y + 4.0,
-                        segment_width,
-                        24.0,
-                        5.0,
-                        brand,
-                    )?;
+                if active || pressed {
+                    stroke_round_rect(target, &brush, x, py, segment_width, 24.0, 5.0, brand)?;
+                } else if hovered {
+                    stroke_round_rect(target, &brush, x, py, segment_width, 24.0, 5.0, edge)?;
                 }
                 self.text(
                     target,
                     &brush,
                     label,
                     x,
-                    theme_row_y + 4.0,
+                    py,
                     segment_width,
                     24.0,
                     10.5,
-                    if active { ink } else { ink_3 },
+                    if active || hovered || pressed {
+                        ink
+                    } else {
+                        ink_3
+                    },
                     false,
                     TextAlign::Center,
                 )?;
@@ -3109,29 +3298,49 @@ impl Renderer {
                 for (slot, value) in values.iter().enumerate() {
                     let x = start_x + slot as f32 * (width + 4.0);
                     let active = (*value - active_value).abs() < 0.5;
+                    let target_kind = if index == 1 {
+                        SettingsTarget::FontSize(slot)
+                    } else {
+                        SettingsTarget::LineWidth(slot)
+                    };
+                    let hovered = model.settings_hover == Some(target_kind);
+                    let pressed = model.settings_pressed == Some(target_kind);
+                    let py = row_y + 4.0 + if pressed { 1.0 } else { 0.0 };
                     fill_round_rect(
                         target,
                         &brush,
                         x,
-                        row_y + 4.0,
+                        py,
                         width,
                         24.0,
                         5.0,
-                        if active { select } else { edge_soft },
+                        if pressed || active {
+                            select
+                        } else if hovered {
+                            hover
+                        } else {
+                            edge_soft
+                        },
                     )?;
-                    if active {
-                        stroke_round_rect(target, &brush, x, row_y + 4.0, width, 24.0, 5.0, brand)?;
+                    if active || pressed {
+                        stroke_round_rect(target, &brush, x, py, width, 24.0, 5.0, brand)?;
+                    } else if hovered {
+                        stroke_round_rect(target, &brush, x, py, width, 24.0, 5.0, edge)?;
                     }
                     self.text(
                         target,
                         &brush,
                         &format!("{value:.0}"),
                         x,
-                        row_y + 4.0,
+                        py,
                         width,
                         24.0,
                         9.5,
-                        if active { ink } else { ink_3 },
+                        if active || hovered || pressed {
+                            ink
+                        } else {
+                            ink_3
+                        },
                         false,
                         TextAlign::Center,
                     )?;
@@ -3161,7 +3370,10 @@ impl Renderer {
                 if y + layout.shortcut_row_height > layout.update_top - 26.0 {
                     break;
                 }
-                if row.selected {
+                let row_hover = model.settings_hover == Some(SettingsTarget::Shortcut(shortcut));
+                let row_pressed =
+                    model.settings_pressed == Some(SettingsTarget::Shortcut(shortcut));
+                if row.selected || row_hover || row_pressed {
                     fill_round_rect(
                         target,
                         &brush,
@@ -3170,7 +3382,11 @@ impl Renderer {
                         layout.column_width + 8.0,
                         layout.shortcut_row_height,
                         5.0,
-                        select,
+                        if row.selected || row_pressed {
+                            select
+                        } else {
+                            hover
+                        },
                     )?;
                 }
                 self.text(
@@ -3182,7 +3398,11 @@ impl Renderer {
                     layout.column_width - 90.0,
                     layout.shortcut_row_height,
                     11.0,
-                    if row.selected { ink } else { ink_2 },
+                    if row.selected || row_hover || row_pressed {
+                        ink
+                    } else {
+                        ink_2
+                    },
                     false,
                     TextAlign::Leading,
                 )?;
@@ -3193,26 +3413,44 @@ impl Renderer {
                 };
                 let badge_width = (self.measure(&value, 9.5, true)? + 14.0).max(44.0);
                 let badge_x = x + layout.column_width - badge_width;
+                let badge_y = y + 4.0 + if row_pressed { 1.0 } else { 0.0 };
                 fill_round_rect(
                     target,
                     &brush,
                     badge_x,
-                    y + 4.0,
+                    badge_y,
                     badge_width,
                     20.0,
                     5.0,
-                    if row.capturing { select } else { edge_soft },
+                    if row.capturing || row_pressed {
+                        select
+                    } else if row_hover {
+                        hover
+                    } else {
+                        edge_soft
+                    },
                 )?;
-                if row.capturing {
+                if row.capturing || row_pressed {
                     stroke_round_rect(
                         target,
                         &brush,
                         badge_x,
-                        y + 4.0,
+                        badge_y,
                         badge_width,
                         20.0,
                         5.0,
                         brand,
+                    )?;
+                } else if row_hover {
+                    stroke_round_rect(
+                        target,
+                        &brush,
+                        badge_x,
+                        badge_y,
+                        badge_width,
+                        20.0,
+                        5.0,
+                        edge,
                     )?;
                 }
                 self.text(
@@ -3220,11 +3458,17 @@ impl Renderer {
                     &brush,
                     &value,
                     badge_x,
-                    y + 4.0,
+                    badge_y,
                     badge_width,
                     20.0,
                     9.5,
-                    if row.capturing { brand } else { ink_3 },
+                    if row.capturing {
+                        brand
+                    } else if row_hover || row_pressed {
+                        ink
+                    } else {
+                        ink_3
+                    },
                     true,
                     TextAlign::Center,
                 )?;
@@ -3280,6 +3524,9 @@ impl Renderer {
             } else {
                 "启动检查: 关"
             };
+            let toggle_hover = model.settings_hover == Some(SettingsTarget::UpdateToggle);
+            let toggle_pressed = model.settings_pressed == Some(SettingsTarget::UpdateToggle);
+            let toggle_y = toggle_y + if toggle_pressed { 1.0 } else { 0.0 };
             fill_round_rect(
                 target,
                 &brush,
@@ -3288,15 +3535,21 @@ impl Renderer {
                 toggle_w,
                 toggle_h,
                 5.0,
-                if settings.update.auto_check {
+                if toggle_pressed || settings.update.auto_check {
                     select
+                } else if toggle_hover {
+                    hover
                 } else {
                     edge_soft
                 },
             )?;
-            if settings.update.auto_check {
+            if settings.update.auto_check || toggle_pressed {
                 stroke_round_rect(
                     target, &brush, toggle_x, toggle_y, toggle_w, toggle_h, 5.0, brand,
+                )?;
+            } else if toggle_hover {
+                stroke_round_rect(
+                    target, &brush, toggle_x, toggle_y, toggle_w, toggle_h, 5.0, edge,
                 )?;
             }
             self.text(
@@ -3308,7 +3561,7 @@ impl Renderer {
                 toggle_w,
                 toggle_h,
                 10.0,
-                if settings.update.auto_check {
+                if settings.update.auto_check || toggle_hover || toggle_pressed {
                     ink
                 } else {
                     ink_3
@@ -3316,6 +3569,9 @@ impl Renderer {
                 false,
                 TextAlign::Center,
             )?;
+            let btn_hover = model.settings_hover == Some(SettingsTarget::UpdateAction);
+            let btn_pressed = model.settings_pressed == Some(SettingsTarget::UpdateAction);
+            let btn_y = btn_y + if btn_pressed { 1.0 } else { 0.0 };
             fill_round_rect(
                 target,
                 &brush,
@@ -3326,12 +3582,29 @@ impl Renderer {
                 5.0,
                 if settings.update.action_primary {
                     brand
+                } else if btn_pressed {
+                    select
+                } else if btn_hover {
+                    hover
                 } else {
                     edge_soft
                 },
             )?;
             if !settings.update.action_primary {
-                stroke_round_rect(target, &brush, btn_x, btn_y, btn_w, btn_h, 5.0, edge)?;
+                stroke_round_rect(
+                    target,
+                    &brush,
+                    btn_x,
+                    btn_y,
+                    btn_w,
+                    btn_h,
+                    5.0,
+                    if btn_pressed || btn_hover {
+                        brand
+                    } else {
+                        edge
+                    },
+                )?;
             }
             self.text_weight(
                 target,
@@ -3351,7 +3624,7 @@ impl Renderer {
                 },
                 false,
                 TextAlign::Center,
-                if settings.update.action_primary {
+                if settings.update.action_primary || btn_hover || btn_pressed {
                     600
                 } else {
                     500

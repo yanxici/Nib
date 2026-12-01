@@ -79,13 +79,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MessageBoxW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_SIZEWE, IDNO, IDYES, MB_ICONWARNING,
-    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, IDNO, IDYES,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MSG, PM_REMOVE, SM_CXSCREEN,
+    SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 const VIRTUAL_TOTAL: usize = 1_000_000;
@@ -443,6 +444,7 @@ impl Drop for DcSurface {
 struct TabSlot {
     document: Option<Document>,
     top_line: usize,
+    scroll_x: f32,
     external_ack: Option<FileStamp>,
     external_missing_ack: bool,
 }
@@ -741,7 +743,12 @@ struct App {
     hover_tab: Option<usize>,
     hover_tab_close: bool,
     title_hover: Option<render::TitleAction>,
+    title_pressed: Option<render::TitleAction>,
     status_hover: Option<render::StatusTarget>,
+    ui_hover: Option<render::UiButton>,
+    ui_pressed: Option<render::UiButton>,
+    settings_hover: Option<render::SettingsTarget>,
+    settings_pressed: Option<render::SettingsTarget>,
     recent: Vec<PathBuf>,
     session_enabled: bool,
     state: Option<Rc<RefCell<TextState>>>,
@@ -821,6 +828,10 @@ struct App {
     tree_filter_focus: bool,
     scrollbar_hover: bool,
     scrollbar_dragging: bool,
+    hscrollbar_hover: bool,
+    hscrollbar_dragging: bool,
+    hscrollbar_drag_offset: f32,
+    last_cursor: (usize, usize),
     damage: Damage,
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateEvent>>,
@@ -985,6 +996,7 @@ impl App {
                 TabSlot {
                     document: None,
                     top_line: 0,
+                    scroll_x: 0.0,
                     external_ack,
                     external_missing_ack: false,
                 }
@@ -992,6 +1004,7 @@ impl App {
                 TabSlot {
                     document: Some(document),
                     top_line: 0,
+                    scroll_x: 0.0,
                     external_ack,
                     external_missing_ack: false,
                 }
@@ -1017,6 +1030,8 @@ impl App {
             },
             dark: params.dark,
             top_line: 0,
+            scroll_x: 0.0,
+            max_scroll_x: 0.0,
             active_line: if params.probe == Probe::Virtual {
                 None
             } else {
@@ -1031,7 +1046,12 @@ impl App {
             hover_tab: None,
             hover_tab_close: false,
             title_hover: None,
+            title_pressed: None,
             status_hover: None,
+            ui_hover: None,
+            ui_pressed: None,
+            settings_hover: None,
+            settings_pressed: None,
             update_badge: None,
             recent_files: recent
                 .iter()
@@ -1051,6 +1071,7 @@ impl App {
             tree_filter: String::new(),
             tree_filter_focus: false,
             scrollbar_hover: false,
+            hscrollbar_hover: false,
             maximized: false,
             command_palette: None,
             settings_page: None,
@@ -1122,7 +1143,12 @@ impl App {
             hover_tab: None,
             hover_tab_close: false,
             title_hover: None,
+            title_pressed: None,
             status_hover: None,
+            ui_hover: None,
+            ui_pressed: None,
+            settings_hover: None,
+            settings_pressed: None,
             recent,
             session_enabled,
             state,
@@ -1202,6 +1228,10 @@ impl App {
             tree_filter_focus: false,
             scrollbar_hover: false,
             scrollbar_dragging: false,
+            hscrollbar_hover: false,
+            hscrollbar_dragging: false,
+            hscrollbar_drag_offset: 0.0,
+            last_cursor: (0, 0),
             damage: Damage::Full,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -1297,6 +1327,8 @@ impl App {
     fn close_settings(&mut self) {
         self.settings_open = false;
         self.shortcut_capture = None;
+        self.settings_hover = None;
+        self.settings_pressed = None;
         let _ = self.settings.save();
         self.focus_editor();
         self.render();
@@ -1814,6 +1846,7 @@ impl App {
             return;
         }
         self.tabs[self.active_tab].top_line = self.model.top_line;
+        self.tabs[self.active_tab].scroll_x = self.model.scroll_x;
         let Some(target) = self.tabs[index].document.take() else {
             return;
         };
@@ -1822,6 +1855,9 @@ impl App {
         self.active_tab = index;
         self.reset_syntax();
         self.model.top_line = self.tabs[index].top_line;
+        self.model.scroll_x = self.tabs[index].scroll_x;
+        let cursor = self.document.cursor();
+        self.last_cursor = (cursor.line, cursor.column);
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
@@ -1836,10 +1872,12 @@ impl App {
 
     fn add_document_tab(&mut self, document: Document) {
         self.tabs[self.active_tab].top_line = self.model.top_line;
+        self.tabs[self.active_tab].scroll_x = self.model.scroll_x;
         let external_ack = document.disk_stamp();
         self.tabs.push(TabSlot {
             document: Some(document),
             top_line: 0,
+            scroll_x: 0.0,
             external_ack,
             external_missing_ack: false,
         });
@@ -1988,12 +2026,15 @@ impl App {
             self.tabs[0] = TabSlot {
                 document: None,
                 top_line: 0,
+                scroll_x: 0.0,
                 external_ack: None,
                 external_missing_ack: false,
             };
             self.active_tab = 0;
             self.reset_syntax();
             self.model.top_line = 0;
+            self.model.scroll_x = 0.0;
+            self.last_cursor = (0, 0);
             self.model.find_open = false;
             self.find_focus = false;
             self.goto_mode = false;
@@ -2014,6 +2055,9 @@ impl App {
             self.active_tab = next;
             self.reset_syntax();
             self.model.top_line = self.tabs[next].top_line;
+            self.model.scroll_x = self.tabs[next].scroll_x;
+            let cursor = self.document.cursor();
+            self.last_cursor = (cursor.line, cursor.column);
             self.model.find_open = false;
             self.find_focus = false;
             self.goto_mode = false;
@@ -2071,6 +2115,8 @@ impl App {
                 match self.document.reload_from_disk() {
                     Ok(()) => {
                         self.model.top_line = 0;
+                        self.model.scroll_x = 0.0;
+                        self.last_cursor = (0, 0);
                         self.model.find_open = false;
                         self.find_focus = false;
                         self.goto_mode = false;
@@ -2169,9 +2215,37 @@ impl App {
         } else if cursor.line >= self.model.top_line + visible_rows {
             self.model.top_line = cursor.line + 1 - visible_rows;
         }
-        let lines = (0..visible_rows)
+        let lines: Vec<String> = (0..visible_rows)
             .map(|row| self.document.line_text(self.model.top_line + row))
             .collect();
+        let viewport_w = self.editor_code_width();
+        let max_line_px = lines
+            .iter()
+            .map(|line| {
+                let units: f32 = line.chars().map(tsf::char_width_units).sum();
+                units * self.mono_advance
+            })
+            .fold(0.0f32, f32::max);
+        let cursor_line_text = self.document.cursor_line_text();
+        let cursor_px = cursor_line_text
+            .chars()
+            .take(cursor.column)
+            .map(tsf::char_width_units)
+            .sum::<f32>()
+            * self.mono_advance;
+        let max_scroll_x = (max_line_px.max(cursor_px) + 32.0 - viewport_w).max(0.0);
+        if (cursor.line, cursor.column) != self.last_cursor {
+            let margin = (self.mono_advance * 4.0).min(viewport_w * 0.25);
+            if cursor_px < self.model.scroll_x {
+                self.model.scroll_x = (cursor_px - margin).max(0.0);
+            } else if cursor_px > self.model.scroll_x + viewport_w - margin {
+                self.model.scroll_x = (cursor_px - viewport_w + margin).max(0.0);
+            }
+            self.last_cursor = (cursor.line, cursor.column);
+        }
+        self.model.scroll_x = self.model.scroll_x.clamp(0.0, max_scroll_x);
+        self.model.max_scroll_x = max_scroll_x;
+        self.model.hscrollbar_hover = self.hscrollbar_hover || self.hscrollbar_dragging;
         let selection = self
             .document
             .selection()
@@ -2203,7 +2277,12 @@ impl App {
         self.model.hover_tab = self.hover_tab;
         self.model.hover_tab_close = self.hover_tab_close;
         self.model.title_hover = self.title_hover;
+        self.model.title_pressed = self.title_pressed;
         self.model.status_hover = self.status_hover;
+        self.model.ui_hover = self.ui_hover;
+        self.model.ui_pressed = self.ui_pressed;
+        self.model.settings_hover = self.settings_hover;
+        self.model.settings_pressed = self.settings_pressed;
         self.model.update_badge = self.update_badge_text();
         self.model.bracket_match = self
             .document
@@ -2443,7 +2522,12 @@ impl App {
             .cursor()
             .line
             .saturating_sub(self.model.top_line);
-        let logical_x = ACTIVITY_WIDTH + self.sidebar_width + GUTTER_WIDTH + 8.0;
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let logical_x = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0 - self.model.scroll_x;
         let logical_y = TITLE_HEIGHT + TABBAR_HEIGHT + row as f32 * self.line_height;
         let mut origin = POINT {
             x: (logical_x * scale).round() as i32,
@@ -2453,7 +2537,7 @@ impl App {
             let _ = ClientToScreen(self.hwnd, &mut origin);
         }
         let mut editor_left = POINT {
-            x: ((ACTIVITY_WIDTH + self.sidebar_width) * scale).round() as i32,
+            x: ((ACTIVITY_WIDTH + sidebar_w) * scale).round() as i32,
             y: ((TITLE_HEIGHT + TABBAR_HEIGHT) * scale).round() as i32,
         };
         let mut editor_right = POINT {
@@ -2673,7 +2757,11 @@ impl App {
         }
         let syntax_changed = self.poll_syntax();
         self.maybe_request_syntax();
+        let before_scroll_x = self.model.scroll_x;
+        let before_has_hscroll = self.model.max_scroll_x > 0.5;
         self.sync_model();
+        let hscroll_changed = (self.model.scroll_x - before_scroll_x).abs() > 0.01
+            || (self.model.max_scroll_x > 0.5) != before_has_hscroll;
         if let Err(error) = self.ensure_target() {
             eprintln!("render target: {error}");
             return;
@@ -2684,7 +2772,9 @@ impl App {
             return;
         }
         let damage_rows = match damage {
-            Damage::Lines { top, first, last } if top == self.model.top_line => {
+            Damage::Lines { top, first, last }
+                if top == self.model.top_line && !hscroll_changed =>
+            {
                 let mut first = first;
                 let mut last = last;
                 if let Some((start, end)) = self.model.bracket_match {
@@ -3812,32 +3902,62 @@ impl App {
                 && logical_y < layout.y + layout.height;
             if !inside {
                 self.close_settings();
-            } else {
-                let (tx, ty, tw, th) = layout.update_toggle_rect();
-                let (bx, by, bw, bh) = layout.update_button_rect();
-                if logical_x >= tx && logical_x < tx + tw && logical_y >= ty && logical_y < ty + th
-                {
-                    self.toggle_auto_check_updates();
-                } else if logical_x >= bx
-                    && logical_x < bx + bw
-                    && logical_y >= by
-                    && logical_y < by + bh
-                {
-                    self.trigger_update_action();
-                } else if let Some(index) =
-                    self.settings_hit_at(logical_x, logical_y, logical_width, logical_height)
-                {
-                    self.settings_selected = index;
-                    if index < 3 {
-                        self.apply_settings_click(index, logical_x, layout);
+            } else if let Some(target) =
+                layout.target_at(logical_x, logical_y, settings::ACTION_COUNT)
+            {
+                self.settings_hover = Some(target);
+                self.settings_pressed = Some(target);
+                match target {
+                    render::SettingsTarget::Close => {
+                        self.render();
                     }
-                    if index >= 3 && logical_x >= layout.x + layout.width - 300.0 {
-                        if let Some(action) = self.settings_row_action(index) {
-                            self.shortcut_capture = Some(action);
+                    render::SettingsTarget::Theme(dark) => {
+                        self.settings_selected = 0;
+                        if self.settings.dark != dark {
+                            self.toggle_theme();
+                        } else {
+                            self.render();
                         }
                     }
-                    self.render();
+                    render::SettingsTarget::FontSize(slot) => {
+                        self.settings_selected = 1;
+                        self.settings.font_size = FONT_PRESETS[slot];
+                        self.font_size = self.settings.font_size;
+                        let (line_height, advance) = render::editor_metrics(self.font_size);
+                        self.line_height = line_height;
+                        self.mono_advance = advance;
+                        let _ = self.settings.save();
+                        self.render();
+                    }
+                    render::SettingsTarget::LineWidth(slot) => {
+                        self.settings_selected = 2;
+                        self.settings.line_width = LINE_WIDTH_PRESETS[slot];
+                        self.line_width = self.settings.line_width;
+                        let _ = self.settings.save();
+                        self.render();
+                    }
+                    render::SettingsTarget::Shortcut(slot) => {
+                        self.settings_selected = 3 + slot;
+                        if let Some(action) = Action::ALL.get(slot).copied() {
+                            self.shortcut_capture = Some(action);
+                        }
+                        self.render();
+                    }
+                    render::SettingsTarget::UpdateToggle => {
+                        self.toggle_auto_check_updates();
+                    }
+                    render::SettingsTarget::UpdateAction => {
+                        self.trigger_update_action();
+                    }
                 }
+            } else if let Some(index) =
+                self.settings_hit_at(logical_x, logical_y, logical_width, logical_height)
+            {
+                self.settings_selected = index;
+                if index < 3 {
+                    self.apply_settings_click(index, logical_x, layout);
+                }
+                self.render();
             }
             return;
         }
@@ -3875,17 +3995,66 @@ impl App {
             }
             return;
         }
-        if logical_x < ACTIVITY_WIDTH && logical_y > TITLE_HEIGHT {
-            if logical_y >= status_top - 48.0 {
-                self.open_settings();
-            } else if (44.0..76.0).contains(&logical_y) {
-                self.sidebar_visible = !self.sidebar_visible;
-                self.render();
-            } else if (80.0..112.0).contains(&logical_y) {
-                self.open_find(false);
-            } else if (116.0..184.0).contains(&logical_y) {
-                self.open_command_palette();
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        if self.model.max_scroll_x > 0.5
+            && logical_y >= status_top - 12.0
+            && logical_y < status_top
+            && logical_x >= ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH
+            && logical_x < logical_width - 12.0
+        {
+            if let Some((thumb_left, thumb_width, _, _, _)) = self.hscrollbar_metrics() {
+                if logical_x >= thumb_left && logical_x < thumb_left + thumb_width {
+                    self.hscrollbar_drag_offset = logical_x - thumb_left;
+                } else {
+                    self.hscrollbar_drag_offset = thumb_width / 2.0;
+                    self.hscroll_at(logical_x - self.hscrollbar_drag_offset);
+                }
+                self.hscrollbar_dragging = true;
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
             }
+            return;
+        }
+        if let Some(button) = render::ui_button_at(
+            logical_x,
+            logical_y,
+            TITLE_HEIGHT,
+            ACTIVITY_WIDTH,
+            self.sidebar_visible,
+            self.sidebar_width,
+            status_top,
+        ) {
+            self.ui_hover = Some(button);
+            self.ui_pressed = Some(button);
+            match button {
+                render::UiButton::Activity(0) | render::UiButton::Activity(3) => {
+                    self.sidebar_visible = !self.sidebar_visible;
+                    self.render();
+                }
+                render::UiButton::Activity(1) => self.open_find(false),
+                render::UiButton::Activity(2) => self.open_command_palette(),
+                render::UiButton::Activity(4) => self.open_settings(),
+                render::UiButton::SidebarAction(0) => self.new_document(),
+                render::UiButton::SidebarAction(1) => {
+                    self.tree_children.clear();
+                    self.ensure_tree_dir(&self.tree_root.clone());
+                    self.refresh_tree();
+                    self.render();
+                }
+                render::UiButton::SidebarAction(2) => {
+                    self.sidebar_visible = false;
+                    self.render();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if logical_x < ACTIVITY_WIDTH && logical_y > TITLE_HEIGHT {
             return;
         }
         if logical_y >= TITLE_HEIGHT
@@ -3999,6 +4168,8 @@ impl App {
         if let Some(action) =
             render::title_action_at(logical_width, TITLE_HEIGHT, logical_x, logical_y)
         {
+            self.title_hover = Some(action);
+            self.title_pressed = Some(action);
             match action {
                 render::TitleAction::Settings => self.open_settings(),
                 render::TitleAction::Theme => self.toggle_theme(),
@@ -4031,6 +4202,97 @@ impl App {
             render::StatusTarget::Settings => self.open_settings(),
             render::StatusTarget::Theme => self.toggle_theme(),
         }
+    }
+
+    fn client_cursor_kind(&mut self) -> PCWSTR {
+        if self.sidebar_edge_screen() || self.sidebar_dragging {
+            return IDC_SIZEWE;
+        }
+        let mut point = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut point);
+            let _ = ScreenToClient(self.hwnd, &mut point);
+        }
+        let x = point.x as f32 / self.scale.max(0.1);
+        let y = point.y as f32 / self.scale.max(0.1);
+        let width = self.target_size.0 as f32 / self.scale.max(0.1);
+        let height = self.target_size.1 as f32 / self.scale.max(0.1);
+        let status_top = height - STATUS_HEIGHT;
+        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
+        if self.settings_open {
+            let layout = self.renderer.settings_layout(width, height);
+            return if layout.target_at(x, y, settings::ACTION_COUNT).is_some() {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+        }
+        if self.command_open {
+            return if self.command_hit_at(x, y, width, height).is_some() {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+        }
+        if render::title_action_at(width, TITLE_HEIGHT, x, y).is_some()
+            || render::ui_button_at(
+                x,
+                y,
+                TITLE_HEIGHT,
+                ACTIVITY_WIDTH,
+                self.sidebar_visible,
+                self.sidebar_width,
+                status_top,
+            )
+            .is_some()
+            || self.tab_hit_at(x, y).is_some()
+            || self
+                .renderer
+                .status_target_at(width, status_top, STATUS_HEIGHT, x, y, &self.model)
+                .is_some()
+            || self
+                .find_hit_at(x, y)
+                .is_some_and(|hit| !matches!(hit, FindHit::Query | FindHit::Replace))
+            || self.recent_hit_at(x, y).is_some()
+        {
+            return IDC_HAND;
+        }
+        if self.sidebar_visible
+            && x >= ACTIVITY_WIDTH
+            && x < ACTIVITY_WIDTH + self.sidebar_width
+            && y >= render::SIDEBAR_TREE_Y
+            && y < status_top
+        {
+            let index = ((y - render::SIDEBAR_TREE_Y) / render::SIDEBAR_ROW_H) as usize;
+            if index < self.tree_rows.len() {
+                return IDC_HAND;
+            }
+        }
+        if self
+            .find_hit_at(x, y)
+            .is_some_and(|hit| matches!(hit, FindHit::Query | FindHit::Replace))
+        {
+            return IDC_IBEAM;
+        }
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let code_x = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
+        if y >= editor_top
+            && y < status_top
+                - if self.model.max_scroll_x > 0.5 {
+                    12.0
+                } else {
+                    0.0
+                }
+            && x >= code_x
+            && x < width - 12.0
+        {
+            return IDC_IBEAM;
+        }
+        IDC_ARROW
     }
 
     fn sidebar_edge_screen(&self) -> bool {
@@ -4084,14 +4346,79 @@ impl App {
         let fraction = ((y - track_top - thumb_height / 2.0) / travel).clamp(0.0, 1.0);
         let line = (fraction * max_scroll).round() as usize;
         self.document.goto_line(line);
+        let cursor = self.document.cursor();
+        self.last_cursor = (cursor.line, cursor.column);
         self.sync_tsf_from_document();
         self.render();
+    }
+
+    fn editor_code_width(&self) -> f32 {
+        let width = self.target_size.0 as f32 / self.scale.max(0.1);
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let code_left = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
+        (width - code_left - 16.0).max(1.0)
+    }
+
+    fn hscrollbar_metrics(&self) -> Option<(f32, f32, f32, f32, f32)> {
+        let max_scroll = self.model.max_scroll_x;
+        if max_scroll <= 0.5 {
+            return None;
+        }
+        let width = self.target_size.0 as f32 / self.scale;
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let track_left = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 6.0;
+        let track_width = (width - 14.0 - track_left).max(1.0);
+        let code_w = self.editor_code_width();
+        let content_width = code_w + max_scroll;
+        let thumb_width = (track_width * (code_w / content_width))
+            .max(28.0)
+            .min(track_width);
+        let fraction = (self.model.scroll_x / max_scroll).clamp(0.0, 1.0);
+        let thumb_left = track_left + (track_width - thumb_width) * fraction;
+        Some((thumb_left, thumb_width, track_left, track_width, max_scroll))
+    }
+
+    fn hscroll_at(&mut self, desired_thumb_left: f32) {
+        let Some((_, thumb_width, track_left, track_width, max_scroll)) = self.hscrollbar_metrics()
+        else {
+            return;
+        };
+        let travel = (track_width - thumb_width).max(1.0);
+        let fraction = ((desired_thumb_left - track_left) / travel).clamp(0.0, 1.0);
+        self.model.scroll_x = fraction * max_scroll;
+        self.damage = Damage::Full;
+        self.render();
+    }
+
+    fn scroll_horizontal_by(&mut self, delta_px: f32) {
+        if self.model.max_scroll_x <= 0.5 {
+            return;
+        }
+        let next = (self.model.scroll_x + delta_px).clamp(0.0, self.model.max_scroll_x);
+        if (next - self.model.scroll_x).abs() > 0.01 {
+            self.model.scroll_x = next;
+            self.damage = Damage::Full;
+            self.render();
+        }
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
         if self.scrollbar_dragging {
             let height = self.target_size.1 as f32 / self.scale;
             self.scroll_at(y as f32 / self.scale, height);
+            return;
+        }
+        if self.hscrollbar_dragging {
+            let logical_x = x as f32 / self.scale;
+            self.hscroll_at(logical_x - self.hscrollbar_drag_offset);
             return;
         }
         if self.sidebar_dragging {
@@ -4119,11 +4446,34 @@ impl App {
         let logical_y = y as f32 / self.scale;
         let width = self.target_size.0 as f32 / self.scale;
         let height = self.target_size.1 as f32 / self.scale;
+        if self.settings_open {
+            let layout = self.renderer.settings_layout(width, height);
+            let settings_hover = layout.target_at(logical_x, logical_y, settings::ACTION_COUNT);
+            if settings_hover != self.settings_hover {
+                self.settings_hover = settings_hover;
+                self.damage = Damage::Full;
+                self.render();
+            }
+            return;
+        }
         let overlay = self.command_open || self.settings_open;
         let title_hover = if overlay {
             None
         } else {
             render::title_action_at(width, TITLE_HEIGHT, logical_x, logical_y)
+        };
+        let ui_hover = if overlay {
+            None
+        } else {
+            render::ui_button_at(
+                logical_x,
+                logical_y,
+                TITLE_HEIGHT,
+                ACTIVITY_WIDTH,
+                self.sidebar_visible,
+                self.sidebar_width,
+                height - STATUS_HEIGHT,
+            )
         };
         let status_hover = if overlay {
             None
@@ -4140,21 +4490,35 @@ impl App {
         let scrollbar_hover = logical_x >= width - 12.0
             && logical_y >= TITLE_HEIGHT + TABBAR_HEIGHT
             && logical_y < height - STATUS_HEIGHT;
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let hscrollbar_hover = self.model.max_scroll_x > 0.5
+            && logical_y >= height - STATUS_HEIGHT - 12.0
+            && logical_y < height - STATUS_HEIGHT
+            && logical_x >= ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH
+            && logical_x < width - 12.0;
         let (hovered, hovered_close) = match self.tab_hit_at(logical_x, logical_y) {
             Some(TabHit::Tab(index)) => (Some(index), false),
             Some(TabHit::Close(index)) => (Some(index), true),
             Some(TabHit::Plus) | None => (None, false),
         };
         if scrollbar_hover != self.scrollbar_hover
+            || hscrollbar_hover != self.hscrollbar_hover
             || hovered != self.hover_tab
             || hovered_close != self.hover_tab_close
             || title_hover != self.title_hover
+            || ui_hover != self.ui_hover
             || status_hover != self.status_hover
         {
             self.scrollbar_hover = scrollbar_hover;
+            self.hscrollbar_hover = hscrollbar_hover;
             self.hover_tab = hovered;
             self.hover_tab_close = hovered_close;
             self.title_hover = title_hover;
+            self.ui_hover = ui_hover;
             self.status_hover = status_hover;
             self.damage = Damage::Full;
             self.render();
@@ -4163,8 +4527,27 @@ impl App {
 
     fn finish_mouse_selection(&mut self) {
         self.mouse_selecting = false;
+        let pressed_settings = self.settings_pressed.take();
+        let had_press = pressed_settings.is_some()
+            || self.ui_pressed.take().is_some()
+            || self.title_pressed.take().is_some();
+        if pressed_settings == Some(render::SettingsTarget::Close)
+            && self.settings_open
+            && self.settings_hover == Some(render::SettingsTarget::Close)
+        {
+            self.close_settings();
+            return;
+        }
         if self.scrollbar_dragging {
             self.scrollbar_dragging = false;
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            self.render();
+            return;
+        }
+        if self.hscrollbar_dragging {
+            self.hscrollbar_dragging = false;
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -4180,6 +4563,10 @@ impl App {
             let _ = self.settings.save();
             self.render();
             return;
+        }
+        if had_press {
+            self.damage = Damage::Full;
+            self.render();
         }
         if !self.column_selecting {
             return;
@@ -4538,6 +4925,12 @@ impl App {
         if self.settings_open || self.command_open {
             return;
         }
+        let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+        if shift {
+            let delta_px = -(delta as f32 / 120.0) * self.mono_advance * 8.0;
+            self.scroll_horizontal_by(delta_px);
+            return;
+        }
         let steps = (delta as i32 / 120) * 3;
         if steps == 0 {
             return;
@@ -4549,7 +4942,17 @@ impl App {
                 self.document.move_down(false);
             }
         }
+        let cursor = self.document.cursor();
+        self.last_cursor = (cursor.line, cursor.column);
         self.render();
+    }
+
+    fn on_mouse_hwheel(&mut self, delta: i16) {
+        if self.settings_open || self.command_open {
+            return;
+        }
+        let delta_px = (delta as f32 / 120.0) * self.mono_advance * 6.0;
+        self.scroll_horizontal_by(delta_px);
     }
 
     fn editor_position_at(&self, x: i32, y: i32) -> Option<nib_core::Position> {
@@ -4560,13 +4963,20 @@ impl App {
         let logical_y = y as f32 / self.scale;
         let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
         let status_top = self.target_size.1 as f32 / self.scale - STATUS_HEIGHT;
-        let code_x = ACTIVITY_WIDTH + self.sidebar_width + GUTTER_WIDTH + 8.0;
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let code_x = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
         if logical_y < editor_top || logical_y >= status_top || logical_x < code_x {
             return None;
         }
         let row = ((logical_y - editor_top) / self.line_height).floor() as usize;
         let line = (self.model.top_line + row).min(self.document.line_count().saturating_sub(1));
-        let column = ((logical_x - code_x) / self.mono_advance).round() as usize;
+        let column = ((logical_x - code_x + self.model.scroll_x) / self.mono_advance)
+            .max(0.0)
+            .round() as usize;
         Some(nib_core::Position::new(line, column))
     }
 
@@ -4974,9 +5384,15 @@ unsafe extern "system" fn wndproc(
             app.on_mouse_wheel(delta);
             LRESULT(0)
         }
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            app.on_mouse_hwheel(delta);
+            LRESULT(0)
+        }
         WM_SETCURSOR => {
-            if (lparam.0 as u32 & 0xFFFF) == HTCLIENT && app.sidebar_edge_screen() {
-                if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZEWE) } {
+            if (lparam.0 as u32 & 0xFFFF) == HTCLIENT {
+                let kind = app.client_cursor_kind();
+                if let Ok(cursor) = unsafe { LoadCursorW(None, kind) } {
                     unsafe {
                         SetCursor(Some(cursor));
                     }
@@ -5823,7 +6239,7 @@ fn capture_model(params: &Params) -> Model {
         .collect(),
         update: UpdateSettingsView {
             version: updater::CURRENT_VERSION.to_string(),
-            status: "已是最新 (v0.1.0)".to_string(),
+            status: format!("已是最新 (v{})", updater::CURRENT_VERSION),
             auto_check: true,
             action_label: "检查更新".to_string(),
             action_primary: false,
@@ -5834,6 +6250,8 @@ fn capture_model(params: &Params) -> Model {
         mode: Mode::Shell,
         dark: params.dark,
         top_line,
+        scroll_x: 0.0,
+        max_scroll_x: 0.0,
         active_line,
         active_text,
         composition: None,
@@ -5844,7 +6262,12 @@ fn capture_model(params: &Params) -> Model {
         hover_tab: None,
         hover_tab_close: false,
         title_hover: None,
+        title_pressed: None,
         status_hover: None,
+        ui_hover: None,
+        ui_pressed: None,
+        settings_hover: None,
+        settings_pressed: None,
         update_badge: None,
         recent_files: ["render.rs", "document.rs", "README.md"]
             .into_iter()
@@ -5864,6 +6287,7 @@ fn capture_model(params: &Params) -> Model {
         tree_filter: String::new(),
         tree_filter_focus: false,
         scrollbar_hover: params.scene == CaptureScene::Tree,
+        hscrollbar_hover: false,
         maximized: false,
         command_palette,
         settings_page,
