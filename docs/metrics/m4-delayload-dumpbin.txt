@@ -1,0 +1,73 @@
+=== target\release\nib-app.exe ===
+size=11411968
+sha256=F7A45437BF2D64AE49C58B951AB083CA37331F1AFE714960C9598709E77A2603
+=== /DEPENDENTS ===
+
+Dump of file target\release\nib-app.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    kernel32.dll
+    oleaut32.dll
+    gdi32.dll
+    user32.dll
+    api-ms-win-core-synch-l1-2-0.dll
+    d2d1.dll
+    dwrite.dll
+    dwmapi.dll
+    winmm.dll
+    psapi.dll
+    combase.dll
+    ntdll.dll
+    api-ms-win-core-winrt-error-l1-1-0.dll
+    bcryptprimitives.dll
+    KERNEL32.dll
+    VCRUNTIME140.dll
+    api-ms-win-crt-math-l1-1-0.dll
+    api-ms-win-crt-string-l1-1-0.dll
+    api-ms-win-crt-heap-l1-1-0.dll
+    api-ms-win-crt-runtime-l1-1-0.dll
+    api-ms-win-crt-stdio-l1-1-0.dll
+    api-ms-win-crt-utility-l1-1-0.dll
+    api-ms-win-crt-locale-l1-1-0.dll
+
+  Image has the following delay load dependencies:
+
+    shell32.dll
+    ole32.dll
+    comdlg32.dll
+
+  Summary
+
+        4000 .data
+        7000 .pdata
+      8F3000 .rdata
+        6000 .reloc
+      1E0000 .text
+=== /IMPORTS (delay-load descriptors) ===
+  
+>   Section contains the following delay load imports:
+  
+>     shell32.dll
+                00000001 Characteristics
+  
+>                                     00000001401D5E91     0 DragQueryFileW
+>                                     00000001401D5E00     0 DragAcceptFiles
+>                                     00000001401D5E9D     0 DragFinish
+  
+>     ole32.dll
+                00000001 Characteristics
+  
+>                                     00000001401D5F3A     0 CoInitializeEx
+>                                     00000001401D5E85     0 CoUninitialize
+>                                     00000001401D5F46     0 OleInitialize
+>                                     00000001401D5F52     0 CoCreateInstance
+  
+>     comdlg32.dll
+                00000001 Characteristics
+  
+>                                     00000001401D5F2E     0 GetSaveFileNameW
+>                                     00000001401D5F22     0 GetOpenFileNameW
+  

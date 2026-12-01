@@ -1,0 +1,113 @@
+{
+  "generated_at": "2026-11-30T22:35:52.2067051+08:00",
+  "executable": {
+    "path": "D:\\Nib\\spikes\\nib-spike-win32-d2d\\target\\release\\nib-spike-win32-d2d.exe",
+    "bytes": 414208
+  },
+  "modes": {
+    "baseline-d2d-software": {
+      "cold_start": {
+        "runs": [
+          505.0,
+          528.0,
+          602.0,
+          751.0,
+          640.0,
+          540.0,
+          708.0,
+          648.0,
+          579.0,
+          654.0
+        ],
+        "p50_ms": 602.0,
+        "p95_ms": 751.0
+      },
+      "idle_rss": [
+        {
+          "working_set_mb": 90.7,
+          "private_mb": 60.3
+        },
+        {
+          "working_set_mb": 90.6,
+          "private_mb": 60.4
+        },
+        {
+          "working_set_mb": 90.6,
+          "private_mb": 60.3
+        }
+      ],
+      "last_phases": [
+        {
+          "name": "window_created",
+          "ms": 61.588
+        },
+        {
+          "name": "d2d_factory",
+          "ms": 61.627
+        },
+        {
+          "name": "d2d_target",
+          "ms": 124.042
+        },
+        {
+          "name": "first_frame",
+          "ms": 569.951
+        }
+      ]
+    },
+    "baseline-dwrite-software": {
+      "cold_start": {
+        "runs": [
+          514.0,
+          510.0,
+          481.0,
+          518.0,
+          522.0,
+          720.0,
+          540.0,
+          663.0,
+          659.0,
+          674.0
+        ],
+        "p50_ms": 522.0,
+        "p95_ms": 720.0
+      },
+      "idle_rss": [
+        {
+          "working_set_mb": 92.7,
+          "private_mb": 61.5
+        },
+        {
+          "working_set_mb": 93.0,
+          "private_mb": 61.2
+        },
+        {
+          "working_set_mb": 93.2,
+          "private_mb": 61.2
+        }
+      ],
+      "last_phases": [
+        {
+          "name": "window_created",
+          "ms": 73.048
+        },
+        {
+          "name": "d2d_factory",
+          "ms": 73.097
+        },
+        {
+          "name": "d2d_target",
+          "ms": 148.587
+        },
+        {
+          "name": "dwrite_text_format",
+          "ms": 149.731
+        },
+        {
+          "name": "first_frame",
+          "ms": 569.047
+        }
+      ]
+    }
+  }
+}

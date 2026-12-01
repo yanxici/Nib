@@ -1,0 +1,54 @@
+{
+    "theme":  "light",
+    "skip_typing":  false,
+    "skip_scroll":  true,
+    "hardware":  false,
+    "software_hwnd":  true,
+    "file":  "D:\\Nib\\target\\m3-perf\\source-100k.rs",
+    "bytes":  2850000,
+    "lines":  110000,
+    "dpi":  144,
+    "screenshot":  "D:\\Nib\\target\\m3-perf\\source-light.png",
+    "peak_private_mb":  92.57,
+    "peak_ws_mb":  125.97,
+    "summary":  {
+                    "first_frame_unix_ms":  1796094883870,
+                    "pre_main_ms":  127.550,
+                    "startup_ms":  273.697,
+                    "frames":  26,
+                    "p50_ms":  122.815,
+                    "p95_ms":  426.403,
+                    "p99_ms":  3200.680,
+                    "max_ms":  3200.680,
+                    "render_p50_ms":  13.380,
+                    "render_p95_ms":  19.394,
+                    "flush_p50_ms":  0.000,
+                    "flush_p95_ms":  0.000,
+                    "blit_p50_ms":  0.000,
+                    "blit_p95_ms":  0.000,
+                    "inputs":  23,
+                    "key_p50_ms":  49.710,
+                    "key_p95_ms":  69.156,
+                    "key_max_ms":  71.915,
+                    "private_mb":  85.72,
+                    "ws_mb":  125.97,
+                    "memory":  [
+                                   {
+                                       "name":  "render_target",
+                                       "private_mb":  18.96,
+                                       "ws_mb":  28.21
+                                   },
+                                   {
+                                       "name":  "first_frame",
+                                       "private_mb":  49.96,
+                                       "ws_mb":  66.76
+                                   },
+                                   {
+                                       "name":  "idle",
+                                       "private_mb":  85.72,
+                                       "ws_mb":  125.97
+                                   }
+                               ],
+                    "extra":  "mode=Document;total=110001;rows=64;line_fetches=899;scale=1.50;renderer=Direct2D-software;tsf=ready;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=55;syntax=Rust;syntax_parse_ms=3.926;syntax_spans=83;syntax_reuse_tree=true;syntax_requests=2;syntax_text_copies=2;tsf_error=none"
+                }
+}

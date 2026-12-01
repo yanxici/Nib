@@ -1,0 +1,61 @@
+{
+  "theme": "light",
+  "skip_typing": true,
+  "skip_scroll": false,
+  "hardware": false,
+  "software_hwnd": false,
+  "software_dc": true,
+  "plain": false,
+  "real_keys": false,
+  "legacy_char_delay_ms": 0,
+  "at_end": false,
+  "file": "D:\\Nib\\target\\m3-perf\\source-100k.rs",
+  "bytes": 2850000,
+  "lines": 110000,
+  "dpi": 144,
+  "screenshot": "D:\\Nib\\target\\m3-perf\\source-light.png",
+  "peak_private_mb": 32.89,
+  "peak_ws_mb": 72.26,
+  "summary": {
+    "first_frame_unix_ms": 1796104864935,
+    "pre_main_ms": 168.724,
+    "startup_ms": 267.792,
+    "frames": 62,
+    "p50_ms": 50.774,
+    "p95_ms": 107.546,
+    "p99_ms": 309.379,
+    "max_ms": 2950.247,
+    "render_p50_ms": 6.351,
+    "render_p95_ms": 8.943,
+    "input_render_p50_ms": 6.65,
+    "input_render_p95_ms": 8.732,
+    "flush_p50_ms": 2.156,
+    "flush_p95_ms": 3.648,
+    "blit_p50_ms": 0.0,
+    "blit_p95_ms": 0.0,
+    "inputs": 36,
+    "key_p50_ms": 6.744,
+    "key_p95_ms": 8.862,
+    "key_max_ms": 9.013,
+    "private_mb": 32.89,
+    "ws_mb": 72.26,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.27,
+        "ws_mb": 27.63
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 26.03,
+        "ws_mb": 51.91
+      },
+      {
+        "name": "idle",
+        "private_mb": 32.89,
+        "ws_mb": 72.26
+      }
+    ],
+    "extra": "mode=Document;total=110001;rows=64;line_fetches=1914;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=10;composition_starts=0;composition_updates=0;tsf_calls=54;syntax=Rust;syntax_parse_ms=0.000;syntax_spans=81;syntax_reuse_tree=true;syntax_requests=30;syntax_text_copies=1;tsf_error=none"
+  }
+}

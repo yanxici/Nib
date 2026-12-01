@@ -1,0 +1,286 @@
+run  0: pre=  177.2 app=  358.1 cold=  535.5 ms
+run  1: pre=  116.8 app=  211.1 cold=  327.8 ms
+run  2: pre=  179.3 app=  372.9 cold=  551.7 ms
+run  3: pre=   85.5 app=  161.2 cold=  247.1 ms
+run  4: pre=   98.7 app=  186.5 cold=  285.6 ms
+run  5: pre=   83.4 app=  175.3 cold=  258.5 ms
+run  6: pre=   68.1 app=  153.7 cold=  235.1 ms
+run  7: pre=   98.7 app=  163.2 cold=  262.0 ms
+run  8: pre=   92.5 app=  151.8 cold=  245.2 ms
+run  9: pre=  126.3 app=  197.2 cold=  323.8 ms
+run 10: pre=  113.6 app=  195.1 cold=  308.2 ms
+run 11: pre=   89.0 app=  185.8 cold=  274.5 ms
+run 12: pre=   89.4 app=  149.8 cold=  239.2 ms
+run 13: pre=   91.4 app=  161.3 cold=  252.9 ms
+run 14: pre=   85.6 app=  163.6 cold=  249.5 ms
+run 15: pre=   93.1 app=  154.4 cold=  247.4 ms
+run 16: pre=   85.9 app=  155.7 cold=  241.6 ms
+run 17: pre=  117.1 app=  184.6 cold=  301.7 ms
+run 18: pre=   94.7 app=  162.9 cold=  257.2 ms
+run 19: pre=   92.4 app=  153.2 cold=  245.1 ms
+{
+  "generated_at": "2026-12-01T13:59:40.0252849+08:00",
+  "runs": 20,
+  "executable": {
+    "path": "D:\\Nib\\target\\release\\nib-app.exe",
+    "bytes": 11411456,
+    "sha256": "D33A47F5D07301A5842C4BD6E072E25E7ECC02B417895240E8565613007539FA"
+  },
+  "scope": "first_frame_unix_ms - Process.StartTime; internal_total = pre_main_ms + startup_ms",
+  "cold_start_p50_ms": 258.527,
+  "cold_start_p95_ms": 535.469,
+  "cold_start_min_ms": 235.114,
+  "cold_start_max_ms": 551.738,
+  "pre_main_p50_ms": 93.095,
+  "pre_main_p95_ms": 177.215,
+  "startup_p50_ms": 163.62,
+  "startup_p95_ms": 358.104,
+  "internal_total_p50_ms": 258.686,
+  "internal_total_p95_ms": 535.319,
+  "window_created_p50_ms": 58.512,
+  "window_created_p95_ms": 134.979,
+  "render_target_p50_ms": 133.863,
+  "render_target_p95_ms": 306.694,
+  "rows": [
+    {
+      "run": 0,
+      "pre_main_ms": 177.215,
+      "window_created_ms": 151.16,
+      "render_target_ms": 306.694,
+      "first_frame_phase_ms": 358.104,
+      "startup_ms": 358.104,
+      "internal_total_ms": 535.319,
+      "cold_start_ms": 535.469,
+      "private_mb": 50.8,
+      "ws_mb": 90.41
+    },
+    {
+      "run": 1,
+      "pre_main_ms": 116.792,
+      "window_created_ms": 78.431,
+      "render_target_ms": 171.888,
+      "first_frame_phase_ms": 211.082,
+      "startup_ms": 211.082,
+      "internal_total_ms": 327.874,
+      "cold_start_ms": 327.823,
+      "private_mb": 50.91,
+      "ws_mb": 89.98
+    },
+    {
+      "run": 2,
+      "pre_main_ms": 179.257,
+      "window_created_ms": 134.979,
+      "render_target_ms": 313.677,
+      "first_frame_phase_ms": 372.945,
+      "startup_ms": 372.945,
+      "internal_total_ms": 552.202,
+      "cold_start_ms": 551.738,
+      "private_mb": 51.12,
+      "ws_mb": 90.07
+    },
+    {
+      "run": 3,
+      "pre_main_ms": 85.486,
+      "window_created_ms": 57.956,
+      "render_target_ms": 133.863,
+      "first_frame_phase_ms": 161.22,
+      "startup_ms": 161.22,
+      "internal_total_ms": 246.706,
+      "cold_start_ms": 247.146,
+      "private_mb": 50.98,
+      "ws_mb": 90.3
+    },
+    {
+      "run": 4,
+      "pre_main_ms": 98.681,
+      "window_created_ms": 61.21,
+      "render_target_ms": 143.232,
+      "first_frame_phase_ms": 186.455,
+      "startup_ms": 186.455,
+      "internal_total_ms": 285.136,
+      "cold_start_ms": 285.633,
+      "private_mb": 51.85,
+      "ws_mb": 90.46
+    },
+    {
+      "run": 5,
+      "pre_main_ms": 83.424,
+      "window_created_ms": 58.295,
+      "render_target_ms": 138.687,
+      "first_frame_phase_ms": 175.262,
+      "startup_ms": 175.262,
+      "internal_total_ms": 258.686,
+      "cold_start_ms": 258.527,
+      "private_mb": 51.29,
+      "ws_mb": 90.53
+    },
+    {
+      "run": 6,
+      "pre_main_ms": 68.124,
+      "window_created_ms": 54.533,
+      "render_target_ms": 123.261,
+      "first_frame_phase_ms": 153.659,
+      "startup_ms": 153.659,
+      "internal_total_ms": 221.783,
+      "cold_start_ms": 235.114,
+      "private_mb": 51.14,
+      "ws_mb": 90.59
+    },
+    {
+      "run": 7,
+      "pre_main_ms": 98.677,
+      "window_created_ms": 57.775,
+      "render_target_ms": 131.787,
+      "first_frame_phase_ms": 163.19,
+      "startup_ms": 163.19,
+      "internal_total_ms": 261.867,
+      "cold_start_ms": 261.964,
+      "private_mb": 51.11,
+      "ws_mb": 89.83
+    },
+    {
+      "run": 8,
+      "pre_main_ms": 92.514,
+      "window_created_ms": 54.623,
+      "render_target_ms": 121.165,
+      "first_frame_phase_ms": 151.836,
+      "startup_ms": 151.836,
+      "internal_total_ms": 244.35,
+      "cold_start_ms": 245.179,
+      "private_mb": 50.64,
+      "ws_mb": 90.41
+    },
+    {
+      "run": 9,
+      "pre_main_ms": 126.299,
+      "window_created_ms": 80.191,
+      "render_target_ms": 165.618,
+      "first_frame_phase_ms": 197.211,
+      "startup_ms": 197.211,
+      "internal_total_ms": 323.51,
+      "cold_start_ms": 323.83,
+      "private_mb": 50.76,
+      "ws_mb": 89.83
+    },
+    {
+      "run": 10,
+      "pre_main_ms": 113.601,
+      "window_created_ms": 73.488,
+      "render_target_ms": 161.773,
+      "first_frame_phase_ms": 195.133,
+      "startup_ms": 195.133,
+      "internal_total_ms": 308.734,
+      "cold_start_ms": 308.243,
+      "private_mb": 51.44,
+      "ws_mb": 90.47
+    },
+    {
+      "run": 11,
+      "pre_main_ms": 89.027,
+      "window_created_ms": 59.293,
+      "render_target_ms": 152.163,
+      "first_frame_phase_ms": 185.775,
+      "startup_ms": 185.775,
+      "internal_total_ms": 274.802,
+      "cold_start_ms": 274.543,
+      "private_mb": 51.22,
+      "ws_mb": 90.42
+    },
+    {
+      "run": 12,
+      "pre_main_ms": 89.417,
+      "window_created_ms": 50.004,
+      "render_target_ms": 122.035,
+      "first_frame_phase_ms": 149.75,
+      "startup_ms": 149.75,
+      "internal_total_ms": 239.167,
+      "cold_start_ms": 239.184,
+      "private_mb": 50.75,
+      "ws_mb": 90.38
+    },
+    {
+      "run": 13,
+      "pre_main_ms": 91.415,
+      "window_created_ms": 59.25,
+      "render_target_ms": 128.077,
+      "first_frame_phase_ms": 161.322,
+      "startup_ms": 161.322,
+      "internal_total_ms": 252.737,
+      "cold_start_ms": 252.915,
+      "private_mb": 51.67,
+      "ws_mb": 89.9
+    },
+    {
+      "run": 14,
+      "pre_main_ms": 85.642,
+      "window_created_ms": 58.512,
+      "render_target_ms": 127.37,
+      "first_frame_phase_ms": 163.62,
+      "startup_ms": 163.62,
+      "internal_total_ms": 249.262,
+      "cold_start_ms": 249.482,
+      "private_mb": 50.73,
+      "ws_mb": 90.39
+    },
+    {
+      "run": 15,
+      "pre_main_ms": 93.095,
+      "window_created_ms": 53.67,
+      "render_target_ms": 124.35,
+      "first_frame_phase_ms": 154.421,
+      "startup_ms": 154.421,
+      "internal_total_ms": 247.516,
+      "cold_start_ms": 247.377,
+      "private_mb": 51.11,
+      "ws_mb": 90.01
+    },
+    {
+      "run": 16,
+      "pre_main_ms": 85.864,
+      "window_created_ms": 50.935,
+      "render_target_ms": 122.072,
+      "first_frame_phase_ms": 155.707,
+      "startup_ms": 155.707,
+      "internal_total_ms": 241.571,
+      "cold_start_ms": 241.586,
+      "private_mb": 50.72,
+      "ws_mb": 90.57
+    },
+    {
+      "run": 17,
+      "pre_main_ms": 117.055,
+      "window_created_ms": 67.475,
+      "render_target_ms": 153.48,
+      "first_frame_phase_ms": 184.59,
+      "startup_ms": 184.59,
+      "internal_total_ms": 301.645,
+      "cold_start_ms": 301.685,
+      "private_mb": 50.52,
+      "ws_mb": 89.83
+    },
+    {
+      "run": 18,
+      "pre_main_ms": 94.695,
+      "window_created_ms": 58.315,
+      "render_target_ms": 126.974,
+      "first_frame_phase_ms": 162.885,
+      "startup_ms": 162.885,
+      "internal_total_ms": 257.58,
+      "cold_start_ms": 257.24,
+      "private_mb": 51.04,
+      "ws_mb": 90.64
+    },
+    {
+      "run": 19,
+      "pre_main_ms": 92.385,
+      "window_created_ms": 53.97,
+      "render_target_ms": 122.382,
+      "first_frame_phase_ms": 153.213,
+      "startup_ms": 153.213,
+      "internal_total_ms": 245.598,
+      "cold_start_ms": 245.073,
+      "private_mb": 51.15,
+      "ws_mb": 89.84
+    }
+  ]
+}

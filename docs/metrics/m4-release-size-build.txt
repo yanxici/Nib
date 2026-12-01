@@ -1,0 +1,14 @@
+   Compiling tree-sitter-language v0.1.9
+   Compiling tree-sitter-javascript v0.25.0
+   Compiling tree-sitter-json v0.24.8
+   Compiling tree-sitter-md v0.5.4
+   Compiling tree-sitter-toml-ng v0.7.0
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-cpp v0.23.4
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-c v0.24.2
+   Compiling tree-sitter v0.25.10
+   Compiling nib-syntax v0.1.0 (D:\Nib\crates\nib-syntax)
+   Compiling nib-app v0.1.0 (D:\Nib\crates\nib-app)
+    Finished `release` profile [optimized] target(s) in 58.97s

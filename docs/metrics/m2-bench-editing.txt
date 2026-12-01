@@ -1,0 +1,355 @@
+   Compiling windows-interface v0.59.3
+   Compiling windows-implement v0.60.2
+   Compiling windows-core v0.62.2
+   Compiling windows-numerics v0.3.1
+   Compiling windows-future v0.3.2
+   Compiling windows-collections v0.3.2
+   Compiling windows v0.62.2
+   Compiling nib-app v0.1.0 (D:\Nib\crates\nib-app)
+warning: unused import: `super::*`
+    --> crates\nib-app\benches\..\src\document.rs:1311:9
+     |
+1311 |     use super::*;
+     |         ^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `LARGE_FILE_READ_ONLY_BYTES` is never used
+  --> crates\nib-app\benches\..\src\document.rs:10:11
+   |
+10 | pub const LARGE_FILE_READ_ONLY_BYTES: usize = 50 * 1024 * 1024;
+   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: variants `Utf8Bom`, `Utf16Le`, and `Utf16Be` are never constructed
+  --> crates\nib-app\benches\..\src\document.rs:15:5
+   |
+13 | pub enum Encoding {
+   |          -------- variants in this enum
+14 |     Utf8,
+15 |     Utf8Bom,
+   |     ^^^^^^^
+16 |     Utf16Le,
+   |     ^^^^^^^
+17 |     Utf16Be,
+   |     ^^^^^^^
+   |
+   = note: `Encoding` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: method `label` is never used
+  --> crates\nib-app\benches\..\src\document.rs:21:12
+   |
+20 | impl Encoding {
+   | ------------- method in this implementation
+21 |     pub fn label(self) -> &'static str {
+   |            ^^^^^
+
+warning: method `label` is never used
+  --> crates\nib-app\benches\..\src\document.rs:38:12
+   |
+37 | impl LineEnding {
+   | --------------- method in this implementation
+38 |     pub fn label(self) -> &'static str {
+   |            ^^^^^
+
+warning: fields `after_cursor`, `after_anchor`, `after_extra`, and `external` are never read
+  --> crates\nib-app\benches\..\src\document.rs:58:5
+   |
+54 | struct Transaction {
+   |        ----------- fields in this struct
+...
+58 |     after_cursor: Position,
+   |     ^^^^^^^^^^^^
+59 |     after_anchor: Position,
+   |     ^^^^^^^^^^^^
+60 |     before_extra: Vec<Cursor>,
+61 |     after_extra: Vec<Cursor>,
+   |     ^^^^^^^^^^^
+62 |     external: bool,
+   |     ^^^^^^^^
+   |
+   = note: `Transaction` has derived impls for the traits `Debug` and `Clone`, but these are intentionally ignored during dead code analysis
+
+warning: enum `MoveDirection` is never used
+  --> crates\nib-app\benches\..\src\document.rs:72:10
+   |
+72 | pub enum MoveDirection {
+   |          ^^^^^^^^^^^^^
+
+warning: struct `TextChange` is never constructed
+  --> crates\nib-app\benches\..\src\document.rs:84:12
+   |
+84 | pub struct TextChange {
+   |            ^^^^^^^^^^
+
+warning: fields `path`, `encoding`, `line_ending`, and `disk_stamp` are never read
+   --> crates\nib-app\benches\..\src\document.rs:100:5
+    |
+ 98 | pub struct Document {
+    |            -------- fields in this struct
+ 99 |     buffer: Buffer,
+100 |     path: Option<PathBuf>,
+    |     ^^^^
+101 |     encoding: Encoding,
+    |     ^^^^^^^^
+102 |     line_ending: LineEnding,
+    |     ^^^^^^^^^^^
+...
+111 |     disk_stamp: Option<FileStamp>,
+    |     ^^^^^^^^^^
+
+warning: multiple associated items are never used
+    --> crates\nib-app\benches\..\src\document.rs:139:12
+     |
+ 114 | impl Document {
+     | ------------- associated items in this implementation
+...
+ 139 |     pub fn open(path: &Path) -> Result<Self, String> {
+     |            ^^^^
+...
+ 167 |     pub fn save(&mut self) -> Result<(), String> {
+     |            ^^^^
+...
+ 177 |     pub fn save_as(&mut self, path: &Path) -> Result<(), String> {
+     |            ^^^^^^^
+...
+ 186 |     fn write_to(&mut self, path: &Path) -> Result<(), String> {
+     |        ^^^^^^^^
+...
+ 199 |     pub fn disk_stamp(&self) -> Option<FileStamp> {
+     |            ^^^^^^^^^^
+...
+ 203 |     pub fn current_disk_stamp(&self) -> Option<FileStamp> {
+     |            ^^^^^^^^^^^^^^^^^^
+...
+ 207 |     pub fn disk_changed(&self) -> bool {
+     |            ^^^^^^^^^^^^
+...
+ 211 |     pub fn reload_from_disk(&mut self) -> Result<(), String> {
+     |            ^^^^^^^^^^^^^^^^
+...
+ 220 |     pub fn path(&self) -> Option<&Path> {
+     |            ^^^^
+...
+ 224 |     pub fn display_name(&self) -> String {
+     |            ^^^^^^^^^^^^
+...
+ 232 |     pub fn is_dirty(&self) -> bool {
+     |            ^^^^^^^^
+...
+ 236 |     pub fn is_read_only(&self) -> bool {
+     |            ^^^^^^^^^^^^
+...
+ 240 |     pub fn encoding(&self) -> Encoding {
+     |            ^^^^^^^^
+...
+ 244 |     pub fn line_ending(&self) -> LineEnding {
+     |            ^^^^^^^^^^^
+...
+ 252 |     pub fn line_text(&self, line: usize) -> String {
+     |            ^^^^^^^^^
+...
+ 256 |     pub fn line_len_chars(&self, line: usize) -> usize {
+     |            ^^^^^^^^^^^^^^
+...
+ 260 |     pub fn text(&self) -> String {
+     |            ^^^^
+...
+ 264 |     pub fn cursor(&self) -> Position {
+     |            ^^^^^^
+...
+ 268 |     pub fn selection(&self) -> Option<(Position, Position)> {
+     |            ^^^^^^^^^
+...
+ 275 |     pub fn selection_text(&self) -> String {
+     |            ^^^^^^^^^^^^^^
+...
+ 281 |     pub fn selection_char_offsets(&self) -> Option<(usize, usize)> {
+     |            ^^^^^^^^^^^^^^^^^^^^^^
+...
+ 286 |     pub fn select_char_offsets(&mut self, start: usize, end: usize) {
+     |            ^^^^^^^^^^^^^^^^^^^
+...
+ 299 |     pub fn search(
+     |            ^^^^^^
+...
+ 308 |     pub fn replace_whole_text(&mut self, text: &str) -> Option<TextChange> {
+     |            ^^^^^^^^^^^^^^^^^^
+...
+ 316 |     pub fn set_cursor(&mut self, position: Position, extend: bool) {
+     |            ^^^^^^^^^^
+...
+ 329 |     pub fn set_cursor_char(&mut self, offset: usize, extend: bool) {
+     |            ^^^^^^^^^^^^^^^
+...
+ 335 |     pub fn select_all(&mut self) {
+     |            ^^^^^^^^^^
+...
+ 343 |     pub fn move_left(&mut self, extend: bool) {
+     |            ^^^^^^^^^
+...
+ 354 |     pub fn move_right(&mut self, extend: bool) {
+     |            ^^^^^^^^^^
+...
+ 365 |     pub fn move_up(&mut self, extend: bool) {
+     |            ^^^^^^^
+...
+ 376 |     pub fn move_down(&mut self, extend: bool) {
+     |            ^^^^^^^^^
+...
+ 387 |     pub fn move_home(&mut self, extend: bool) {
+     |            ^^^^^^^^^
+...
+ 391 |     pub fn move_end(&mut self, extend: bool) {
+     |            ^^^^^^^^
+...
+ 396 |     pub fn move_document_start(&mut self, extend: bool) {
+     |            ^^^^^^^^^^^^^^^^^^^
+...
+ 400 |     pub fn move_document_end(&mut self, extend: bool) {
+     |            ^^^^^^^^^^^^^^^^^
+...
+ 408 |     pub fn insert(&mut self, text: &str) -> Option<TextChange> {
+     |            ^^^^^^
+...
+ 422 |     pub fn extra_cursors(&self) -> &[Cursor] {
+     |            ^^^^^^^^^^^^^
+...
+ 426 |     pub fn has_extra_cursors(&self) -> bool {
+     |            ^^^^^^^^^^^^^^^^^
+...
+ 467 |     pub fn clear_extra_cursors(&mut self) {
+     |            ^^^^^^^^^^^^^^^^^^^
+...
+ 471 |     pub fn move_all(&mut self, direction: MoveDirection, extend: bool) {
+     |            ^^^^^^^^
+...
+ 564 |     pub fn line_start_offset(&self, line: usize) -> Option<usize> {
+     |            ^^^^^^^^^^^^^^^^^
+...
+ 577 |     pub fn backspace_multi(&mut self) -> bool {
+     |            ^^^^^^^^^^^^^^^
+...
+ 594 |     pub fn delete_multi(&mut self) -> bool {
+     |            ^^^^^^^^^^^^
+...
+ 748 |     pub fn backspace(&mut self) -> Option<TextChange> {
+     |            ^^^^^^^^^
+...
+ 764 |     pub fn delete_forward(&mut self) -> Option<TextChange> {
+     |            ^^^^^^^^^^^^^^
+...
+ 801 |     pub fn redo(&mut self) {
+     |            ^^^^
+...
+ 822 |     pub fn goto_line(&mut self, line: usize) {
+     |            ^^^^^^^^^
+...
+ 827 |     pub fn cursor_line_text(&self) -> String {
+     |            ^^^^^^^^^^^^^^^^
+...
+ 831 |     pub fn insert_newline_auto(&mut self) -> Option<TextChange> {
+     |            ^^^^^^^^^^^^^^^^^^^
+...
+ 852 |     pub fn dedent_line(&mut self) -> Option<TextChange> {
+     |            ^^^^^^^^^^^
+...
+ 872 |     pub fn bracket_pair(&self) -> Option<(Position, Position)> {
+     |            ^^^^^^^^^^^^
+...
+ 919 |     pub fn cursor_char_offset(&self) -> usize {
+     |            ^^^^^^^^^^^^^^^^^^
+...
+ 923 |     pub fn byte_len(&self) -> usize {
+     |            ^^^^^^^^
+...
+ 927 |     pub fn position_for_utf16_offset(&self, offset: usize) -> Option<Position> {
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+ 939 |     pub fn anchor_char_offset(&self) -> usize {
+     |            ^^^^^^^^^^^^^^^^^^
+...
+ 945 |     pub fn utf16_offset_for_char(&self, char_offset: usize) -> usize {
+     |            ^^^^^^^^^^^^^^^^^^^^^
+...
+ 954 |     pub fn replace_all_from_external(&mut self, text: &str, cursor: usize, anchor: usize) {
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+1012 |     pub fn replace_all_from_external_no_undo(&mut self, text: &str, cursor: usize, anchor: usize) {
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+1033 |     pub fn push_external_edit(
+     |            ^^^^^^^^^^^^^^^^^^
+...
+1063 |     pub fn anchor_position(&self) -> Position {
+     |            ^^^^^^^^^^^^^^^
+...
+1067 |     pub fn take_last_external_edit(&mut self) -> Option<(String, Position, Position)> {
+     |            ^^^^^^^^^^^^^^^^^^^^^^^
+...
+1095 |     fn selection_char_range(&self) -> Option<Range<usize>> {
+     |        ^^^^^^^^^^^^^^^^^^^^
+...
+1107 |     fn apply_edit(&mut self, range: Range<usize>, inserted: &str) -> Result<TextChange, String> {
+     |        ^^^^^^^^^^
+
+warning: function `is_bracket` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1162:4
+     |
+1162 | fn is_bracket(character: char) -> bool {
+     |    ^^^^^^^^^^
+
+warning: function `is_opening_bracket` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1166:4
+     |
+1166 | fn is_opening_bracket(character: char) -> bool {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `matching_bracket` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1170:4
+     |
+1170 | fn matching_bracket(character: char) -> Option<char> {
+     |    ^^^^^^^^^^^^^^^^
+
+warning: function `detect_line_ending` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1210:4
+     |
+1210 | fn detect_line_ending(text: &str) -> (LineEnding, bool) {
+     |    ^^^^^^^^^^^^^^^^^^
+
+warning: function `file_stamp` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1240:4
+     |
+1240 | fn file_stamp(path: &Path) -> Option<FileStamp> {
+     |    ^^^^^^^^^^
+
+warning: function `decode` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1248:4
+     |
+1248 | fn decode(bytes: Vec<u8>) -> Result<(Encoding, String), String> {
+     |    ^^^^^^
+
+warning: function `decode_utf16` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1265:4
+     |
+1265 | fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+     |    ^^^^^^^^^^^^
+
+warning: function `encode` is never used
+    --> crates\nib-app\benches\..\src\document.rs:1284:4
+     |
+1284 | fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
+     |    ^^^^^^
+
+warning: `nib-app` (bench "editing") generated 18 warnings (run `cargo fix --bench "editing" -p nib-app` to apply 1 suggestion)
+    Finished `bench` profile [optimized] target(s) in 1m 50s
+     Running benches\editing.rs (target\release\build\nib-app/d68769afefe48e78\out\editing-d68769afefe48e78.exe)
+Gnuplot not found, using plotters backend
+Benchmarking 20-cursor insert and undo over 100k lines
+Benchmarking 20-cursor insert and undo over 100k lines: Warming up for 3.0000 s
+Benchmarking 20-cursor insert and undo over 100k lines: Collecting 100 samples in estimated 5.1878 s (600 iterations)
+Benchmarking 20-cursor insert and undo over 100k lines: Analyzing
+20-cursor insert and undo over 100k lines
+                        time:   [7.1382 ms 7.4246 ms 7.7106 ms]
+

@@ -1,0 +1,21 @@
+[package]
+name = "nib-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+slint.workspace = true
+png.workspace = true
+nib-core = { path = "../nib-core" }
+
+[dev-dependencies]
+criterion = "0.8"
+
+[build-dependencies]
+slint-build.workspace = true
+
+[[bench]]
+name = "viewport"
+harness = false
+

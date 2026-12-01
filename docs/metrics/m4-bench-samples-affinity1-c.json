@@ -1,0 +1,56 @@
+{
+  "generated_at": "2026-12-01T15:12:54.0821986+08:00",
+  "runs": 3,
+  "sample_size": 60,
+  "measurement_time_seconds": 6,
+  "affinity_mask": 1,
+  "aggregate": "median",
+  "cooldown_seconds": 60,
+  "measurements": [
+    {
+      "run": 1,
+      "measurements": {
+        "20-cursor insert and undo over 100k lines": 6495230.0,
+        "find literal over 120k lines": 10864204.545454547,
+        "find regex over 120k lines": 2510132.376453488,
+        "line_text at 50k": 438.08397768486805,
+        "position_to_char at 50k": 154.3793484951188,
+        "replace regex capture over 120k lines": 47473175.0,
+        "viewport scroll by one row (64 lines)": 15744.844713213617
+      }
+    },
+    {
+      "run": 2,
+      "measurements": {
+        "20-cursor insert and undo over 100k lines": 4570963.636363637,
+        "find literal over 120k lines": 10697312.5,
+        "find regex over 120k lines": 2614302.2321428573,
+        "line_text at 50k": 391.6378232112727,
+        "position_to_char at 50k": 167.53127453941408,
+        "replace regex capture over 120k lines": 40012200.0,
+        "viewport scroll by one row (64 lines)": 12105.01189629479
+      }
+    },
+    {
+      "run": 3,
+      "measurements": {
+        "20-cursor insert and undo over 100k lines": 5500615.384615384,
+        "find literal over 120k lines": 7964654.545454545,
+        "find regex over 120k lines": 1849655.4621848739,
+        "line_text at 50k": 261.0768171890861,
+        "position_to_char at 50k": 133.95867588221017,
+        "replace regex capture over 120k lines": 32844050.0,
+        "viewport scroll by one row (64 lines)": 11879.777167277167
+      }
+    }
+  ],
+  "aggregate_ns": {
+    "20-cursor insert and undo over 100k lines": 5500615.384615384,
+    "find literal over 120k lines": 10697312.5,
+    "find regex over 120k lines": 2510132.376453488,
+    "line_text at 50k": 391.6378232112727,
+    "position_to_char at 50k": 154.3793484951188,
+    "replace regex capture over 120k lines": 40012200.0,
+    "viewport scroll by one row (64 lines)": 12105.01189629479
+  }
+}

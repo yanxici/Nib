@@ -1,0 +1,89 @@
+import { Theme } from "../tokens.slint";
+import { Hairline } from "hairline.slint";
+
+export component StatusBar inherits Rectangle {
+    in property <string> line-text: "行 1，列 1";
+    in property <string> selection-text: "已选 0";
+    in property <string> encoding: "UTF-8";
+    in property <string> line-ending: "CRLF";
+    in property <string> language: "Rust";
+    in property <string> indent: "空格: 4";
+    in property <string> file-size: "0 B";
+
+    height: Theme.status-height;
+    background: Theme.panel;
+
+    Hairline {
+        y: 0;
+        width: parent.width;
+        height: Theme.hairline;
+    }
+
+    HorizontalLayout {
+        x: Theme.space-3;
+        y: 0;
+        width: parent.width - 2 * Theme.space-3;
+        height: parent.height;
+        spacing: Theme.space-3;
+        alignment: start;
+        cross-axis-alignment: center;
+
+        Text {
+            text: root.line-text;
+            color: Theme.ink-3;
+            font-family: Theme.font-mono;
+            font-size: Theme.text-11;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.selection-text;
+            color: Theme.ink-3;
+            font-family: Theme.font-mono;
+            font-size: Theme.text-11;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+            height: Theme.hairline;
+            background: transparent;
+        }
+
+        Text {
+            text: root.language;
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-11;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.indent;
+            color: Theme.ink-3;
+            font-family: Theme.font-mono;
+            font-size: Theme.text-11;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.encoding;
+            color: Theme.ink-3;
+            font-family: Theme.font-mono;
+            font-size: Theme.text-11;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.line-ending;
+            color: Theme.ink-3;
+            font-family: Theme.font-mono;
+            font-size: Theme.text-11;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.file-size;
+            color: Theme.ink-3;
+            font-family: Theme.font-mono;
+            font-size: Theme.text-11;
+            vertical-alignment: center;
+        }
+    }
+}
+

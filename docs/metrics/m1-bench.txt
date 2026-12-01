@@ -1,0 +1,82 @@
+   Compiling nib-app v0.1.0 (D:\Nib\crates\nib-app)
+   Compiling nib-core v0.1.0 (D:\Nib\crates\nib-core)
+warning: nib-ui@0.1.0: Properties of type easing are not supported yet for public API. The property will not be exposed
+warning: nib-ui@0.1.0:   --> D:\Nib\ui\tokens.slint:93:19
+warning: nib-ui@0.1.0:    |
+warning: nib-ui@0.1.0: 93 |     out property <easing> ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+warning: nib-ui@0.1.0:    |                   ^^^^^^
+   Compiling nib-ui v0.1.0 (D:\Nib\crates\nib-ui)
+    Finished `bench` profile [optimized] target(s) in 46.48s
+     Running unittests src\main.rs (target\release\build\nib-app/360a1ed5b110b400\out\nib_app-360a1ed5b110b400.exe)
+
+running 7 tests
+test document::tests::edits_and_undo_redo ... ignored
+test document::tests::finds_literal_text_and_wraps ... ignored
+test document::tests::goto_line_clamps_to_document ... ignored
+test document::tests::read_only_document_rejects_edits_and_saves ... ignored
+test document::tests::round_trips_utf16_crlf ... ignored
+test document::tests::selection_replaces_and_backspace_deletes_selection ... ignored
+test document::tests::vertical_movement_keeps_preferred_column ... ignored
+
+test result: ok. 0 passed; 0 failed; 7 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\release\build\nib-core/06843fe0fc5cf8b6\out\nib_core-06843fe0fc5cf8b6.exe)
+
+running 5 tests
+test buffer::tests::edits_invalidate_the_line_cache ... ignored
+test buffer::tests::handles_crlf_and_trailing_newline ... ignored
+test buffer::tests::handles_empty_and_single_line ... ignored
+test buffer::tests::maps_unicode_columns_in_chars ... ignored
+test buffer::tests::slices_by_character_offset ... ignored
+
+test result: ok. 0 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running benches\buffer.rs (target\release\build\nib-core/e93ce1efc75cf63b\out\buffer-e93ce1efc75cf63b.exe)
+Gnuplot not found, using plotters backend
+Benchmarking line_text at 50k
+Benchmarking line_text at 50k: Warming up for 3.0000 s
+Benchmarking line_text at 50k: Collecting 100 samples in estimated 5.0013 s (18M iterations)
+Benchmarking line_text at 50k: Analyzing
+line_text at 50k        time:   [268.22 ns 274.11 ns 280.58 ns]
+                        change: [−26.940% −22.590% −18.097%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 4 outliers among 100 measurements (4.00%)
+  4 (4.00%) high mild
+
+Benchmarking position_to_char at 50k
+Benchmarking position_to_char at 50k: Warming up for 3.0000 s
+Benchmarking position_to_char at 50k: Collecting 100 samples in estimated 5.0003 s (51M iterations)
+Benchmarking position_to_char at 50k: Analyzing
+position_to_char at 50k time:   [88.339 ns 89.629 ns 90.935 ns]
+                        change: [−22.338% −20.724% −19.155%] (p = 0.00 < 0.05)
+                        Performance has improved.
+
+     Running unittests src\lib.rs (target\release\build\nib-syntax/bdc4342b6614ac3f\out\nib_syntax-bdc4342b6614ac3f.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\release\build\nib-ui/22265bb559f893c2\out\nib_ui-22265bb559f893c2.exe)
+
+running 3 tests
+test viewport::tests::ensure_visible_moves_to_last_page ... ignored
+test viewport::tests::million_line_viewport_only_materializes_visible_rows ... ignored
+test viewport::tests::scrolling_clamps_and_fetches_one_screenful ... ignored
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running benches\viewport.rs (target\release\build\nib-ui/dac63307e0efe569\out\viewport-dac63307e0efe569.exe)
+Gnuplot not found, using plotters backend
+Benchmarking viewport scroll by one row (64 lines)
+Benchmarking viewport scroll by one row (64 lines): Warming up for 3.0000 s
+Benchmarking viewport scroll by one row (64 lines): Collecting 100 samples in estimated 5.0060 s (470k iterations)
+Benchmarking viewport scroll by one row (64 lines): Analyzing
+viewport scroll by one row (64 lines)
+                        time:   [11.126 µs 11.302 µs 11.495 µs]
+                        change: [+5.6999% +9.7832% +14.522%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 10 outliers among 100 measurements (10.00%)
+  3 (3.00%) high mild
+  7 (7.00%) high severe
+

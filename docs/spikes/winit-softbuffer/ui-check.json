@@ -1,0 +1,233 @@
+{
+  "samples": [
+    {
+      "file": "docs\\spikes\\winit-softbuffer\\nib-light-100.png",
+      "theme": "light",
+      "scale": 1.0,
+      "passed": true,
+      "lines": [
+        {
+          "sample": "activity-right",
+          "ok": true,
+          "detail": "edge [43] (1px, crisp)"
+        },
+        {
+          "sample": "sidebar-right",
+          "ok": true,
+          "detail": "edge [291] (1px, crisp)"
+        },
+        {
+          "sample": "gutter-right",
+          "ok": true,
+          "detail": "edge-soft [340] (1px, crisp)"
+        },
+        {
+          "sample": "title-bottom",
+          "ok": true,
+          "detail": "edge [35] (1px, crisp)"
+        },
+        {
+          "sample": "tabbar-bottom",
+          "ok": true,
+          "detail": "edge [71] (1px, crisp)"
+        },
+        {
+          "sample": "status-top",
+          "ok": true,
+          "detail": "edge [692] (1px, crisp)"
+        }
+      ]
+    },
+    {
+      "file": "docs\\spikes\\winit-softbuffer\\nib-light-125.png",
+      "theme": "light",
+      "scale": 1.25,
+      "passed": true,
+      "lines": [
+        {
+          "sample": "activity-right",
+          "ok": true,
+          "detail": "edge [54] (1px, crisp)"
+        },
+        {
+          "sample": "sidebar-right",
+          "ok": true,
+          "detail": "edge [364] (1px, crisp)"
+        },
+        {
+          "sample": "gutter-right",
+          "ok": true,
+          "detail": "edge-soft [425] (1px, crisp)"
+        },
+        {
+          "sample": "title-bottom",
+          "ok": true,
+          "detail": "edge [44] (1px, crisp)"
+        },
+        {
+          "sample": "tabbar-bottom",
+          "ok": true,
+          "detail": "edge [89] (1px, crisp)"
+        },
+        {
+          "sample": "status-top",
+          "ok": true,
+          "detail": "edge [865] (1px, crisp)"
+        }
+      ]
+    },
+    {
+      "file": "docs\\spikes\\winit-softbuffer\\nib-light-150.png",
+      "theme": "light",
+      "scale": 1.5,
+      "passed": true,
+      "lines": [
+        {
+          "sample": "activity-right",
+          "ok": true,
+          "detail": "edge [65] (1px, crisp)"
+        },
+        {
+          "sample": "sidebar-right",
+          "ok": true,
+          "detail": "edge [437] (1px, crisp)"
+        },
+        {
+          "sample": "gutter-right",
+          "ok": true,
+          "detail": "edge-soft [510] (1px, crisp)"
+        },
+        {
+          "sample": "title-bottom",
+          "ok": true,
+          "detail": "edge [53] (1px, crisp)"
+        },
+        {
+          "sample": "tabbar-bottom",
+          "ok": true,
+          "detail": "edge [107] (1px, crisp)"
+        },
+        {
+          "sample": "status-top",
+          "ok": true,
+          "detail": "edge [1038] (1px, crisp)"
+        }
+      ]
+    },
+    {
+      "file": "docs\\spikes\\winit-softbuffer\\nib-dark-100.png",
+      "theme": "dark",
+      "scale": 1.0,
+      "passed": true,
+      "lines": [
+        {
+          "sample": "activity-right",
+          "ok": true,
+          "detail": "edge [43] (1px, crisp)"
+        },
+        {
+          "sample": "sidebar-right",
+          "ok": true,
+          "detail": "edge [291] (1px, crisp)"
+        },
+        {
+          "sample": "gutter-right",
+          "ok": true,
+          "detail": "edge-soft [340] (1px, crisp)"
+        },
+        {
+          "sample": "title-bottom",
+          "ok": true,
+          "detail": "edge [35] (1px, crisp)"
+        },
+        {
+          "sample": "tabbar-bottom",
+          "ok": true,
+          "detail": "edge [71] (1px, crisp)"
+        },
+        {
+          "sample": "status-top",
+          "ok": true,
+          "detail": "edge [692] (1px, crisp)"
+        }
+      ]
+    },
+    {
+      "file": "docs\\spikes\\winit-softbuffer\\nib-dark-125.png",
+      "theme": "dark",
+      "scale": 1.25,
+      "passed": true,
+      "lines": [
+        {
+          "sample": "activity-right",
+          "ok": true,
+          "detail": "edge [54] (1px, crisp)"
+        },
+        {
+          "sample": "sidebar-right",
+          "ok": true,
+          "detail": "edge [364] (1px, crisp)"
+        },
+        {
+          "sample": "gutter-right",
+          "ok": true,
+          "detail": "edge-soft [425] (1px, crisp)"
+        },
+        {
+          "sample": "title-bottom",
+          "ok": true,
+          "detail": "edge [44] (1px, crisp)"
+        },
+        {
+          "sample": "tabbar-bottom",
+          "ok": true,
+          "detail": "edge [89] (1px, crisp)"
+        },
+        {
+          "sample": "status-top",
+          "ok": true,
+          "detail": "edge [865] (1px, crisp)"
+        }
+      ]
+    },
+    {
+      "file": "docs\\spikes\\winit-softbuffer\\nib-dark-150.png",
+      "theme": "dark",
+      "scale": 1.5,
+      "passed": true,
+      "lines": [
+        {
+          "sample": "activity-right",
+          "ok": true,
+          "detail": "edge [65] (1px, crisp)"
+        },
+        {
+          "sample": "sidebar-right",
+          "ok": true,
+          "detail": "edge [437] (1px, crisp)"
+        },
+        {
+          "sample": "gutter-right",
+          "ok": true,
+          "detail": "edge-soft [510] (1px, crisp)"
+        },
+        {
+          "sample": "title-bottom",
+          "ok": true,
+          "detail": "edge [53] (1px, crisp)"
+        },
+        {
+          "sample": "tabbar-bottom",
+          "ok": true,
+          "detail": "edge [107] (1px, crisp)"
+        },
+        {
+          "sample": "status-top",
+          "ok": true,
+          "detail": "edge [1038] (1px, crisp)"
+        }
+      ]
+    }
+  ],
+  "passed": true
+}

@@ -1,0 +1,142 @@
+[
+  {
+    "language": "rust",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-rust-light.png",
+    "startup_ms": 357.004,
+    "extra": "mode=Document;total=11;rows=64;line_fetches=44;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=Rust;syntax_parse_ms=0.478;syntax_spans=20;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "rust",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-rust-dark.png",
+    "startup_ms": 245.062,
+    "extra": "mode=Document;total=11;rows=64;line_fetches=44;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=Rust;syntax_parse_ms=0.358;syntax_spans=20;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "javascript",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-javascript-light.png",
+    "startup_ms": 166.757,
+    "extra": "mode=Document;total=5;rows=64;line_fetches=20;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=JavaScript;syntax_parse_ms=0.180;syntax_spans=7;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "javascript",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-javascript-dark.png",
+    "startup_ms": 170.4,
+    "extra": "mode=Document;total=5;rows=64;line_fetches=20;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=JavaScript;syntax_parse_ms=0.103;syntax_spans=7;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "typescript",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-typescript-light.png",
+    "startup_ms": 219.101,
+    "extra": "mode=Document;total=5;rows=64;line_fetches=20;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=TypeScript;syntax_parse_ms=0.478;syntax_spans=13;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "typescript",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-typescript-dark.png",
+    "startup_ms": 215.284,
+    "extra": "mode=Document;total=5;rows=64;line_fetches=20;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=TypeScript;syntax_parse_ms=0.245;syntax_spans=13;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "tsx",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-tsx-light.png",
+    "startup_ms": 171.377,
+    "extra": "mode=Document;total=3;rows=64;line_fetches=12;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=TypeScript JSX;syntax_parse_ms=0.241;syntax_spans=8;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "tsx",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-tsx-dark.png",
+    "startup_ms": 178.283,
+    "extra": "mode=Document;total=3;rows=64;line_fetches=12;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=TypeScript JSX;syntax_parse_ms=0.160;syntax_spans=8;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "python",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-python-light.png",
+    "startup_ms": 156.561,
+    "extra": "mode=Document;total=4;rows=64;line_fetches=16;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=Python;syntax_parse_ms=0.384;syntax_spans=8;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "python",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-python-dark.png",
+    "startup_ms": 153.944,
+    "extra": "mode=Document;total=4;rows=64;line_fetches=16;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=Python;syntax_parse_ms=0.128;syntax_spans=8;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "json",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-json-light.png",
+    "startup_ms": 172.73,
+    "extra": "mode=Document;total=6;rows=64;line_fetches=24;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=JSON;syntax_parse_ms=0.036;syntax_spans=8;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "json",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-json-dark.png",
+    "startup_ms": 190.345,
+    "extra": "mode=Document;total=6;rows=64;line_fetches=24;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=JSON;syntax_parse_ms=0.071;syntax_spans=8;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "toml",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-toml-light.png",
+    "startup_ms": 214.753,
+    "extra": "mode=Document;total=4;rows=64;line_fetches=16;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=TOML;syntax_parse_ms=0.116;syntax_spans=7;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "toml",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-toml-dark.png",
+    "startup_ms": 294.569,
+    "extra": "mode=Document;total=4;rows=64;line_fetches=16;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=TOML;syntax_parse_ms=0.247;syntax_spans=7;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "markdown",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-markdown-light.png",
+    "startup_ms": 280.475,
+    "extra": "mode=Document;total=7;rows=64;line_fetches=28;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=Markdown;syntax_parse_ms=0.458;syntax_spans=6;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "markdown",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-markdown-dark.png",
+    "startup_ms": 170.462,
+    "extra": "mode=Document;total=7;rows=64;line_fetches=28;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=Markdown;syntax_parse_ms=0.140;syntax_spans=6;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "c",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-c-light.png",
+    "startup_ms": 155.736,
+    "extra": "mode=Document;total=7;rows=64;line_fetches=28;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=C;syntax_parse_ms=0.222;syntax_spans=10;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "c",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-c-dark.png",
+    "startup_ms": 157.553,
+    "extra": "mode=Document;total=7;rows=64;line_fetches=28;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=1;syntax=C;syntax_parse_ms=0.145;syntax_spans=10;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "cpp",
+    "theme": "light",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-cpp-light.png",
+    "startup_ms": 223.714,
+    "extra": "mode=Document;total=10;rows=64;line_fetches=40;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=13;syntax=C++;syntax_parse_ms=0.897;syntax_spans=12;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  },
+  {
+    "language": "cpp",
+    "theme": "dark",
+    "screenshot": "D:\\Nib\\docs\\ui\\m3-lang-cpp-dark.png",
+    "startup_ms": 271.957,
+    "extra": "mode=Document;total=10;rows=64;line_fetches=40;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;tsf_window_resets=1;composition_starts=0;composition_updates=0;tsf_calls=13;syntax=C++;syntax_parse_ms=0.619;syntax_spans=12;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  }
+]

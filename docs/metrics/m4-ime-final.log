@@ -1,0 +1,239 @@
+1796103295120 +0.480ms tsf_state_created 
+1796103295191 +71.688ms tsf_step CoCreateInstance
+1796103295195 +75.560ms tsf_step Activate
+1796103296038 +918.716ms ime_profile_active langid=0x0804 profile=FA550B04-5AD7-411F-A5AC-CA038EC515D7
+1796103296040 +920.528ms ime_profile_activated ms-pinyin active profile
+1796103296041 +921.598ms tsf_step CreateDocumentMgr
+1796103296042 +922.964ms tsf_step CreateContext
+1796103296043 +923.992ms tsf_step CreateContext returned
+1796103296044 +924.805ms tsf_step Push
+1796103296045 +925.867ms AdviseSink ITextStoreACPSink accepted
+1796103296046 +926.669ms tsf_step SetFocus
+1796103296055 +935.466ms associate_focus ok
+1796103296056 +936.605ms thread_state focus_valid=true thread_focus=false
+1796103296057 +937.706ms tsf_step cast ITfSource
+1796103296070 +950.947ms tsf_step AdviseSink composition
+1796103296075 +955.418ms composition_sink_unavailable 0x80040202
+1796103296076 +956.721ms tsf_step cast ITfContextOwnerCompositionServices
+1796103296077 +957.781ms composition_services_ready EnumCompositions polling
+1796103296078 +958.818ms tsf_step cast ITfKeystrokeMgr
+1796103296079 +959.891ms tsf_ready client_id=32 context_cookie=1 composition_cookie=None hwnd=0xEB149C
+1796103301107 +5987.244ms GetStatus 
+1796103301108 +5988.238ms GetStatus 
+1796103301109 +5989.294ms GetStatus 
+1796103301120 +6000.523ms GetStatus 
+1796103301121 +6001.383ms GetStatus 
+1796103301122 +6002.358ms GetStatus 
+1796103301123 +6003.196ms GetStatus 
+1796103301124 +6004.181ms GetStatus 
+1796103301125 +6005.005ms RequestLock flags=0x6
+1796103301126 +6005.985ms GetSelection index=4294967295 count=1
+1796103301127 +6007.160ms GetStatus 
+1796103301128 +6008.475ms RequestLock flags=0x6
+1796103301130 +6009.913ms GetText request=0..-1 len=30 copied=30
+1796103301131 +6010.930ms GetText request=0..-1 len=30 copied=30
+1796103301132 +6012.454ms GetStatus 
+1796103301134 +6014.143ms GetStatus 
+1796103301140 +6020.042ms GetStatus 
+1796103301141 +6021.089ms RequestLock flags=0x6
+1796103301143 +6023.507ms GetTextExt range=0..0 doc=0..0
+1796103301178 +6058.244ms GetStatus 
+1796103301180 +6059.933ms RequestLock flags=0x6
+1796103301183 +6063.632ms GetStatus 
+1796103301185 +6064.928ms GetStatus 
+1796103301208 +6088.184ms GetStatus 
+1796103301209 +6089.190ms RequestLock flags=0x6
+1796103301808 +6688.204ms GetStatus 
+1796103301809 +6689.408ms RequestLock flags=0x6
+1796103301810 +6690.671ms GetStatus 
+1796103301811 +6691.531ms RequestLock flags=0x6
+1796103301812 +6692.310ms GetStatus 
+1796103301813 +6693.304ms RequestLock flags=0x6
+1796103301814 +6694.113ms GetSelection index=4294967295 count=1
+1796103301814 +6694.793ms GetSelection index=4294967295 count=1
+1796103301815 +6695.449ms SetText doc=0..0 inserted="n"
+1796103301816 +6696.108ms GetText request=0..-1 len=31 copied=31
+1796103301816 +6696.713ms SetSelection doc=1..1
+1796103301817 +6697.698ms GetTextExt range=0..1 doc=0..1
+1796103301818 +6698.407ms GetTextExt range=0..1 doc=0..1
+1796103301819 +6699.078ms GetSelection index=4294967295 count=1
+1796103301852 +6732.596ms composition_poll Some((0, 1))
+1796103301974 +6854.292ms GetStatus 
+1796103301975 +6855.348ms RequestLock flags=0x6
+1796103301977 +6856.894ms GetStatus 
+1796103301978 +6857.954ms RequestLock flags=0x6
+1796103301979 +6859.226ms GetStatus 
+1796103301980 +6860.592ms RequestLock flags=0x6
+1796103301981 +6861.349ms SetText doc=0..1 inserted="ni"
+1796103301982 +6862.365ms GetText request=0..-1 len=32 copied=32
+1796103301983 +6863.193ms SetSelection doc=2..2
+1796103301984 +6864.390ms GetTextExt range=0..2 doc=0..2
+1796103301985 +6865.121ms GetSelection index=4294967295 count=1
+1796103302009 +6889.234ms composition_poll Some((0, 2))
+1796103302150 +7030.450ms GetStatus 
+1796103302151 +7031.488ms RequestLock flags=0x6
+1796103302153 +7032.968ms GetStatus 
+1796103302154 +7034.109ms RequestLock flags=0x6
+1796103302155 +7035.316ms GetStatus 
+1796103302156 +7036.577ms RequestLock flags=0x6
+1796103302157 +7037.436ms SetText doc=0..2 inserted="ni'h"
+1796103302158 +7038.241ms GetText request=0..-1 len=34 copied=34
+1796103302159 +7039.433ms SetSelection doc=4..4
+1796103302160 +7040.543ms GetTextExt range=0..4 doc=0..4
+1796103302161 +7041.524ms GetSelection index=4294967295 count=1
+1796103302188 +7068.088ms composition_poll Some((0, 4))
+1796103302318 +7198.341ms GetStatus 
+1796103302320 +7199.889ms RequestLock flags=0x6
+1796103302321 +7201.242ms GetStatus 
+1796103302322 +7202.712ms RequestLock flags=0x6
+1796103302323 +7203.746ms GetStatus 
+1796103302325 +7205.136ms RequestLock flags=0x6
+1796103302326 +7206.526ms SetText doc=0..4 inserted="ni'ha"
+1796103302327 +7207.655ms GetText request=0..-1 len=35 copied=35
+1796103302329 +7208.839ms SetSelection doc=5..5
+1796103302330 +7209.817ms GetTextExt range=0..5 doc=0..5
+1796103302330 +7210.601ms GetSelection index=4294967295 count=1
+1796103302353 +7232.838ms composition_poll Some((0, 5))
+1796103302492 +7372.178ms GetStatus 
+1796103302493 +7373.083ms RequestLock flags=0x6
+1796103302494 +7373.940ms GetStatus 
+1796103302495 +7374.832ms RequestLock flags=0x6
+1796103302495 +7375.697ms GetStatus 
+1796103302497 +7377.134ms RequestLock flags=0x6
+1796103302498 +7377.931ms SetText doc=0..5 inserted="ni'hao"
+1796103302499 +7379.222ms GetText request=0..-1 len=36 copied=36
+1796103302500 +7380.705ms SetSelection doc=6..6
+1796103302502 +7381.990ms GetTextExt range=0..6 doc=0..6
+1796103302503 +7383.460ms GetSelection index=4294967295 count=1
+1796103302530 +7410.066ms composition_poll Some((0, 6))
+1796103304205 +9085.172ms GetStatus 
+1796103304206 +9086.023ms RequestLock flags=0x6
+1796103304207 +9087.030ms GetStatus 
+1796103304208 +9088.212ms RequestLock flags=0x6
+1796103304209 +9089.566ms GetStatus 
+1796103304215 +9095.089ms RequestLock flags=0x6
+1796103304217 +9096.930ms SetText doc=0..6 inserted="你好"
+1796103304218 +9098.414ms GetText request=0..-1 len=32 copied=32
+1796103304220 +9099.901ms SetSelection doc=2..2
+1796103304221 +9101.161ms GetTextExt range=2..2 doc=2..2
+1796103304222 +9102.566ms GetTextExt range=2..2 doc=2..2
+1796103304224 +9104.005ms GetSelection index=4294967295 count=1
+1796103304253 +9133.381ms composition_poll None
+1796103305496 +10376.199ms app_keydown vk=0x7B
+1796103305497 +10377.287ms tsf_keydown eaten=false
+1796103305877 +10756.631ms app_keydown vk=0x8
+1796103305877 +10757.509ms tsf_keydown eaten=false
+1796103305879 +10758.706ms app_backspace range=1..2 new_end=1
+1796103305879 +10759.508ms RequestLock flags=0x2
+1796103305880 +10760.560ms GetSelection index=4294967295 count=1
+1796103305881 +10761.323ms OnTextChange_notify range=1..2 new_end=1
+1796103305887 +10767.143ms app_wm_char code=0x8
+1796103305890 +10770.122ms GetStatus 
+1796103305891 +10771.031ms RequestLock flags=0x6
+1796103305892 +10772.081ms GetTextExt range=1..1 doc=1..1
+1796103306756 +11635.735ms GetStatus 
+1796103306757 +11637.027ms RequestLock flags=0x6
+1796103306759 +11638.996ms GetStatus 
+1796103306760 +11640.259ms RequestLock flags=0x6
+1796103306761 +11641.401ms GetStatus 
+1796103306762 +11642.435ms RequestLock flags=0x6
+1796103306764 +11643.838ms GetSelection index=4294967295 count=1
+1796103306765 +11644.989ms GetSelection index=4294967295 count=1
+1796103306766 +11646.048ms SetText doc=1..1 inserted="n"
+1796103306767 +11647.056ms GetText request=0..-1 len=32 copied=32
+1796103306768 +11648.259ms SetSelection doc=2..2
+1796103306769 +11649.438ms GetTextExt range=1..2 doc=1..2
+1796103306771 +11650.749ms GetTextExt range=1..2 doc=1..2
+1796103306772 +11651.998ms GetSelection index=4294967295 count=1
+1796103306796 +11676.195ms composition_poll Some((1, 2))
+1796103306941 +11820.977ms GetStatus 
+1796103306942 +11822.233ms RequestLock flags=0x6
+1796103306943 +11823.317ms GetStatus 
+1796103306944 +11824.092ms RequestLock flags=0x6
+1796103306945 +11825.215ms GetStatus 
+1796103306947 +11827.317ms RequestLock flags=0x6
+1796103306948 +11828.446ms SetText doc=1..2 inserted="ni"
+1796103306950 +11829.871ms GetText request=0..-1 len=33 copied=33
+1796103306951 +11831.291ms SetSelection doc=3..3
+1796103306953 +11832.631ms GetTextExt range=1..3 doc=1..3
+1796103306954 +11834.117ms GetSelection index=4294967295 count=1
+1796103306982 +11861.901ms composition_poll Some((1, 3))
+1796103307142 +12022.349ms GetStatus 
+1796103307144 +12023.762ms RequestLock flags=0x6
+1796103307145 +12024.696ms GetStatus 
+1796103307146 +12026.116ms RequestLock flags=0x6
+1796103307148 +12027.711ms GetStatus 
+1796103307150 +12029.933ms RequestLock flags=0x6
+1796103307151 +12031.042ms SetText doc=1..3 inserted="ni'h"
+1796103307153 +12032.644ms GetText request=0..-1 len=35 copied=35
+1796103307153 +12033.407ms SetSelection doc=5..5
+1796103307155 +12034.733ms GetTextExt range=1..5 doc=1..5
+1796103307155 +12035.489ms GetSelection index=4294967295 count=1
+1796103307196 +12076.052ms composition_poll Some((1, 5))
+1796103307349 +12229.369ms GetStatus 
+1796103307351 +12230.840ms RequestLock flags=0x6
+1796103307352 +12231.939ms GetStatus 
+1796103307353 +12233.062ms RequestLock flags=0x6
+1796103307354 +12233.930ms GetStatus 
+1796103307355 +12234.914ms RequestLock flags=0x6
+1796103307356 +12235.895ms SetText doc=1..5 inserted="ni'ha"
+1796103307358 +12237.811ms GetText request=0..-1 len=36 copied=36
+1796103307360 +12239.742ms SetSelection doc=6..6
+1796103307362 +12241.660ms GetTextExt range=1..6 doc=1..6
+1796103307364 +12243.656ms GetSelection index=4294967295 count=1
+1796103307391 +12271.220ms composition_poll Some((1, 6))
+1796103307534 +12414.482ms GetStatus 
+1796103307536 +12415.692ms RequestLock flags=0x6
+1796103307537 +12416.826ms GetStatus 
+1796103307538 +12418.046ms RequestLock flags=0x6
+1796103307539 +12419.297ms GetStatus 
+1796103307541 +12421.246ms RequestLock flags=0x6
+1796103307542 +12422.394ms SetText doc=1..6 inserted="ni'hao"
+1796103307544 +12423.568ms GetText request=0..-1 len=37 copied=37
+1796103307544 +12424.451ms SetSelection doc=7..7
+1796103307545 +12425.370ms GetTextExt range=1..7 doc=1..7
+1796103307546 +12426.261ms GetSelection index=4294967295 count=1
+1796103307573 +12453.014ms composition_poll Some((1, 7))
+1796103308657 +13537.313ms RequestLock flags=0x7
+1796103308659 +13538.519ms SetText doc=1..7 inserted="nihao"
+1796103308659 +13539.486ms GetText request=0..-1 len=36 copied=36
+1796103308660 +13540.285ms SetSelection doc=6..6
+1796103308661 +13541.153ms GetSelection index=4294967295 count=1
+1796103309972 +14852.371ms GetStatus 
+1796103309974 +14853.449ms GetStatus 
+1796103309975 +14854.803ms GetStatus 
+1796103309976 +14856.254ms GetStatus 
+1796103309978 +14857.497ms GetStatus 
+1796103309979 +14859.011ms GetStatus 
+1796103309981 +14860.623ms GetStatus 
+1796103310006 +14885.435ms GetStatus 
+1796103310007 +14886.883ms GetStatus 
+1796103310009 +14888.964ms GetStatus 
+1796103310011 +14891.270ms GetStatus 
+1796103310013 +14892.699ms GetStatus 
+1796103310015 +14895.315ms GetStatus 
+1796103310017 +14897.225ms GetStatus 
+1796103310019 +14898.761ms GetStatus 
+1796103310020 +14899.995ms GetStatus 
+1796103310021 +14901.187ms GetStatus 
+1796103310022 +14902.183ms GetStatus 
+1796103310023 +14903.184ms GetStatus 
+1796103310028 +14907.835ms GetStatus 
+1796103310029 +14909.044ms RequestLock flags=0x6
+1796103310031 +14910.451ms GetTextExt range=6..6 doc=6..6
+1796103310045 +14924.584ms GetStatus 
+1796103310046 +14926.358ms RequestLock flags=0x6
+1796103310050 +14929.722ms GetTextExt range=6..6 doc=6..6
+1796103310051 +14931.314ms GetStatus 
+1796103310054 +14933.618ms RequestLock flags=0x6
+1796103310056 +14935.754ms GetTextExt range=6..6 doc=6..6
+1796103310058 +14937.552ms GetStatus 
+1796103310061 +14940.511ms RequestLock flags=0x6
+1796103310063 +14942.607ms GetTextExt range=6..6 doc=6..6
+1796103310068 +14947.681ms GetStatus 
+1796103310070 +14949.534ms RequestLock flags=0x6
+1796103310072 +14951.505ms GetTextExt range=6..6 doc=6..6
+1796103310080 +14959.750ms GetStatus 
+1796103310082 +14962.127ms RequestLock flags=0x6
+1796103310971 +15851.141ms app_keydown vk=0x7B
+1796103310973 +15852.471ms tsf_keydown eaten=false

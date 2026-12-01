@@ -1,0 +1,9 @@
+{
+  "20-cursor insert and undo over 100k lines": 4459321.499999999,
+  "find literal over 120k lines": 8166176.571428573,
+  "find regex over 120k lines": 1858845.3333333326,
+  "line_text at 50k": 307.90183449870943,
+  "position_to_char at 50k": 115.64312112488186,
+  "replace regex capture over 120k lines": 60106128.5,
+  "viewport scroll by one row (64 lines)": 15769.148395646676
+}

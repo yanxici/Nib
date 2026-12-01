@@ -1,0 +1,16 @@
+{
+  "minutes_requested": 30,
+  "elapsed_s": 1815.359,
+  "ticks": 42672,
+  "frames": 46531,
+  "render_p50_ms": 11.256,
+  "render_p95_ms": 15.96,
+  "private_mb_min": 18.13,
+  "private_mb_max": 33.66,
+  "private_mb_final": 33.69,
+  "ws_mb_min": 45.89,
+  "ws_mb_max": 62.39,
+  "file_bytes": 23,
+  "snapshot": "docs/ui/m1-soak-final.png",
+  "log": "target/m1-soak/background-soak.log"
+}

@@ -1,0 +1,123 @@
+import { Theme } from "../tokens.slint";
+import { Hairline } from "hairline.slint";
+import { Icon, Icons } from "icon.slint";
+
+component ActivityItem inherits Rectangle {
+    in property <string> icon;
+    in property <bool> active: false;
+    in property <string> label: "";
+    callback clicked();
+
+    width: Theme.button-lg;
+    height: Theme.button-lg;
+    border-radius: Theme.radius-md;
+    background: active ? Theme.select : (touch.has-hover ? Theme.hover : transparent);
+    accessible-role: button;
+    accessible-label: label;
+
+    animate background {
+        duration: Theme.motion-fast;
+        easing: Theme.ease-out-expo;
+    }
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: root.icon;
+        color: active ? Theme.ink : (touch.has-hover ? Theme.ink-2 : Theme.ink-3);
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component ActivityBar inherits Rectangle {
+    in-out property <int> active-index: 0;
+    callback selected(int);
+
+    width: Theme.activity-width;
+    background: Theme.chrome;
+
+    ActivityItem {
+        x: (parent.width - self.width) / 2;
+        y: Theme.space-2;
+        icon: Icons.folder;
+        label: "资源管理器";
+        active: root.active-index == 0;
+        clicked => {
+            root.selected(0);
+        }
+    }
+    ActivityItem {
+        x: (parent.width - self.width) / 2;
+        y: Theme.space-2 + Theme.button-lg + Theme.space-1;
+        icon: Icons.search;
+        label: "搜索";
+        active: root.active-index == 1;
+        clicked => {
+            root.selected(1);
+        }
+    }
+    ActivityItem {
+        x: (parent.width - self.width) / 2;
+        y: Theme.space-2 + 2 * (Theme.button-lg + Theme.space-1);
+        icon: Icons.outline;
+        label: "大纲";
+        active: root.active-index == 2;
+        clicked => {
+            root.selected(2);
+        }
+    }
+    ActivityItem {
+        x: (parent.width - self.width) / 2;
+        y: Theme.space-2 + 3 * (Theme.button-lg + Theme.space-1);
+        icon: Icons.history;
+        label: "历史";
+        active: root.active-index == 3;
+        clicked => {
+            root.selected(3);
+        }
+    }
+
+    Hairline {
+        x: Theme.space-2;
+        y: parent.height - Theme.space-2 - Theme.button-lg - Theme.space-2;
+        width: parent.width - 2 * Theme.space-2;
+        height: Theme.hairline;
+        line-color: Theme.edge-soft;
+    }
+
+    ActivityItem {
+        x: (parent.width - self.width) / 2;
+        y: parent.height - Theme.space-2 - Theme.button-lg;
+        icon: Icons.settings;
+        label: "设置";
+        active: root.active-index == 4;
+        clicked => {
+            root.selected(4);
+        }
+    }
+
+    // Active marker: one physical pixel at the rail's outer edge.
+    Rectangle {
+        x: 0;
+        y: Theme.space-2
+            + root.active-index * (Theme.button-lg + Theme.space-1)
+            + (Theme.button-lg - Theme.activity-marker-height) / 2;
+        width: Theme.hairline;
+        height: Theme.activity-marker-height;
+        background: Theme.brand;
+        visible: root.active-index < 4;
+    }
+
+    Hairline {
+        x: parent.width - Theme.hairline;
+        width: Theme.hairline;
+        height: parent.height;
+        vertical: true;
+    }
+}
+

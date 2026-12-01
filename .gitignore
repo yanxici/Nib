@@ -1,0 +1,9 @@
+target/
+/dist
+*.pdb
+*.ilk
+*.exe
+!scripts/*.exe
+__pycache__/
+*.pyc
+

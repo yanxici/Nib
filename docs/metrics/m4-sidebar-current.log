@@ -1,0 +1,18 @@
+{
+  "started_at": "2026-12-01T14:44:42.9803481+08:00",
+  "settings_path": "D:\\Nib\\target\\m4-sidebar\\appdata\\Nib\\settings.toml",
+  "dpi": 144,
+  "max_clamp_saved": true,
+  "min_clamp_saved": true,
+  "drag_saved": true,
+  "settings": "theme = \"light\"\nfont_size = 13\nline_width = 100\nsidebar_width = 360\nshortcut.new = \"Ctrl+N\"\nshortcut.open = \"Ctrl+O\"\nshortcut.save = \"Ctrl+S\"\nshortcut.save_as = \"Ctrl+Shift+S\"\nshortcut.find = \"Ctrl+F\"\nshortcut.replace = \"Ctrl+H\"\nshortcut.goto = \"Ctrl+G\"\nshortcut.command_palette = \"Ctrl+Shift+P\"\nshortcut.next_tab = \"Ctrl+Tab\"\nshortcut.previous_tab = \"Ctrl+Shift+Tab\"\nshortcut.close_tab = \"Ctrl+W\"\nshortcut.toggle_theme = \"Ctrl+Shift+D\"\nshortcut.settings = \"Ctrl+Comma\"\n",
+  "restored_settings": true,
+  "screenshots": [
+    "dragged-light.png",
+    "max-light.png",
+    "min-light.png",
+    "restored-light.png",
+    "window.png"
+  ],
+  "finished_at": "2026-12-01T14:44:49.6520247+08:00"
+}

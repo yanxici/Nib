@@ -1,0 +1,54 @@
+{
+    "theme":  "light",
+    "skip_typing":  true,
+    "skip_scroll":  false,
+    "hardware":  true,
+    "software_hwnd":  false,
+    "file":  "D:\\Nib\\target\\m3-perf\\source-100k.rs",
+    "bytes":  2850000,
+    "lines":  110000,
+    "dpi":  144,
+    "screenshot":  "D:\\Nib\\target\\m3-perf\\source-light.png",
+    "peak_private_mb":  153.04,
+    "peak_ws_mb":  170.45,
+    "summary":  {
+                    "first_frame_unix_ms":  1796094387873,
+                    "pre_main_ms":  123.368,
+                    "startup_ms":  287.691,
+                    "frames":  75,
+                    "p50_ms":  47.355,
+                    "p95_ms":  98.239,
+                    "p99_ms":  311.820,
+                    "max_ms":  2765.881,
+                    "render_p50_ms":  4.949,
+                    "render_p95_ms":  9.678,
+                    "flush_p50_ms":  0.000,
+                    "flush_p95_ms":  0.000,
+                    "blit_p50_ms":  0.000,
+                    "blit_p95_ms":  0.000,
+                    "inputs":  37,
+                    "key_p50_ms":  4.829,
+                    "key_p95_ms":  5.648,
+                    "key_max_ms":  6.186,
+                    "private_mb":  153.04,
+                    "ws_mb":  170.45,
+                    "memory":  [
+                                   {
+                                       "name":  "render_target",
+                                       "private_mb":  52.18,
+                                       "ws_mb":  49.92
+                                   },
+                                   {
+                                       "name":  "first_frame",
+                                       "private_mb":  75.46,
+                                       "ws_mb":  82.30
+                                   },
+                                   {
+                                       "name":  "idle",
+                                       "private_mb":  153.04,
+                                       "ws_mb":  170.45
+                                   }
+                               ],
+                    "extra":  "mode=Document;total=110001;rows=64;line_fetches=2639;scale=1.50;renderer=Direct2D-hardware;tsf=ready;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=13;syntax=Rust;syntax_parse_ms=0.000;syntax_spans=81;syntax_reuse_tree=true;syntax_requests=38;syntax_text_copies=1;tsf_error=none"
+                }
+}

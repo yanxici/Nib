@@ -1,0 +1,18 @@
+{
+  "generated_at": "2026-12-01T14:58:36.7826888+08:00",
+  "runs": 3,
+  "sample_size": 60,
+  "measurement_time_seconds": 6,
+  "affinity_mask": 1,
+  "aggregate": "median",
+  "cooldown_seconds": 30,
+  "measurements": {
+    "20-cursor insert and undo over 100k lines": 5403178.333333334,
+    "find literal over 120k lines": 12385768.75,
+    "find regex over 120k lines": 2445403.4857723573,
+    "line_text at 50k": 290.8081012050297,
+    "position_to_char at 50k": 122.4732134058022,
+    "replace regex capture over 120k lines": 42268100.0,
+    "viewport scroll by one row (64 lines)": 11903.048648881982
+  }
+}

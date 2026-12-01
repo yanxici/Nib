@@ -1,0 +1,36 @@
+   Compiling regex-syntax v0.8.12
+   Compiling aho-corasick v1.1.5
+   Compiling regex-automata v0.4.19
+   Compiling regex v1.13.2
+   Compiling nib-core v0.1.0 (D:\Nib\crates\nib-core)
+   Compiling criterion v0.8.2
+    Finished `bench` profile [optimized] target(s) in 1m 10s
+     Running benches\search.rs (target\release\build\nib-core/ea1792f1bb136cf0\out\search-ea1792f1bb136cf0.exe)
+Gnuplot not found, using plotters backend
+Benchmarking find literal over 120k lines
+Benchmarking find literal over 120k lines: Warming up for 3.0000 s
+Benchmarking find literal over 120k lines: Collecting 100 samples in estimated 5.6062 s (400 iterations)
+Benchmarking find literal over 120k lines: Analyzing
+find literal over 120k lines
+                        time:   [12.275 ms 12.811 ms 13.351 ms]
+
+Benchmarking find regex over 120k lines
+Benchmarking find regex over 120k lines: Warming up for 3.0000 s
+Benchmarking find regex over 120k lines: Collecting 100 samples in estimated 5.0862 s (1700 iterations)
+Benchmarking find regex over 120k lines: Analyzing
+find regex over 120k lines
+                        time:   [3.0280 ms 3.1400 ms 3.2578 ms]
+Found 1 outliers among 100 measurements (1.00%)
+  1 (1.00%) high mild
+
+Benchmarking replace regex capture over 120k lines
+Benchmarking replace regex capture over 120k lines: Warming up for 3.0000 s
+
+Warning: Unable to complete 100 samples in 5.0s. You may wish to increase target time to 5.8s, or reduce sample count to 80.
+Benchmarking replace regex capture over 120k lines: Collecting 100 samples in estimated 5.8275 s (100 iterations)
+Benchmarking replace regex capture over 120k lines: Analyzing
+replace regex capture over 120k lines
+                        time:   [55.625 ms 57.012 ms 58.420 ms]
+Found 2 outliers among 100 measurements (2.00%)
+  2 (2.00%) high mild
+

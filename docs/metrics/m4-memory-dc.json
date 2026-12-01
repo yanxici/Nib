@@ -1,0 +1,51 @@
+{
+  "generated_at": "2026-12-01T11:19:38.1460901+08:00",
+  "empty": {
+    "name": "m4-empty-dc",
+    "startup_ms": 243.013,
+    "private_mb": 50.91,
+    "ws_mb": 89.77,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.25,
+        "ws_mb": 27.61
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 16.88,
+        "ws_mb": 42.73
+      },
+      {
+        "name": "idle",
+        "private_mb": 50.91,
+        "ws_mb": 89.77
+      }
+    ],
+    "extra": "mode=Document;total=1;rows=64;line_fetches=3;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=12;syntax=Plain Text;syntax_parse_ms=0.000;syntax_spans=0;syntax_reuse_tree=false;syntax_requests=0;syntax_text_copies=0;tsf_error=none"
+  },
+  "ten_mb": {
+    "name": "m4-10mb-dc",
+    "startup_ms": 355.517,
+    "private_mb": 98.04,
+    "ws_mb": 131.68,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.27,
+        "ws_mb": 27.7
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 63.93,
+        "ws_mb": 83.22
+      },
+      {
+        "name": "idle",
+        "private_mb": 98.04,
+        "ws_mb": 131.68
+      }
+    ],
+    "extra": "mode=Document;total=404713;rows=64;line_fetches=116;scale=1.50;renderer=Direct2D-dc;tsf=ready;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=12;syntax=Rust;syntax_parse_ms=41.891;syntax_spans=81;syntax_reuse_tree=false;syntax_requests=1;syntax_text_copies=1;tsf_error=none"
+  }
+}

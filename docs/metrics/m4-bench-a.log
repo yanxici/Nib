@@ -1,0 +1,319 @@
+benchmark run 1/3
+   Compiling nib-core v0.1.0 (D:\Nib\crates\nib-core)
+    Finished `bench` profile [optimized] target(s) in 46.03s
+     Running benches\buffer.rs (target\release\build\nib-core/f16e96896d3d98ad\out\buffer-f16e96896d3d98ad.exe)
+Gnuplot not found, using plotters backend
+Benchmarking line_text at 50k
+Benchmarking line_text at 50k: Warming up for 3.0000 s
+Benchmarking line_text at 50k: Collecting 60 samples in estimated 6.0001 s (21M iterations)
+Benchmarking line_text at 50k: Analyzing
+line_text at 50k        time:   [276.35 ns 284.06 ns 293.38 ns]
+                        change: [−40.432% −37.011% −33.468%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 1 outliers among 60 measurements (1.67%)
+  1 (1.67%) high mild
+Benchmarking position_to_char at 50k
+Benchmarking position_to_char at 50k: Warming up for 3.0000 s
+
+Benchmarking position_to_char at 50k: Collecting 60 samples in estimated 6.0001 s (59M iterations)
+Benchmarking position_to_char at 50k: Analyzing
+position_to_char at 50k time:   [90.284 ns 91.771 ns 93.450 ns]
+                        change: [−41.280% −39.213% −37.060%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 4 outliers among 60 measurements (6.67%)
+  1 (1.67%) low mild
+  2 (3.33%) high mild
+  1 (1.67%) high severe
+
+   Compiling nib-core v0.1.0 (D:\Nib\crates\nib-core)
+    Finished `bench` profile [optimized] target(s) in 42.62s
+     Running benches\search.rs (target\release\build\nib-core/ea1792f1bb136cf0\out\search-ea1792f1bb136cf0.exe)
+Gnuplot not found, using plotters backend
+Benchmarking find literal over 120k lines
+Benchmarking find literal over 120k lines: Warming up for 3.0000 s
+Benchmarking find literal over 120k lines: Collecting 60 samples in estimated 6.3247 s (840 iterations)
+Benchmarking find literal over 120k lines: Analyzing
+find literal over 120k lines
+                        time:   [6.7834 ms 7.0266 ms 7.3245 ms]
+                        change: [−37.750% −33.663% −29.131%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 6 outliers among 60 measurements (10.00%)
+  3 (5.00%) high mild
+  3 (5.00%) high severe
+
+Benchmarking find regex over 120k lines
+Benchmarking find regex over 120k lines: Warming up for 3.0000 s
+Benchmarking find regex over 120k lines: Collecting 60 samples in estimated 6.1168 s (3660 iterations)
+Benchmarking find regex over 120k lines: Analyzing
+find regex over 120k lines
+                        time:   [2.1519 ms 2.4654 ms 2.7966 ms]
+                        change: [−39.010% −32.282% −23.850%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 7 outliers among 60 measurements (11.67%)
+  5 (8.33%) high mild
+  2 (3.33%) high severe
+
+Benchmarking replace regex capture over 120k lines
+Benchmarking replace regex capture over 120k lines: Warming up for 3.0000 s
+Benchmarking replace regex capture over 120k lines: Collecting 60 samples in estimated 8.8290 s (180 iterations)
+Benchmarking replace regex capture over 120k lines: Analyzing
+replace regex capture over 120k lines
+                        time:   [39.019 ms 41.404 ms 44.070 ms]
+                        change: [−51.470% −47.621% −43.741%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 1 outliers among 60 measurements (1.67%)
+  1 (1.67%) high mild
+
+   Compiling nib-core v0.1.0 (D:\Nib\crates\nib-core)
+warning: nib-ui@0.1.0: Properties of type easing are not supported yet for public API. The property will not be exposed
+warning: nib-ui@0.1.0:    --> D:\Nib\ui\tokens.slint:121:19
+warning: nib-ui@0.1.0:     |
+warning: nib-ui@0.1.0: 121 |     out property <easing> ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+warning: nib-ui@0.1.0:     |                   ^^^^^^
+   Compiling nib-ui v0.1.0 (D:\Nib\crates\nib-ui)
+    Finished `bench` profile [optimized] target(s) in 2m 19s
+     Running benches\viewport.rs (target\release\build\nib-ui/202f11b5576af3cc\out\viewport-202f11b5576af3cc.exe)
+Gnuplot not found, using plotters backend
+Benchmarking viewport scroll by one row (64 lines)
+Benchmarking viewport scroll by one row (64 lines): Warming up for 3.0000 s
+Benchmarking viewport scroll by one row (64 lines): Collecting 60 samples in estimated 6.0211 s (425k iterations)
+Benchmarking viewport scroll by one row (64 lines): Analyzing
+viewport scroll by one row (64 lines)
+                        time:   [9.8131 µs 10.572 µs 11.584 µs]
+                        change: [−31.343% −26.394% −20.576%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 3 outliers among 60 measurements (5.00%)
+  1 (1.67%) high mild
+  2 (3.33%) high severe
+
+   Compiling tree-sitter-language v0.1.9
+   Compiling windows v0.62.2
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling tree-sitter v0.25.10
+   Compiling tree-sitter-cpp v0.23.4
+   Compiling tree-sitter-toml-ng v0.7.0
+   Compiling tree-sitter-md v0.5.4
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-json v0.24.8
+   Compiling tree-sitter-javascript v0.25.0
+   Compiling tree-sitter-c v0.24.2
+   Compiling nib-syntax v0.1.0 (D:\Nib\crates\nib-syntax)
+   Compiling nib-app v0.1.0 (D:\Nib\crates\nib-app)
+    Finished `bench` profile [optimized] target(s) in 3m 35s
+     Running benches\editing.rs (target\release\build\nib-app/c1cd14f1e8162d5d\out\editing-c1cd14f1e8162d5d.exe)
+Gnuplot not found, using plotters backend
+Benchmarking 20-cursor insert and undo over 100k lines
+Benchmarking 20-cursor insert and undo over 100k lines: Warming up for 3.0000 s
+Benchmarking 20-cursor insert and undo over 100k lines: Collecting 60 samples in estimated 6.5334 s (540 iterations)
+Benchmarking 20-cursor insert and undo over 100k lines: Analyzing
+20-cursor insert and undo over 100k lines
+                        time:   [4.3661 ms 4.5275 ms 4.6960 ms]
+                        change: [−39.704% −36.562% −33.376%] (p = 0.00 < 0.05)
+                        Performance has improved.
+
+cooldown 30 s before run 2/3
+benchmark run 2/3
+    Finished `bench` profile [optimized] target(s) in 0.60s
+     Running benches\buffer.rs (target\release\build\nib-core/f16e96896d3d98ad\out\buffer-f16e96896d3d98ad.exe)
+Gnuplot not found, using plotters backend
+Benchmarking line_text at 50k
+Benchmarking line_text at 50k: Warming up for 3.0000 s
+Benchmarking line_text at 50k: Collecting 60 samples in estimated 6.0003 s (23M iterations)
+Benchmarking line_text at 50k: Analyzing
+line_text at 50k        time:   [323.30 ns 360.51 ns 402.52 ns]
+                        change: [+1.0578% +9.2650% +18.262%] (p = 0.04 < 0.05)
+                        Performance has regressed.
+Found 5 outliers among 60 measurements (8.33%)
+  3 (5.00%) high mild
+  2 (3.33%) high severe
+
+Benchmarking position_to_char at 50k
+Benchmarking position_to_char at 50k: Warming up for 3.0000 s
+Benchmarking position_to_char at 50k: Collecting 60 samples in estimated 6.0001 s (33M iterations)
+Benchmarking position_to_char at 50k: Analyzing
+position_to_char at 50k time:   [122.46 ns 134.50 ns 147.31 ns]
+                        change: [+37.335% +45.608% +53.903%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 4 outliers among 60 measurements (6.67%)
+  4 (6.67%) high mild
+
+    Finished `bench` profile [optimized] target(s) in 0.68s
+     Running benches\search.rs (target\release\build\nib-core/ea1792f1bb136cf0\out\search-ea1792f1bb136cf0.exe)
+Gnuplot not found, using plotters backend
+Benchmarking find literal over 120k lines
+Benchmarking find literal over 120k lines: Warming up for 3.0000 s
+Benchmarking find literal over 120k lines: Collecting 60 samples in estimated 6.7798 s (480 iterations)
+Benchmarking find literal over 120k lines: Analyzing
+find literal over 120k lines
+                        time:   [12.385 ms 13.201 ms 14.094 ms]
+                        change: [+73.958% +87.869% +102.04%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 2 outliers among 60 measurements (3.33%)
+  2 (3.33%) high mild
+
+Benchmarking find regex over 120k lines
+Benchmarking find regex over 120k lines: Warming up for 3.0000 s
+Benchmarking find regex over 120k lines: Collecting 60 samples in estimated 11.917 s (3660 iterations)
+Benchmarking find regex over 120k lines: Analyzing
+find regex over 120k lines
+                        time:   [2.4681 ms 2.7250 ms 3.0191 ms]
+                        change: [+17.836% +33.736% +52.258%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 1 outliers among 60 measurements (1.67%)
+  1 (1.67%) high severe
+
+Benchmarking replace regex capture over 120k lines
+Benchmarking replace regex capture over 120k lines: Warming up for 3.0000 s
+Benchmarking replace regex capture over 120k lines: Collecting 60 samples in estimated 7.1208 s (180 iterations)
+Benchmarking replace regex capture over 120k lines: Analyzing
+replace regex capture over 120k lines
+                        time:   [41.296 ms 43.886 ms 46.673 ms]
+                        change: [−3.2112% +5.9952% +15.524%] (p = 0.20 > 0.05)
+                        No change in performance detected.
+Found 2 outliers among 60 measurements (3.33%)
+  2 (3.33%) high mild
+
+warning: nib-ui@0.1.0: Properties of type easing are not supported yet for public API. The property will not be exposed
+warning: nib-ui@0.1.0:    --> D:\Nib\ui\tokens.slint:121:19
+warning: nib-ui@0.1.0:     |
+warning: nib-ui@0.1.0: 121 |     out property <easing> ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+warning: nib-ui@0.1.0:     |                   ^^^^^^
+    Finished `bench` profile [optimized] target(s) in 3.67s
+     Running benches\viewport.rs (target\release\build\nib-ui/202f11b5576af3cc\out\viewport-202f11b5576af3cc.exe)
+Gnuplot not found, using plotters backend
+Benchmarking viewport scroll by one row (64 lines)
+Benchmarking viewport scroll by one row (64 lines): Warming up for 3.0000 s
+Benchmarking viewport scroll by one row (64 lines): Collecting 60 samples in estimated 6.0098 s (593k iterations)
+Benchmarking viewport scroll by one row (64 lines): Analyzing
+viewport scroll by one row (64 lines)
+                        time:   [10.558 µs 11.148 µs 11.827 µs]
+                        change: [+12.815% +27.319% +43.473%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 5 outliers among 60 measurements (8.33%)
+  5 (8.33%) high mild
+
+    Finished `bench` profile [optimized] target(s) in 1.60s
+     Running benches\editing.rs (target\release\build\nib-app/c1cd14f1e8162d5d\out\editing-c1cd14f1e8162d5d.exe)
+Gnuplot not found, using plotters backend
+Benchmarking 20-cursor insert and undo over 100k lines
+Benchmarking 20-cursor insert and undo over 100k lines: Warming up for 3.0000 s
+Benchmarking 20-cursor insert and undo over 100k lines: Collecting 60 samples in estimated 6.0736 s (720 iterations)
+Benchmarking 20-cursor insert and undo over 100k lines: Analyzing
+20-cursor insert and undo over 100k lines
+                        time:   [7.9731 ms 8.6697 ms 9.4496 ms]
+                        change: [+73.735% +91.489% +110.46%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 4 outliers among 60 measurements (6.67%)
+  3 (5.00%) high mild
+  1 (1.67%) high severe
+
+cooldown 30 s before run 3/3
+benchmark run 3/3
+    Finished `bench` profile [optimized] target(s) in 1.01s
+     Running benches\buffer.rs (target\release\build\nib-core/f16e96896d3d98ad\out\buffer-f16e96896d3d98ad.exe)
+Gnuplot not found, using plotters backend
+Benchmarking line_text at 50k
+Benchmarking line_text at 50k: Warming up for 3.0000 s
+Benchmarking line_text at 50k: Collecting 60 samples in estimated 6.0000 s (12M iterations)
+Benchmarking line_text at 50k: Analyzing
+line_text at 50k        time:   [351.88 ns 372.98 ns 396.98 ns]
+                        change: [+21.561% +34.619% +49.249%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 3 outliers among 60 measurements (5.00%)
+  2 (3.33%) high mild
+  1 (1.67%) high severe
+
+Benchmarking position_to_char at 50k
+Benchmarking position_to_char at 50k: Warming up for 3.0000 s
+Benchmarking position_to_char at 50k: Collecting 60 samples in estimated 6.0002 s (40M iterations)
+Benchmarking position_to_char at 50k: Analyzing
+position_to_char at 50k time:   [128.70 ns 133.17 ns 138.52 ns]
+                        change: [+2.4762% +9.9440% +18.352%] (p = 0.01 < 0.05)
+                        Performance has regressed.
+Found 4 outliers among 60 measurements (6.67%)
+  4 (6.67%) high mild
+
+    Finished `bench` profile [optimized] target(s) in 1.12s
+     Running benches\search.rs (target\release\build\nib-core/ea1792f1bb136cf0\out\search-ea1792f1bb136cf0.exe)
+Gnuplot not found, using plotters backend
+Benchmarking find literal over 120k lines
+Benchmarking find literal over 120k lines: Warming up for 3.0000 s
+Benchmarking find literal over 120k lines: Collecting 60 samples in estimated 6.7237 s (540 iterations)
+Benchmarking find literal over 120k lines: Analyzing
+find literal over 120k lines
+                        time:   [14.025 ms 15.320 ms 16.736 ms]
+                        change: [+4.4961% +16.056% +29.752%] (p = 0.01 < 0.05)
+                        Performance has regressed.
+Found 4 outliers among 60 measurements (6.67%)
+  4 (6.67%) high mild
+
+Benchmarking find regex over 120k lines
+Benchmarking find regex over 120k lines: Warming up for 3.0000 s
+Benchmarking find regex over 120k lines: Collecting 60 samples in estimated 10.935 s (3660 iterations)
+Benchmarking find regex over 120k lines: Analyzing
+find regex over 120k lines
+                        time:   [2.6456 ms 2.9208 ms 3.2030 ms]
+                        change: [−5.7429% +5.0205% +16.521%] (p = 0.38 > 0.05)
+                        No change in performance detected.
+Found 2 outliers among 60 measurements (3.33%)
+  2 (3.33%) high mild
+
+Benchmarking replace regex capture over 120k lines
+Benchmarking replace regex capture over 120k lines: Warming up for 3.0000 s
+Benchmarking replace regex capture over 120k lines: Collecting 60 samples in estimated 10.986 s (120 iterations)
+Benchmarking replace regex capture over 120k lines: Analyzing
+replace regex capture over 120k lines
+                        time:   [58.102 ms 63.636 ms 69.683 ms]
+                        change: [+30.029% +45.002% +60.576%] (p = 0.00 < 0.05)
+                        Performance has regressed.
+Found 6 outliers among 60 measurements (10.00%)
+  6 (10.00%) high mild
+
+warning: nib-ui@0.1.0: Properties of type easing are not supported yet for public API. The property will not be exposed
+warning: nib-ui@0.1.0:    --> D:\Nib\ui\tokens.slint:121:19
+warning: nib-ui@0.1.0:     |
+warning: nib-ui@0.1.0: 121 |     out property <easing> ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+warning: nib-ui@0.1.0:     |                   ^^^^^^
+    Finished `bench` profile [optimized] target(s) in 2.83s
+     Running benches\viewport.rs (target\release\build\nib-ui/202f11b5576af3cc\out\viewport-202f11b5576af3cc.exe)
+Gnuplot not found, using plotters backend
+Benchmarking viewport scroll by one row (64 lines)
+Benchmarking viewport scroll by one row (64 lines): Warming up for 3.0000 s
+Benchmarking viewport scroll by one row (64 lines): Collecting 60 samples in estimated 6.0110 s (467k iterations)
+Benchmarking viewport scroll by one row (64 lines): Analyzing
+viewport scroll by one row (64 lines)
+                        time:   [13.670 µs 15.171 µs 17.000 µs]
+                        change: [−5.2866% +8.2461% +24.737%] (p = 0.25 > 0.05)
+                        No change in performance detected.
+Found 8 outliers among 60 measurements (13.33%)
+  6 (10.00%) high mild
+  2 (3.33%) high severe
+
+    Finished `bench` profile [optimized] target(s) in 1.06s
+     Running benches\editing.rs (target\release\build\nib-app/c1cd14f1e8162d5d\out\editing-c1cd14f1e8162d5d.exe)
+Gnuplot not found, using plotters backend
+Benchmarking 20-cursor insert and undo over 100k lines
+Benchmarking 20-cursor insert and undo over 100k lines: Warming up for 3.0000 s
+
+Warning: Unable to complete 60 samples in 6.0s. You may wish to increase target time to 11.1s, enable flat sampling, or reduce sample count to 30.
+Benchmarking 20-cursor insert and undo over 100k lines: Collecting 60 samples in estimated 11.098 s (1830 iterations)
+Benchmarking 20-cursor insert and undo over 100k lines: Analyzing
+20-cursor insert and undo over 100k lines
+                        time:   [5.2778 ms 5.5802 ms 5.9037 ms]
+                        change: [−41.256% −34.950% −28.271%] (p = 0.00 < 0.05)
+                        Performance has improved.
+Found 5 outliers among 60 measurements (8.33%)
+  4 (6.67%) high mild
+  1 (1.67%) high severe
+
+baseline created: D:\Nib\docs\metrics\m4-bench-baseline-affinity1.json
+{
+  "20-cursor insert and undo over 100k lines": 5403178.333333334,
+  "find literal over 120k lines": 12385768.75,
+  "find regex over 120k lines": 2445403.4857723573,
+  "line_text at 50k": 290.8081012050297,
+  "position_to_char at 50k": 122.4732134058022,
+  "replace regex capture over 120k lines": 42268100.0,
+  "viewport scroll by one row (64 lines)": 11903.048648881982
+}

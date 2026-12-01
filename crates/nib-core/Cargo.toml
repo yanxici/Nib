@@ -1,0 +1,21 @@
+[package]
+name = "nib-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ropey.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "buffer"
+harness = false
+
+[[bench]]
+name = "search"
+harness = false
+

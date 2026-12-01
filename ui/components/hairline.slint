@@ -1,0 +1,13 @@
+import { Theme } from "../tokens.slint";
+
+export component Hairline {
+    in property <bool> vertical: false;
+    in property <color> line-color: Theme.edge;
+
+    Rectangle {
+        width: root.width;
+        height: root.height;
+        background: root.line-color;
+    }
+}
+

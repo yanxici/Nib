@@ -1,0 +1,127 @@
+1796106667660 +1.226ms tsf_state_created 
+1796106668407 +748.443ms tsf_step CoCreateInstance
+1796106668411 +752.451ms tsf_step Activate
+1796106668413 +754.045ms tsf_step CreateDocumentMgr
+1796106668415 +755.571ms tsf_step CreateContext
+1796106668417 +757.732ms tsf_step CreateContext returned
+1796106668419 +759.591ms tsf_step Push
+1796106668421 +762.296ms AdviseSink ITextStoreACPSink accepted
+1796106668424 +764.582ms tsf_step SetFocus
+1796106668426 +766.532ms GetStatus 
+1796106668427 +768.240ms GetStatus 
+1796106668429 +770.110ms GetStatus 
+1796106668431 +771.812ms GetStatus 
+1796106668433 +773.944ms GetStatus 
+1796106668435 +775.537ms GetStatus 
+1796106668436 +777.152ms GetStatus 
+1796106668444 +784.803ms GetStatus 
+1796106668446 +787.248ms GetStatus 
+1796106668449 +789.779ms GetStatus 
+1796106668451 +791.748ms GetStatus 
+1796106668453 +794.059ms GetStatus 
+1796106668455 +795.869ms GetStatus 
+1796106668457 +798.101ms GetStatus 
+1796106668462 +802.788ms associate_focus ok
+1796106668475 +815.696ms ime_profile_layout hkl=0x8040804
+1796106668477 +818.389ms ime_profile_enable ok
+1796106669281 +1621.912ms ime_profile_active langid=0x0000 profile=00000000-0000-0000-0000-000000000000
+1796106669283 +1624.189ms ime_profile_failed 参数错误。 (0x80070057)
+1796106669285 +1626.219ms thread_state focus_valid=true thread_focus=false
+1796106669287 +1628.439ms tsf_step cast ITfSource
+1796106669289 +1629.833ms tsf_step AdviseSink composition
+1796106669296 +1636.659ms composition_sink_unavailable 0x80040202
+1796106669297 +1638.415ms tsf_step cast ITfContextOwnerCompositionServices
+1796106669299 +1640.064ms composition_services_ready EnumCompositions polling
+1796106669301 +1641.739ms tsf_step cast ITfKeystrokeMgr
+1796106669302 +1642.877ms tsf_ready client_id=32 context_cookie=1 composition_cookie=None hwnd=0x511C08
+1796106669303 +1643.975ms GetStatus 
+1796106669305 +1646.105ms GetStatus 
+1796106669306 +1647.401ms GetStatus 
+1796106669308 +1649.113ms GetStatus 
+1796106669310 +1650.713ms GetStatus 
+1796106669313 +1653.770ms GetStatus 
+1796106669316 +1657.013ms GetStatus 
+1796106669317 +1658.398ms GetStatus 
+1796106669319 +1659.555ms GetStatus 
+1796106669320 +1660.728ms GetStatus 
+1796106669321 +1661.831ms GetStatus 
+1796106669323 +1663.576ms GetStatus 
+1796106669367 +1708.409ms GetStatus 
+1796106669370 +1711.138ms RequestLock flags=0x6
+1796106669372 +1713.445ms GetSelection index=4294967295 count=1
+1796106669375 +1715.621ms GetStatus 
+1796106669376 +1717.285ms RequestLock flags=0x6
+1796106669379 +1719.510ms GetText request=0..-1 len=30 copied=30
+1796106669380 +1721.275ms GetText request=0..-1 len=30 copied=30
+1796106669390 +1730.509ms GetStatus 
+1796106669391 +1731.768ms RequestLock flags=0x6
+1796106669392 +1733.140ms GetTextExt range=0..0 doc=0..0
+1796106669393 +1734.423ms GetStatus 
+1796106669395 +1735.540ms RequestLock flags=0x6
+1796106669396 +1736.643ms GetTextExt range=0..0 doc=0..0
+1796106669397 +1737.904ms GetStatus 
+1796106669398 +1739.183ms RequestLock flags=0x6
+1796106669400 +1740.716ms GetTextExt range=0..0 doc=0..0
+1796106669401 +1742.322ms GetStatus 
+1796106669403 +1743.722ms RequestLock flags=0x6
+1796106669404 +1744.884ms GetTextExt range=0..0 doc=0..0
+1796106669405 +1746.093ms GetStatus 
+1796106669406 +1747.268ms RequestLock flags=0x6
+1796106669408 +1748.755ms GetTextExt range=0..0 doc=0..0
+1796106669409 +1750.185ms GetStatus 
+1796106669411 +1751.502ms RequestLock flags=0x6
+1796106669412 +1752.559ms GetTextExt range=0..0 doc=0..0
+1796106669413 +1753.812ms GetStatus 
+1796106669414 +1755.319ms RequestLock flags=0x6
+1796106669416 +1757.254ms GetTextExt range=0..0 doc=0..0
+1796106669418 +1759.010ms GetStatus 
+1796106669420 +1760.611ms RequestLock flags=0x6
+1796106669422 +1762.510ms GetTextExt range=0..0 doc=0..0
+1796106669423 +1763.996ms GetStatus 
+1796106669425 +1765.629ms RequestLock flags=0x6
+1796106669426 +1766.741ms GetTextExt range=0..0 doc=0..0
+1796106674018 +6358.747ms RequestLock flags=0x3
+1796106674019 +6360.023ms GetSelection index=4294967295 count=1
+1796106674129 +6470.266ms GetStatus 
+1796106674131 +6471.551ms RequestLock flags=0x7
+1796106674132 +6473.217ms GetSelection index=4294967295 count=1
+1796106674136 +6477.041ms GetTextExt range=0..0 doc=0..0
+1796106674173 +6514.055ms composition_poll Some((0, 0))
+1796106674200 +6541.175ms GetStatus 
+1796106674202 +6542.335ms RequestLock flags=0x7
+1796106674203 +6543.746ms GetSelection index=4294967295 count=1
+1796106674375 +6715.838ms GetStatus 
+1796106674376 +6717.174ms RequestLock flags=0x7
+1796106674378 +6718.751ms GetSelection index=4294967295 count=1
+1796106674578 +6918.924ms GetStatus 
+1796106674581 +6921.359ms RequestLock flags=0x7
+1796106674583 +6923.355ms GetSelection index=4294967295 count=1
+1796106674625 +6965.976ms GetStatus 
+1796106674627 +6967.361ms RequestLock flags=0x7
+1796106674628 +6968.754ms GetSelection index=4294967295 count=1
+1796106674745 +7086.132ms GetStatus 
+1796106674747 +7087.485ms RequestLock flags=0x7
+1796106674748 +7089.044ms GetSelection index=4294967295 count=1
+1796106676599 +8939.665ms GetStatus 
+1796106676600 +8940.975ms RequestLock flags=0x7
+1796106676602 +8942.262ms GetSelection index=4294967295 count=1
+1796106676605 +8945.662ms SetText doc=0..0 inserted="你好"
+1796106676606 +8947.046ms GetText request=0..-1 len=32 copied=32
+1796106676608 +8948.261ms SetSelection doc=2..2
+1796106676611 +8951.830ms GetSelection index=4294967295 count=1
+1796106676655 +8995.421ms RequestLock flags=0x3
+1796106676656 +8996.622ms GetSelection index=4294967295 count=1
+1796106676658 +8998.594ms GetStatus 
+1796106676659 +9000.198ms RequestLock flags=0x6
+1796106676661 +9001.506ms GetTextExt range=2..2 doc=2..2
+1796106676669 +9009.609ms composition_poll None
+1796106678408 +10749.047ms app_keydown vk=0x8
+1796106678411 +10751.408ms tsf_keydown eaten=false
+1796106678413 +10753.917ms app_backspace range=1..2 new_end=1
+1796106678414 +10755.038ms RequestLock flags=0x2
+1796106678415 +10755.916ms GetSelection index=4294967295 count=1
+1796106678416 +10757.000ms OnTextChange_notify range=1..2 new_end=1
+1796106678422 +10763.147ms app_wm_char code=0x8
+1796106678424 +10764.362ms GetStatus 
+1796106678425 +10765.404ms RequestLock flags=0x6
+1796106678426 +10766.330ms GetTextExt range=1..1 doc=1..1

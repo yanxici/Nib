@@ -1,0 +1,20 @@
+{
+  "mode": "scroll",
+  "file_bytes": 104857600,
+  "launch_to_exit_ms": 8369.973,
+  "process_to_first_frame_ms": 325.404,
+  "document_open_ms": 9.662,
+  "open_to_first_frame_ms": 43.33,
+  "render_p50_ms": 8.874,
+  "render_p95_ms": 11.188,
+  "frame_p95_ms": 22.079,
+  "key_p95_ms": 0.0,
+  "private_first_frame_mb": 22.42,
+  "private_idle_mb": 22.42,
+  "external_peak_private_mb": 45.89,
+  "external_peak_ws_mb": 181.75,
+  "tsf": "mode=Document;total=819201;rows=64;line_fetches=8787;scale=1.50;renderer=Direct2D-dc;tsf=off;set_text_calls=0;tsf_window_resets=0;composition_starts=0;composition_updates=0;tsf_calls=0;syntax=Plain Text;syntax_parse_ms=0.000;syntax_spans=0;syntax_reuse_tree=false;syntax_requests=0;syntax_text_copies=0;tsf_error=none",
+  "exe_bytes": 11430400,
+  "snapshot": "D:\\Nib\\target\\m1-100mb\\m1-100mb-light.png",
+  "snapshot_exists": true
+}

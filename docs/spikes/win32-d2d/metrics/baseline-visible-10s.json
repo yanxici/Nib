@@ -1,0 +1,384 @@
+{
+  "generated_at": "2026-11-30T23:40:49.4589773+08:00",
+  "executable": {
+    "path": "D:\\Nib\\spikes\\nib-spike-win32-d2d\\target\\release\\nib-spike-win32-d2d.exe",
+    "bytes": 427008
+  },
+  "modes": {
+    "baseline-d2d-software": {
+      "cold_start": {
+        "runs": [
+          1020.0,
+          912.0,
+          868.0
+        ],
+        "p50_ms": 912.0,
+        "p95_ms": 1020.0
+      },
+      "idle_rss": [
+        {
+          "working_set_mb": 90.5,
+          "private_mb": 60.1
+        },
+        {
+          "working_set_mb": 90.8,
+          "private_mb": 60.1
+        },
+        {
+          "working_set_mb": 91.5,
+          "private_mb": 60.2
+        }
+      ],
+      "last_phases": [
+        {
+          "name": "window_created",
+          "ms": 85.328
+        },
+        {
+          "name": "d2d_factory",
+          "ms": 85.408
+        },
+        {
+          "name": "d2d_target",
+          "ms": 169.128
+        },
+        {
+          "name": "first_frame",
+          "ms": 735.225
+        }
+      ],
+      "last_memory": [
+        {
+          "name": "window_created",
+          "private_mb": 9.81,
+          "ws_mb": 22.88
+        },
+        {
+          "name": "d2d_factory",
+          "private_mb": 9.81,
+          "ws_mb": 22.93
+        },
+        {
+          "name": "d2d_target",
+          "private_mb": 18.87,
+          "ws_mb": 28.1
+        },
+        {
+          "name": "first_frame",
+          "private_mb": 60.0,
+          "ws_mb": 88.96
+        },
+        {
+          "name": "window_shown",
+          "private_mb": 60.0,
+          "ws_mb": 88.96
+        },
+        {
+          "name": "idle",
+          "private_mb": 60.1,
+          "ws_mb": 90.67
+        }
+      ]
+    },
+    "baseline-d2d": {
+      "cold_start": {
+        "runs": [
+          1101.0,
+          946.0,
+          1010.0
+        ],
+        "p50_ms": 1010.0,
+        "p95_ms": 1101.0
+      },
+      "idle_rss": [
+        {
+          "working_set_mb": 105.0,
+          "private_mb": 85.1
+        },
+        {
+          "working_set_mb": 104.7,
+          "private_mb": 85.1
+        },
+        {
+          "working_set_mb": 105.2,
+          "private_mb": 85.5
+        }
+      ],
+      "last_phases": [
+        {
+          "name": "window_created",
+          "ms": 100.689
+        },
+        {
+          "name": "d2d_factory",
+          "ms": 100.767
+        },
+        {
+          "name": "d2d_target",
+          "ms": 261.559
+        },
+        {
+          "name": "first_frame",
+          "ms": 880.315
+        }
+      ],
+      "last_memory": [
+        {
+          "name": "window_created",
+          "private_mb": 9.81,
+          "ws_mb": 22.88
+        },
+        {
+          "name": "d2d_factory",
+          "private_mb": 9.81,
+          "ws_mb": 22.93
+        },
+        {
+          "name": "d2d_target",
+          "private_mb": 52.11,
+          "ws_mb": 49.85
+        },
+        {
+          "name": "first_frame",
+          "private_mb": 84.96,
+          "ws_mb": 103.05
+        },
+        {
+          "name": "window_shown",
+          "private_mb": 84.96,
+          "ws_mb": 103.05
+        },
+        {
+          "name": "idle",
+          "private_mb": 85.08,
+          "ws_mb": 104.88
+        }
+      ]
+    },
+    "baseline-win32": {
+      "cold_start": {
+        "runs": [
+          892.0,
+          1078.0,
+          1056.0
+        ],
+        "p50_ms": 1056.0,
+        "p95_ms": 1078.0
+      },
+      "idle_rss": [
+        {
+          "working_set_mb": 70.4,
+          "private_mb": 42.9
+        },
+        {
+          "working_set_mb": 70.4,
+          "private_mb": 43.8
+        },
+        {
+          "working_set_mb": 70.4,
+          "private_mb": 43.0
+        }
+      ],
+      "last_phases": [
+        {
+          "name": "window_created",
+          "ms": 141.937
+        },
+        {
+          "name": "first_frame",
+          "ms": 865.335
+        }
+      ],
+      "last_memory": [
+        {
+          "name": "window_created",
+          "private_mb": 9.82,
+          "ws_mb": 22.89
+        },
+        {
+          "name": "first_frame",
+          "private_mb": 43.57,
+          "ws_mb": 69.36
+        },
+        {
+          "name": "window_shown",
+          "private_mb": 43.57,
+          "ws_mb": 69.36
+        },
+        {
+          "name": "idle",
+          "private_mb": 43.66,
+          "ws_mb": 70.81
+        }
+      ]
+    },
+    "baseline-dwrite": {
+      "cold_start": {
+        "runs": [
+          1146.0,
+          978.0,
+          1008.0
+        ],
+        "p50_ms": 1008.0,
+        "p95_ms": 1146.0
+      },
+      "idle_rss": [
+        {
+          "working_set_mb": 110.3,
+          "private_mb": 89.3
+        },
+        {
+          "working_set_mb": 109.9,
+          "private_mb": 89.4
+        },
+        {
+          "working_set_mb": 109.8,
+          "private_mb": 88.9
+        }
+      ],
+      "last_phases": [
+        {
+          "name": "window_created",
+          "ms": 102.201
+        },
+        {
+          "name": "d2d_factory",
+          "ms": 102.278
+        },
+        {
+          "name": "d2d_target",
+          "ms": 279.433
+        },
+        {
+          "name": "dwrite_text_format",
+          "ms": 281.575
+        },
+        {
+          "name": "first_frame",
+          "ms": 867.772
+        }
+      ],
+      "last_memory": [
+        {
+          "name": "window_created",
+          "private_mb": 9.82,
+          "ws_mb": 22.88
+        },
+        {
+          "name": "d2d_factory",
+          "private_mb": 9.82,
+          "ws_mb": 22.93
+        },
+        {
+          "name": "d2d_target",
+          "private_mb": 52.13,
+          "ws_mb": 49.85
+        },
+        {
+          "name": "dwrite_text_format",
+          "private_mb": 52.21,
+          "ws_mb": 50.53
+        },
+        {
+          "name": "first_frame",
+          "private_mb": 89.34,
+          "ws_mb": 108.97
+        },
+        {
+          "name": "window_shown",
+          "private_mb": 89.34,
+          "ws_mb": 108.97
+        },
+        {
+          "name": "idle",
+          "private_mb": 89.45,
+          "ws_mb": 110.41
+        }
+      ]
+    },
+    "baseline-dwrite-software": {
+      "cold_start": {
+        "runs": [
+          1272.0,
+          1291.0,
+          897.0
+        ],
+        "p50_ms": 1272.0,
+        "p95_ms": 1291.0
+      },
+      "idle_rss": [
+        {
+          "working_set_mb": 93.1,
+          "private_mb": 61.2
+        },
+        {
+          "working_set_mb": 92.5,
+          "private_mb": 61.3
+        },
+        {
+          "working_set_mb": 92.8,
+          "private_mb": 61.4
+        }
+      ],
+      "last_phases": [
+        {
+          "name": "window_created",
+          "ms": 101.397
+        },
+        {
+          "name": "d2d_factory",
+          "ms": 101.498
+        },
+        {
+          "name": "d2d_target",
+          "ms": 199.515
+        },
+        {
+          "name": "dwrite_text_format",
+          "ms": 201.681
+        },
+        {
+          "name": "first_frame",
+          "ms": 757.375
+        }
+      ],
+      "last_memory": [
+        {
+          "name": "window_created",
+          "private_mb": 9.82,
+          "ws_mb": 22.89
+        },
+        {
+          "name": "d2d_factory",
+          "private_mb": 9.82,
+          "ws_mb": 22.94
+        },
+        {
+          "name": "d2d_target",
+          "private_mb": 18.87,
+          "ws_mb": 28.11
+        },
+        {
+          "name": "dwrite_text_format",
+          "private_mb": 18.97,
+          "ws_mb": 28.82
+        },
+        {
+          "name": "first_frame",
+          "private_mb": 60.96,
+          "ws_mb": 90.76
+        },
+        {
+          "name": "window_shown",
+          "private_mb": 60.96,
+          "ws_mb": 90.76
+        },
+        {
+          "name": "idle",
+          "private_mb": 61.11,
+          "ws_mb": 92.63
+        }
+      ]
+    }
+  }
+}

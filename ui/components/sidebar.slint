@@ -1,0 +1,337 @@
+import { Theme } from "../tokens.slint";
+import { Hairline } from "hairline.slint";
+import { Icon, IconButton, Icons } from "icon.slint";
+
+component TreeRow inherits Rectangle {
+    in property <int> depth: 0;
+    in property <string> label: "";
+    in property <string> icon: Icons.file;
+    in property <bool> folder: false;
+    in property <bool> expanded: false;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: Theme.list-row-height;
+    width: 100%;
+    background: active ? Theme.select : (touch.has-hover ? Theme.hover : transparent);
+    accessible-role: button;
+    accessible-label: label;
+
+    HorizontalLayout {
+        x: Theme.space-2 + depth * Theme.space-3;
+        y: 0;
+        width: parent.width - self.x - Theme.space-2;
+        height: parent.height;
+        spacing: Theme.space-1;
+        alignment: start;
+        cross-axis-alignment: center;
+
+        Icon {
+            commands: root.folder ? (root.expanded ? Icons.chevron-down : Icons.chevron-right) : root.icon;
+            size: Theme.icon-size;
+            color: root.active ? Theme.ink : Theme.ink-3;
+        }
+
+        Text {
+            text: root.label;
+            color: root.active ? Theme.ink : Theme.ink-2;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-12;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component SectionLabel inherits Rectangle {
+    in property <string> label: "";
+    height: Theme.section-height;
+    width: 100%;
+    background: Theme.chrome;
+
+    Text {
+        x: Theme.space-3;
+        y: 0;
+        width: parent.width - 2 * Theme.space-3;
+        height: parent.height;
+        text: root.label;
+        color: Theme.ink-3;
+        font-family: Theme.font-sans;
+        font-size: Theme.text-10;
+        font-weight: Theme.weight-semibold;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component Sidebar inherits Rectangle {
+    in-out property <length> panel-width: Theme.sidebar-width;
+    in-out property <string> filter-text: "";
+    callback collapse-requested();
+    callback file-activated(string);
+
+    width: panel-width;
+    background: Theme.panel;
+    clip: true;
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: Theme.panel-header-height;
+        background: Theme.panel;
+
+        Text {
+            x: Theme.space-3;
+            y: 0;
+            height: parent.height;
+            text: "资源管理器";
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-10;
+            font-weight: Theme.weight-semibold;
+            vertical-alignment: center;
+        }
+
+        HorizontalLayout {
+            x: parent.width - 3 * Theme.button-sm - Theme.space-2;
+            y: (parent.height - Theme.button-sm) / 2;
+            width: 3 * Theme.button-sm;
+            height: Theme.button-sm;
+            spacing: 0;
+            alignment: end;
+            cross-axis-alignment: center;
+
+            IconButton {
+                icon: Icons.plus;
+                button-size: Theme.button-sm;
+                icon-size: Theme.icon-size;
+                label: "新建文件";
+            }
+            IconButton {
+                icon: Icons.refresh;
+                button-size: Theme.button-sm;
+                icon-size: Theme.icon-size;
+                label: "刷新";
+            }
+            IconButton {
+                icon: Icons.panel-left;
+                button-size: Theme.button-sm;
+                icon-size: Theme.icon-size;
+                label: "折叠侧栏";
+                clicked => {
+                    root.collapse-requested();
+                }
+            }
+        }
+    }
+
+    Rectangle {
+        x: Theme.space-2;
+        y: Theme.panel-header-height + Theme.space-1;
+        width: parent.width - 2 * Theme.space-2;
+        height: Theme.button-md;
+        border-radius: Theme.radius-md;
+        border-width: Theme.hairline;
+        border-color: Theme.edge-soft;
+        background: Theme.app;
+
+        Icon {
+            x: Theme.space-2;
+            y: (parent.height - self.height) / 2;
+            commands: Icons.search;
+            color: Theme.ink-3;
+        }
+
+        TextInput {
+            x: 2 * Theme.space-2 + Theme.icon-size;
+            y: 0;
+            width: parent.width - 3 * Theme.space-2 - Theme.icon-size;
+            height: parent.height;
+            text <=> root.filter-text;
+            single-line: true;
+            color: Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-12;
+            vertical-alignment: center;
+            selection-background-color: Theme.selection;
+            selection-foreground-color: Theme.ink;
+            text-cursor-width: Theme.hairline;
+        }
+
+        Text {
+            x: 2 * Theme.space-2 + Theme.icon-size;
+            y: 0;
+            width: parent.width - 3 * Theme.space-2 - Theme.icon-size;
+            height: parent.height;
+            text: "筛选文件…";
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-12;
+            vertical-alignment: center;
+            visible: root.filter-text == "";
+        }
+
+    }
+
+    VerticalLayout {
+        x: 0;
+        y: Theme.panel-header-height + Theme.space-1 + Theme.button-md + Theme.space-3;
+        width: parent.width;
+        spacing: 0;
+
+        TreeRow {
+            label: "Nib";
+            folder: true;
+            expanded: true;
+            depth: 0;
+        }
+        TreeRow {
+            label: "src";
+            folder: true;
+            expanded: true;
+            depth: 1;
+            clicked => {
+                root.file-activated("src");
+            }
+        }
+        TreeRow {
+            label: "main.rs";
+            icon: Icons.file-code;
+            depth: 2;
+            active: true;
+            clicked => {
+                root.file-activated("main.rs");
+            }
+        }
+        TreeRow {
+            label: "lib.rs";
+            icon: Icons.file-code;
+            depth: 2;
+            clicked => {
+                root.file-activated("lib.rs");
+            }
+        }
+        TreeRow {
+            label: "ui";
+            folder: true;
+            expanded: true;
+            depth: 1;
+        }
+        TreeRow {
+            label: "tokens.slint";
+            icon: Icons.file-code;
+            depth: 2;
+            clicked => {
+                root.file-activated("tokens.slint");
+            }
+        }
+        TreeRow {
+            label: "docs";
+            folder: true;
+            depth: 1;
+        }
+        TreeRow {
+            label: "m0-spike.md";
+            icon: Icons.file-text;
+            depth: 2;
+            clicked => {
+                root.file-activated("m0-spike.md");
+            }
+        }
+        TreeRow {
+            label: "Cargo.toml";
+            icon: Icons.file-text;
+            depth: 1;
+            clicked => {
+                root.file-activated("Cargo.toml");
+            }
+        }
+        TreeRow {
+            label: "README.md";
+            icon: Icons.file-text;
+            depth: 1;
+            clicked => {
+                root.file-activated("README.md");
+            }
+        }
+
+        SectionLabel {
+            label: "最近文件";
+        }
+        TreeRow {
+            label: "main.rs";
+            icon: Icons.file-code;
+            depth: 0;
+            clicked => {
+                root.file-activated("main.rs");
+            }
+        }
+        TreeRow {
+            label: "m0-spike.md";
+            icon: Icons.file-text;
+            depth: 0;
+            clicked => {
+                root.file-activated("m0-spike.md");
+            }
+        }
+        TreeRow {
+            label: "tokens.slint";
+            icon: Icons.file-code;
+            depth: 0;
+            clicked => {
+                root.file-activated("tokens.slint");
+            }
+        }
+    }
+
+    Hairline {
+        x: parent.width - Theme.hairline;
+        width: Theme.hairline;
+        height: parent.height;
+        vertical: true;
+    }
+
+    // The handle is 4px wide for hit comfort, but only the 1px line is visible.
+    Rectangle {
+        x: parent.width - Theme.space-1;
+        y: 0;
+        width: Theme.space-1;
+        height: parent.height;
+        background: transparent;
+
+        resize-touch := TouchArea {
+            mouse-cursor: ew-resize;
+            moved => {
+                if (root.dragging) {
+                    root.panel-width = Math.min(
+                        Theme.sidebar-max-width / 1px,
+                        Math.max(
+                            Theme.sidebar-min-width / 1px,
+                            root.drag-start-width / 1px - (self.mouse-x / 1px - self.pressed-x / 1px)
+                        )
+                    ) * 1px;
+                }
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    root.drag-start-width = root.panel-width;
+                    root.dragging = true;
+                } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                    root.dragging = false;
+                }
+            }
+        }
+    }
+
+    property <bool> dragging: false;
+    property <length> drag-start-width: Theme.sidebar-width;
+}
+

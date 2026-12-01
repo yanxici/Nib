@@ -1,0 +1,192 @@
+{
+  "generated_at": "2026-12-01T11:27:42.7225902+08:00",
+  "runs": 20,
+  "cold_start_p50_ms": 314.177,
+  "cold_start_p95_ms": 418.947,
+  "cold_start_min_ms": 279.94,
+  "cold_start_max_ms": 498.054,
+  "internal_total_p50_ms": 314.056,
+  "internal_total_p95_ms": 419.008,
+  "rows": [
+    {
+      "run": 0,
+      "pre_main_ms": 111.787,
+      "startup_ms": 178.315,
+      "internal_total_ms": 290.102,
+      "cold_start_ms": 290.231,
+      "private_mb": 18.32,
+      "ws_mb": 48.35
+    },
+    {
+      "run": 1,
+      "pre_main_ms": 114.974,
+      "startup_ms": 199.082,
+      "internal_total_ms": 314.056,
+      "cold_start_ms": 324.375,
+      "private_mb": 18.09,
+      "ws_mb": 48.18
+    },
+    {
+      "run": 2,
+      "pre_main_ms": 230.014,
+      "startup_ms": 266.448,
+      "internal_total_ms": 496.462,
+      "cold_start_ms": 498.054,
+      "private_mb": 18.08,
+      "ws_mb": 48.2
+    },
+    {
+      "run": 3,
+      "pre_main_ms": 120.37,
+      "startup_ms": 195.512,
+      "internal_total_ms": 315.882,
+      "cold_start_ms": 315.807,
+      "private_mb": 18.28,
+      "ws_mb": 48.16
+    },
+    {
+      "run": 4,
+      "pre_main_ms": 143.745,
+      "startup_ms": 202.571,
+      "internal_total_ms": 346.316,
+      "cold_start_ms": 347.304,
+      "private_mb": 18.09,
+      "ws_mb": 48.36
+    },
+    {
+      "run": 5,
+      "pre_main_ms": 138.917,
+      "startup_ms": 229.049,
+      "internal_total_ms": 367.966,
+      "cold_start_ms": 368.036,
+      "private_mb": 18.29,
+      "ws_mb": 48.35
+    },
+    {
+      "run": 6,
+      "pre_main_ms": 117.02,
+      "startup_ms": 187.34,
+      "internal_total_ms": 304.36,
+      "cold_start_ms": 304.002,
+      "private_mb": 18.43,
+      "ws_mb": 48.5
+    },
+    {
+      "run": 7,
+      "pre_main_ms": 110.143,
+      "startup_ms": 174.2,
+      "internal_total_ms": 284.343,
+      "cold_start_ms": 284.138,
+      "private_mb": 18.46,
+      "ws_mb": 48.46
+    },
+    {
+      "run": 8,
+      "pre_main_ms": 163.781,
+      "startup_ms": 209.691,
+      "internal_total_ms": 373.472,
+      "cold_start_ms": 373.361,
+      "private_mb": 18.21,
+      "ws_mb": 48.26
+    },
+    {
+      "run": 9,
+      "pre_main_ms": 109.764,
+      "startup_ms": 180.131,
+      "internal_total_ms": 289.895,
+      "cold_start_ms": 289.904,
+      "private_mb": 18.23,
+      "ws_mb": 48.44
+    },
+    {
+      "run": 10,
+      "pre_main_ms": 87.645,
+      "startup_ms": 177.768,
+      "internal_total_ms": 265.413,
+      "cold_start_ms": 279.94,
+      "private_mb": 18.15,
+      "ws_mb": 48.28
+    },
+    {
+      "run": 11,
+      "pre_main_ms": 145.967,
+      "startup_ms": 205.226,
+      "internal_total_ms": 351.193,
+      "cold_start_ms": 352.651,
+      "private_mb": 18.21,
+      "ws_mb": 48.23
+    },
+    {
+      "run": 12,
+      "pre_main_ms": 134.964,
+      "startup_ms": 179.275,
+      "internal_total_ms": 314.239,
+      "cold_start_ms": 314.177,
+      "private_mb": 18.39,
+      "ws_mb": 48.46
+    },
+    {
+      "run": 13,
+      "pre_main_ms": 182.458,
+      "startup_ms": 236.55,
+      "internal_total_ms": 419.008,
+      "cold_start_ms": 418.947,
+      "private_mb": 18.35,
+      "ws_mb": 48.51
+    },
+    {
+      "run": 14,
+      "pre_main_ms": 116.229,
+      "startup_ms": 194.302,
+      "internal_total_ms": 310.531,
+      "cold_start_ms": 310.47,
+      "private_mb": 17.99,
+      "ws_mb": 48.18
+    },
+    {
+      "run": 15,
+      "pre_main_ms": 103.209,
+      "startup_ms": 196.643,
+      "internal_total_ms": 299.852,
+      "cold_start_ms": 307.132,
+      "private_mb": 18.27,
+      "ws_mb": 48.25
+    },
+    {
+      "run": 16,
+      "pre_main_ms": 106.943,
+      "startup_ms": 197.752,
+      "internal_total_ms": 304.695,
+      "cold_start_ms": 305.021,
+      "private_mb": 18.34,
+      "ws_mb": 48.36
+    },
+    {
+      "run": 17,
+      "pre_main_ms": 115.339,
+      "startup_ms": 188.473,
+      "internal_total_ms": 303.812,
+      "cold_start_ms": 303.244,
+      "private_mb": 18.27,
+      "ws_mb": 48.32
+    },
+    {
+      "run": 18,
+      "pre_main_ms": 114.478,
+      "startup_ms": 216.315,
+      "internal_total_ms": 330.793,
+      "cold_start_ms": 334.875,
+      "private_mb": 18.09,
+      "ws_mb": 48.36
+    },
+    {
+      "run": 19,
+      "pre_main_ms": 100.171,
+      "startup_ms": 180.564,
+      "internal_total_ms": 280.735,
+      "cold_start_ms": 280.685,
+      "private_mb": 18.24,
+      "ws_mb": 48.39
+    }
+  ]
+}

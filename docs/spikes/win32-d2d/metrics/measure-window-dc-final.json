@@ -1,0 +1,192 @@
+{
+  "generated_at": "2026-11-30T23:54:41.6506646+08:00",
+  "extra_args": [],
+  "executable": {
+    "path": "D:\\Nib\\spikes\\nib-spike-win32-d2d\\target\\release\\nib-spike-win32-d2d.exe",
+    "bytes": 431616,
+    "mib": 0.412
+  },
+  "scale_factor": 1.5,
+  "cold_start": {
+    "runs": [
+      363.0,
+      373.0,
+      355.0,
+      397.0,
+      392.0,
+      415.0,
+      393.0,
+      385.0,
+      389.0,
+      469.0
+    ],
+    "p50_ms": 389.0,
+    "p95_ms": 469.0
+  },
+  "ime_cold_start": {
+    "runs": [
+      943.0,
+      1045.0,
+      1080.0,
+      992.0,
+      927.0,
+      943.0,
+      840.0,
+      775.0,
+      781.0,
+      888.0
+    ],
+    "p50_ms": 927.0,
+    "p95_ms": 1080.0
+  },
+  "idle_rss": [
+    {
+      "working_set_mb": 92.4,
+      "private_mb": 51.1
+    },
+    {
+      "working_set_mb": 92.5,
+      "private_mb": 51.5
+    },
+    {
+      "working_set_mb": 93.5,
+      "private_mb": 51.6
+    }
+  ],
+  "ime_idle_rss": [
+    {
+      "working_set_mb": 90.5,
+      "private_mb": 49.2
+    },
+    {
+      "working_set_mb": 90.7,
+      "private_mb": 49.3
+    },
+    {
+      "working_set_mb": 91.0,
+      "private_mb": 49.3
+    }
+  ],
+  "scroll": {
+    "first_frame_unix_ms": 1796054051552,
+    "startup_ms": 368.917,
+    "frames": 561,
+    "p50_ms": 15.955,
+    "p95_ms": 19.469,
+    "p99_ms": 21.457,
+    "max_ms": 23.515,
+    "render_p50_ms": 10.834,
+    "render_p95_ms": 15.401,
+    "flush_p50_ms": 2.985,
+    "flush_p95_ms": 4.465,
+    "blit_p50_ms": 0.0,
+    "blit_p95_ms": 0.0,
+    "inputs": 0,
+    "key_p50_ms": 0.0,
+    "key_p95_ms": 0.0,
+    "key_max_ms": 0.0,
+    "private_mb": 55.27,
+    "ws_mb": 96.97,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.21,
+        "ws_mb": 27.74
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 18.6,
+        "ws_mb": 43.62
+      },
+      {
+        "name": "idle",
+        "private_mb": 55.27,
+        "ws_mb": 96.97
+      }
+    ],
+    "extra": "mode=Virtual;total=1000000;rows=64;line_fetches=37376;scale=1.50;renderer=Direct2D-dc;tsf=off;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=0;tsf_error=none",
+    "cold_start_ms": 562
+  },
+  "virtual_idle": {
+    "first_frame_unix_ms": 1796054062512,
+    "startup_ms": 266.397,
+    "frames": 0,
+    "p50_ms": 0.0,
+    "p95_ms": 0.0,
+    "p99_ms": 0.0,
+    "max_ms": 0.0,
+    "render_p50_ms": 41.969,
+    "render_p95_ms": 41.969,
+    "flush_p50_ms": 3.867,
+    "flush_p95_ms": 3.867,
+    "blit_p50_ms": 0.0,
+    "blit_p95_ms": 0.0,
+    "inputs": 0,
+    "key_p50_ms": 0.0,
+    "key_p95_ms": 0.0,
+    "key_max_ms": 0.0,
+    "private_mb": 52.57,
+    "ws_mb": 93.8,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.24,
+        "ws_mb": 27.76
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 18.66,
+        "ws_mb": 43.75
+      },
+      {
+        "name": "idle",
+        "private_mb": 52.57,
+        "ws_mb": 93.8
+      }
+    ],
+    "extra": "mode=Virtual;total=1000000;rows=64;line_fetches=128;scale=1.50;renderer=Direct2D-dc;tsf=off;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=0;tsf_error=none",
+    "cold_start_ms": 409
+  },
+  "keys": {
+    "first_frame_unix_ms": 1796054065267,
+    "startup_ms": 243.212,
+    "frames": 44,
+    "p50_ms": 87.703,
+    "p95_ms": 99.464,
+    "p99_ms": 416.008,
+    "max_ms": 416.008,
+    "render_p50_ms": 6.814,
+    "render_p95_ms": 9.293,
+    "flush_p50_ms": 2.415,
+    "flush_p95_ms": 3.384,
+    "blit_p50_ms": 0.0,
+    "blit_p95_ms": 0.0,
+    "inputs": 44,
+    "key_p50_ms": 6.926,
+    "key_p95_ms": 9.114,
+    "key_max_ms": 14.576,
+    "private_mb": 52.27,
+    "ws_mb": 95.23,
+    "memory": [
+      {
+        "name": "render_target",
+        "private_mb": 11.23,
+        "ws_mb": 27.76
+      },
+      {
+        "name": "first_frame",
+        "private_mb": 17.51,
+        "ws_mb": 43.08
+      },
+      {
+        "name": "idle",
+        "private_mb": 52.27,
+        "ws_mb": 95.23
+      }
+    ],
+    "extra": "mode=Document;total=10;rows=64;line_fetches=0;scale=1.50;renderer=Direct2D-dc;tsf=off;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=0;tsf_error=none"
+  },
+  "key_sent": 44,
+  "key_send_ok": 44,
+  "key_test_error": null
+}

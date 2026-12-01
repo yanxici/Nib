@@ -1,0 +1,1 @@
+[{"name":"window_created","ms":1417.146},{"name":"softbuffer_context","ms":2302.720},{"name":"softbuffer_surface","ms":2307.794},{"name":"fonts_ready","ms":2328.884},{"name":"buffer_acquired","ms":2541.265},{"name":"rasterized","ms":2549.214},{"name":"presented","ms":2551.835}]

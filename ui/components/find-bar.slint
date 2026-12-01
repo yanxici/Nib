@@ -1,0 +1,125 @@
+import { Theme } from "../tokens.slint";
+import { Icon, IconButton, Icons } from "icon.slint";
+
+export component FindBar inherits Rectangle {
+    in-out property <string> query: "";
+    in property <string> match-count: "0/0";
+    callback close-requested();
+    callback previous-requested();
+    callback next-requested();
+
+    property <length> actions-width: 3 * Theme.button-sm;
+    property <length> count-width: Theme.space-6 + Theme.space-4;
+    property <length> field-width:
+        Theme.findbar-width - 2 * Theme.space-2 - actions-width - count-width - Theme.space-1;
+
+    width: Theme.findbar-width;
+    height: Theme.findbar-height;
+    border-radius: Theme.radius-lg;
+    border-width: Theme.hairline;
+    border-color: Theme.edge;
+    background: Theme.raised;
+    drop-shadow-color: Theme.shadow-pop-color;
+    drop-shadow-blur: Theme.shadow-pop-blur;
+    drop-shadow-offset-y: Theme.shadow-pop-offset-y;
+    drop-shadow-spread: Theme.shadow-pop-spread;
+
+    Rectangle {
+        x: Theme.space-2;
+        y: Theme.space-2;
+        width: field-width;
+        height: Theme.button-md;
+        border-radius: Theme.radius-md;
+        border-width: Theme.hairline;
+        border-color: Theme.edge-soft;
+        background: Theme.app;
+
+        Icon {
+            x: Theme.space-2;
+            y: (parent.height - self.height) / 2;
+            commands: Icons.search;
+            color: Theme.ink-3;
+        }
+
+        TextInput {
+            x: 2 * Theme.space-2 + Theme.icon-size;
+            y: 0;
+            width: parent.width - 3 * Theme.space-2 - Theme.icon-size;
+            height: parent.height;
+            text <=> root.query;
+            single-line: true;
+            color: Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-12;
+            vertical-alignment: center;
+            selection-background-color: Theme.selection;
+            selection-foreground-color: Theme.ink;
+            text-cursor-width: Theme.hairline;
+        }
+
+        Text {
+            x: 2 * Theme.space-2 + Theme.icon-size;
+            y: 0;
+            width: parent.width - 3 * Theme.space-2 - Theme.icon-size;
+            height: parent.height;
+            text: "查找";
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-12;
+            vertical-alignment: center;
+            visible: root.query == "";
+        }
+    }
+
+    Text {
+        x: root.width - Theme.space-2 - actions-width - count-width;
+        y: 0;
+        width: count-width;
+        height: parent.height;
+        text: root.match-count;
+        color: Theme.ink-3;
+        font-family: Theme.font-mono;
+        font-size: Theme.text-10;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+
+    HorizontalLayout {
+        x: root.width - Theme.space-2 - actions-width;
+        y: (root.height - Theme.button-sm) / 2;
+        width: actions-width;
+        height: Theme.button-sm;
+        spacing: 0;
+        alignment: end;
+        cross-axis-alignment: center;
+
+        IconButton {
+            icon: Icons.arrow-up;
+            button-size: Theme.button-sm;
+            icon-size: Theme.icon-size;
+            label: "上一个";
+            clicked => {
+                root.previous-requested();
+            }
+        }
+        IconButton {
+            icon: Icons.arrow-down;
+            button-size: Theme.button-sm;
+            icon-size: Theme.icon-size;
+            label: "下一个";
+            clicked => {
+                root.next-requested();
+            }
+        }
+        IconButton {
+            icon: Icons.close;
+            button-size: Theme.button-sm;
+            icon-size: Theme.icon-size;
+            label: "关闭查找";
+            clicked => {
+                root.close-requested();
+            }
+        }
+    }
+}
+

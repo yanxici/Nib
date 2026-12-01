@@ -1,0 +1,101 @@
+{
+  "generated_at": "2026-11-30T22:52:41.7800997+08:00",
+  "extra_args": [
+    "--render=software"
+  ],
+  "executable": {
+    "path": "D:\\Nib\\spikes\\nib-spike-win32-d2d\\target\\release\\nib-spike-win32-d2d.exe",
+    "bytes": 414208,
+    "mib": 0.395
+  },
+  "scale_factor": 1.5,
+  "cold_start": {
+    "runs": [
+      1141.0,
+      963.0,
+      961.0,
+      1018.0,
+      966.0,
+      926.0,
+      947.0,
+      947.0,
+      1022.0,
+      1008.0
+    ],
+    "p50_ms": 963.0,
+    "p95_ms": 1141.0
+  },
+  "ime_cold_start": {
+    "runs": [],
+    "p50_ms": 0,
+    "p95_ms": 0
+  },
+  "idle_rss": [
+    {
+      "working_set_mb": 99.9,
+      "private_mb": 66.7
+    },
+    {
+      "working_set_mb": 100.3,
+      "private_mb": 66.7
+    },
+    {
+      "working_set_mb": 100.6,
+      "private_mb": 67.1
+    }
+  ],
+  "ime_idle_rss": [],
+  "scroll": {
+    "first_frame_unix_ms": 1796050332365,
+    "startup_ms": 960.76,
+    "frames": 471,
+    "p50_ms": 16.713,
+    "p95_ms": 23.705,
+    "p99_ms": 46.343,
+    "max_ms": 51.963,
+    "render_p50_ms": 7.111,
+    "render_p95_ms": 8.292,
+    "inputs": 0,
+    "key_p50_ms": 0.0,
+    "key_p95_ms": 0.0,
+    "key_max_ms": 0.0,
+    "extra": "mode=Virtual;total=1000000;rows=64;line_fetches=32128;scale=1.50;renderer=Direct2D;tsf=off;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=0;tsf_error=none",
+    "cold_start_ms": 1155
+  },
+  "virtual_idle": {
+    "first_frame_unix_ms": 1796050343158,
+    "startup_ms": 787.378,
+    "frames": 0,
+    "p50_ms": 0.0,
+    "p95_ms": 0.0,
+    "p99_ms": 0.0,
+    "max_ms": 0.0,
+    "render_p50_ms": 24.719,
+    "render_p95_ms": 24.719,
+    "inputs": 0,
+    "key_p50_ms": 0.0,
+    "key_p95_ms": 0.0,
+    "key_max_ms": 0.0,
+    "extra": "mode=Virtual;total=1000000;rows=64;line_fetches=64;scale=1.50;renderer=Direct2D;tsf=off;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=0;tsf_error=none",
+    "cold_start_ms": 926
+  },
+  "keys": {
+    "first_frame_unix_ms": 1796050345827,
+    "startup_ms": 758.344,
+    "frames": 38,
+    "p50_ms": 92.917,
+    "p95_ms": 103.757,
+    "p99_ms": 106.334,
+    "max_ms": 106.334,
+    "render_p50_ms": 6.004,
+    "render_p95_ms": 8.313,
+    "inputs": 44,
+    "key_p50_ms": 6.42,
+    "key_p95_ms": 8.591,
+    "key_max_ms": 10.724,
+    "extra": "mode=Document;total=10;rows=64;line_fetches=0;scale=1.50;renderer=Direct2D;tsf=off;set_text_calls=0;composition_starts=0;composition_updates=0;tsf_calls=0;tsf_error=none"
+  },
+  "key_sent": 44,
+  "key_send_ok": 44,
+  "key_test_error": null
+}

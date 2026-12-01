@@ -1,0 +1,182 @@
+    Finished `release` profile [optimized] target(s) in 1.30s
+Inno Setup 6 Command-Line Compiler
+Copyright (C) 1997-2026 Jordan Russell. All rights reserved.
+Portions Copyright (C) 2000-2026 Martijn Laan. All rights reserved.
+Portions Copyright (C) 2001-2004 Alex Yackimoff. All rights reserved.
+https://www.innosetup.com
+
+Compiler engine version: Inno Setup 6.7.3
+Non-commercial use only
+
+Preprocessing
+   Reading file: C:\Users\yuzhu22\AppData\Local\Programs\Inno Setup 6\ISPPBuiltins.iss
+Parsing [Setup] section, line 7
+Parsing [Setup] section, line 8
+Parsing [Setup] section, line 9
+Parsing [Setup] section, line 10
+Parsing [Setup] section, line 11
+Parsing [Setup] section, line 12
+Parsing [Setup] section, line 13
+Parsing [Setup] section, line 14
+Parsing [Setup] section, line 15
+Parsing [Setup] section, line 16
+Parsing [Setup] section, line 17
+Parsing [Setup] section, line 18
+Parsing [Setup] section, line 19
+Parsing [Setup] section, line 20
+Parsing [Setup] section, line 21
+Parsing [Setup] section, line 22
+Parsing [Setup] section, line 23
+Parsing [Setup] section, line 24
+Parsing [Setup] section, line 25
+Reading file (WizardImageFile)
+Reading file (WizardSmallImageFile)
+Preparing Setup program executable
+   Verification successful
+   Updating icons (Setup.e32)
+   Updating version info (Setup.e32)
+Determining language code pages
+Parsing [Languages] section, line 28
+   Reading file: C:\Users\yuzhu22\AppData\Local\Programs\Inno Setup 6\Default.isl
+   Messages in script file
+Reading default messages from Default.isl
+Parsing [Languages] section, line 28
+   Reading file: C:\Users\yuzhu22\AppData\Local\Programs\Inno Setup 6\Default.isl
+Parsing [LangOptions], [Messages], and [CustomMessages] sections
+   Messages in script file
+Reading [Code] section
+Parsing [Tasks] section, line 31
+Parsing [Icons] section, line 40
+Parsing [Icons] section, line 41
+Parsing [Run] section, line 44
+Parsing [Files] section, line 34
+Parsing [Files] section, line 35
+Parsing [Files] section, line 36
+Parsing [Files] section, line 37
+Deleting Nib-Setup-0.1.0.exe from output directory
+Creating setup files
+   Verification successful
+   Updating icons (Setup.exe)
+   Compressing: D:\Nib\packaging\..\target\release\nib-app.exe
+   Compressing: D:\Nib\packaging\..\README.md
+   Compressing: D:\Nib\packaging\..\LICENSE-MIT
+   Compressing: D:\Nib\packaging\..\LICENSE-APACHE
+   Compressing Setup program executable
+   Updating version info (Setup.exe)
+   Updating manifest (Setup.exe)
+
+
+Successful compile (4.313 sec). Resulting Setup program filename is:
+D:\Nib\dist\Nib-Setup-0.1.0.exe
+{
+    "generated_at":  "2026-12-01T12:10:55.1080924+08:00",
+    "version":  "0.1.0",
+    "exe":  {
+                "path":  "D:\\Nib\\target\\release\\nib-app.exe",
+                "bytes":  11383296,
+                "sha256":  "FD84B38DD0EDB4CDEB7321530D4A7F1A48B7ECBED643030C430B3868C5F6B3AD",
+                "signature":  "NotSigned"
+            },
+    "portable_zip":  {
+                         "path":  "D:\\Nib\\dist\\Nib-0.1.0-portable.zip",
+                         "bytes":  1846217,
+                         "sha256":  "68E2EBA894581E003F40A6099320E452B1541B0300C0CC2E99E6CF06342C0763",
+                         "signature":  "UnknownError"
+                     },
+    "installer":  {
+                      "path":  "D:\\Nib\\dist\\Nib-Setup-0.1.0.exe",
+                      "bytes":  3306627,
+                      "sha256":  "9BBE32AC6FCFAA181FE391C615742EB02D214876597DDB407F2834C1CD8B996C",
+                      "signature":  "NotSigned"
+                  },
+    "inno_setup":  "C:\\Users\\yuzhu22\\AppData\\Local\\Programs\\Inno Setup 6\\ISCC.exe",
+    "signing_interface":  {
+                              "sign_tool_env":  "NIB_SIGNTOOL",
+                              "certificate_sha1_env":  "NIB_CERT_SHA1",
+                              "pfx_path_env":  "NIB_PFX_PATH",
+                              "timestamp_url_env":  "NIB_TIMESTAMP_URL",
+                              "signed":  false
+                          },
+    "portable_smoke":  {
+                           "started_at":  "2026-12-01T12:10:44.6947823+08:00",
+                           "portable":  true,
+                           "settings_path":  "D:\\Nib\\dist\\Nib-0.1.0-portable\\NibData\\settings.toml",
+                           "settings_exists":  true,
+                           "settings":  "theme = \"dark\"\nfont_size = 15\nline_width = 120\nshortcut.new = \"Ctrl+N\"\nshortcut.open = \"Ctrl+O\"\nshortcut.save = \"Ctrl+S\"\nshortcut.save_as = \"Ctrl+Shift+S\"\nshortcut.find = \"Ctrl+F\"\nshortcut.replace = \"Ctrl+H\"\nshortcut.goto = \"Ctrl+G\"\nshortcut.command_palette = \"Ctrl+Alt+P\"\nshortcut.next_tab = \"Ctrl+Tab\"\nshortcut.previous_tab = \"Ctrl+Shift+Tab\"\nshortcut.close_tab = \"Ctrl+W\"\nshortcut.toggle_theme = \"Ctrl+Shift+D\"\nshortcut.settings = \"Ctrl+Comma\"\n",
+                           "palette_rebound":  true,
+                           "theme_dark":  true,
+                           "font_15":  true,
+                           "width_120":  true,
+                           "screenshots":  [
+                                               "editor-dark.png",
+                                               "palette-light.png",
+                                               "palette-rebound.png",
+                                               "settings-dark.png",
+                                               "settings-light.png",
+                                               "window.png"
+                                           ],
+                           "log_tail":  [
+                                            "1796098252179 +6719.782ms tsf_keydown eaten=false",
+                                            "1796098252181 +6721.860ms GetStatus ",
+                                            "1796098252182 +6723.263ms GetStatus ",
+                                            "1796098252184 +6724.534ms GetStatus ",
+                                            "1796098252185 +6725.566ms GetStatus ",
+                                            "1796098252185 +6726.362ms GetStatus ",
+                                            "1796098252186 +6727.241ms GetStatus ",
+                                            "1796098252187 +6728.003ms GetStatus ",
+                                            "1796098252188 +6728.688ms GetStatus ",
+                                            "1796098252189 +6729.847ms GetStatus ",
+                                            "1796098252190 +6731.011ms GetStatus ",
+                                            "1796098252191 +6732.188ms GetStatus ",
+                                            "1796098252192 +6733.302ms GetStatus ",
+                                            "1796098252202 +6743.418ms app_wm_char code=0x1B",
+                                            "1796098252207 +6747.773ms GetStatus ",
+                                            "1796098252208 +6748.596ms RequestLock flags=0x6",
+                                            "1796098252208 +6749.349ms GetTextExt range=0..0 origin=(532, 178)",
+                                            "1796098252209 +6750.016ms GetStatus ",
+                                            "1796098252210 +6750.614ms RequestLock flags=0x6",
+                                            "1796098252210 +6751.210ms GetTextExt range=0..0 origin=(532, 178)",
+                                            "1796098252211 +6751.820ms GetStatus ",
+                                            "1796098252212 +6752.459ms RequestLock flags=0x6",
+                                            "1796098252212 +6753.286ms GetTextExt range=0..0 origin=(532, 178)",
+                                            "1796098252239 +6779.503ms GetStatus ",
+                                            "1796098252240 +6780.759ms RequestLock flags=0x6",
+                                            "1796098252582 +7122.548ms app_keydown vk=0x7B",
+                                            "1796098252583 +7124.044ms tsf_keydown eaten=false",
+                                            "1796098252971 +7511.836ms app_keydown vk=0x11",
+                                            "1796098252973 +7513.416ms tsf_keydown eaten=false",
+                                            "1796098253003 +7543.977ms app_keydown vk=0x12",
+                                            "1796098253005 +7545.765ms tsf_keydown eaten=false",
+                                            "1796098253031 +7571.752ms app_keydown vk=0x50",
+                                            "1796098253485 +8026.066ms app_keydown vk=0x7B",
+                                            "1796098253487 +8027.612ms tsf_keydown eaten=false",
+                                            "1796098253906 +8446.906ms app_keydown vk=0x1B",
+                                            "1796098253908 +8448.720ms tsf_keydown eaten=false",
+                                            "1796098253910 +8450.564ms GetStatus ",
+                                            "1796098253911 +8451.681ms GetStatus ",
+                                            "1796098253912 +8453.073ms GetStatus ",
+                                            "1796098253913 +8454.165ms GetStatus ",
+                                            "1796098253914 +8455.162ms GetStatus ",
+                                            "1796098253916 +8456.509ms GetStatus ",
+                                            "1796098253917 +8457.831ms GetStatus ",
+                                            "1796098253918 +8459.107ms GetStatus ",
+                                            "1796098253920 +8460.607ms GetStatus ",
+                                            "1796098253921 +8461.747ms GetStatus ",
+                                            "1796098253922 +8462.997ms GetStatus ",
+                                            "1796098253923 +8464.331ms GetStatus ",
+                                            "1796098253934 +8474.704ms app_wm_char code=0x1B",
+                                            "1796098253937 +8477.932ms GetStatus ",
+                                            "1796098253938 +8478.934ms RequestLock flags=0x6",
+                                            "1796098253939 +8479.807ms GetTextExt range=0..0 origin=(532, 178)",
+                                            "1796098253940 +8480.619ms GetStatus ",
+                                            "1796098253941 +8481.741ms RequestLock flags=0x6",
+                                            "1796098253942 +8482.829ms GetTextExt range=0..0 origin=(532, 178)",
+                                            "1796098253943 +8483.987ms GetStatus ",
+                                            "1796098253944 +8485.042ms RequestLock flags=0x6",
+                                            "1796098253945 +8485.874ms GetTextExt range=0..0 origin=(532, 178)",
+                                            "1796098253967 +8508.206ms GetStatus ",
+                                            "1796098253969 +8509.527ms RequestLock flags=0x6"
+                                        ],
+                           "finished_at":  "2026-12-01T12:10:54.3562528+08:00"
+                       }
+}

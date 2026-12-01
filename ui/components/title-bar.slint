@@ -1,0 +1,133 @@
+import { Theme } from "../tokens.slint";
+import { Hairline } from "hairline.slint";
+import { Icon, IconButton, Icons } from "icon.slint";
+
+export component TitleBar inherits Rectangle {
+    in property <string> file-name: "";
+    in property <bool> maximized: false;
+
+    callback search-clicked();
+    callback settings-clicked();
+    callback minimize-clicked();
+    callback maximize-clicked();
+    callback close-clicked();
+
+    height: Theme.titlebar-height;
+    background: Theme.chrome;
+
+    WindowMoveArea {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    HorizontalLayout {
+        x: Theme.space-3;
+        y: 0;
+        width: parent.width - Theme.titlebar-actions-width - 2 * Theme.space-3 - Theme.space-2;
+        height: parent.height;
+        spacing: Theme.space-2;
+        alignment: start;
+        cross-axis-alignment: center;
+
+        Rectangle {
+            width: Theme.logo-size;
+            height: Theme.logo-size;
+            border-radius: Theme.radius-sm;
+            background: Theme.ink;
+
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                commands: Icons.pen;
+                color: Theme.app;
+                size: Theme.icon-size;
+            }
+        }
+
+        Text {
+            text: "Nib";
+            color: Theme.ink;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-13;
+            font-weight: Theme.weight-semibold;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            width: Theme.hairline;
+            height: Theme.space-3;
+            background: Theme.edge;
+        }
+
+        Text {
+            text: root.file-name;
+            color: Theme.ink-3;
+            font-family: Theme.font-sans;
+            font-size: Theme.text-12;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    HorizontalLayout {
+        x: parent.width - Theme.titlebar-actions-width - Theme.space-2;
+        y: Theme.space-1;
+        width: Theme.titlebar-actions-width;
+        height: parent.height - Theme.space-2;
+        spacing: Theme.space-1;
+        alignment: end;
+        cross-axis-alignment: center;
+
+        IconButton {
+            icon: Icons.search;
+            label: "查找";
+            clicked => {
+                root.search-clicked();
+            }
+        }
+        IconButton {
+            icon: Icons.settings;
+            label: "设置";
+            clicked => {
+                root.settings-clicked();
+            }
+        }
+        Rectangle {
+            width: Theme.hairline;
+            height: Theme.space-4;
+            background: Theme.edge;
+        }
+        IconButton {
+            icon: Icons.minimize;
+            label: "最小化";
+            clicked => {
+                root.minimize-clicked();
+            }
+        }
+        IconButton {
+            icon: root.maximized ? Icons.restore : Icons.maximize;
+            label: root.maximized ? "还原" : "最大化";
+            clicked => {
+                root.maximize-clicked();
+            }
+        }
+        IconButton {
+            icon: Icons.close;
+            label: "关闭";
+            hover-color: Theme.danger;
+            hover-icon-color: Theme.on-danger;
+            clicked => {
+                root.close-clicked();
+            }
+        }
+    }
+
+    Hairline {
+        y: parent.height - Theme.hairline;
+        width: parent.width;
+        height: Theme.hairline;
+    }
+}
+

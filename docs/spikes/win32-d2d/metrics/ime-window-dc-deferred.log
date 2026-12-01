@@ -1,0 +1,167 @@
+1796055003009 +0.497ms tsf_state_created Nib Win32 + Direct2D + TSF 探针：
+1796055003125 +117.052ms tsf_step CoCreateInstance
+1796055003129 +120.893ms tsf_step Activate
+1796055003132 +123.533ms ime_profile_activated ms-pinyin
+1796055003133 +124.532ms ime_profile_active langid=0x0804 profile=FA550B04-5AD7-411F-A5AC-CA038EC515D7
+1796055003133 +125.417ms tsf_step CreateDocumentMgr
+1796055003134 +126.261ms tsf_step CreateContext
+1796055003136 +127.630ms tsf_step CreateContext returned
+1796055003137 +128.920ms tsf_step Push
+1796055003138 +130.126ms AdviseSink ITextStoreACPSink accepted
+1796055003140 +131.505ms tsf_step SetFocus
+1796055003141 +132.832ms GetStatus 
+1796055003142 +134.158ms GetStatus 
+1796055003144 +135.710ms GetStatus 
+1796055003145 +137.201ms GetStatus 
+1796055003146 +138.223ms GetStatus 
+1796055003148 +139.501ms GetStatus 
+1796055003149 +140.660ms GetStatus 
+1796055003150 +141.552ms GetStatus 
+1796055003151 +142.557ms RequestLock flags=0x6
+1796055003152 +143.564ms GetSelection index=4294967295 count=1
+1796055003153 +144.458ms GetStatus 
+1796055003154 +145.482ms RequestLock flags=0x6
+1796055003154 +146.416ms GetText request=0..-1 len=30
+1796055003155 +147.294ms GetText request=0..-1 len=30
+1796055003156 +148.254ms GetStatus 
+1796055003157 +149.308ms GetStatus 
+1796055003159 +150.573ms GetStatus 
+1796055003160 +151.920ms GetStatus 
+1796055003161 +152.891ms GetStatus 
+1796055003162 +153.944ms GetStatus 
+1796055003163 +154.953ms GetStatus 
+1796055003164 +156.043ms associate_focus ok
+1796055003165 +157.003ms thread_state focus_valid=true thread_focus=false
+1796055003166 +158.114ms tsf_step cast ITfSource
+1796055003167 +159.119ms tsf_step AdviseSink composition
+1796055003201 +193.041ms composition_sink_unavailable 0x80040202
+1796055003202 +193.994ms tsf_step cast ITfContextOwnerCompositionServices
+1796055003203 +195.315ms composition_services_ready EnumCompositions polling
+1796055003205 +196.508ms tsf_step cast ITfKeystrokeMgr
+1796055003206 +197.766ms tsf_ready client_id=32 context_cookie=1 composition_cookie=None hwnd=0x5540A9C
+1796055003208 +199.856ms GetStatus 
+1796055003209 +201.421ms GetStatus 
+1796055003211 +202.901ms GetStatus 
+1796055003213 +205.005ms GetStatus 
+1796055003215 +206.681ms GetStatus 
+1796055003217 +208.714ms GetStatus 
+1796055003218 +209.830ms GetStatus 
+1796055003219 +210.813ms GetStatus 
+1796055003220 +211.668ms GetStatus 
+1796055003221 +212.633ms GetStatus 
+1796055003222 +213.740ms GetStatus 
+1796055003223 +214.807ms GetStatus 
+1796055003295 +286.538ms GetStatus 
+1796055003296 +287.910ms RequestLock flags=0x6
+1796055003297 +289.170ms GetTextExt range=30..30 origin=(532, 277)
+1796055003298 +290.333ms GetStatus 
+1796055003300 +291.591ms RequestLock flags=0x6
+1796055003301 +293.053ms GetTextExt range=30..30 origin=(532, 277)
+1796055003303 +294.704ms GetStatus 
+1796055003304 +295.884ms RequestLock flags=0x6
+1796055003305 +296.980ms GetTextExt range=30..30 origin=(532, 277)
+1796055003307 +298.464ms GetStatus 
+1796055003308 +299.940ms RequestLock flags=0x6
+1796055003309 +301.079ms GetTextExt range=30..30 origin=(532, 277)
+1796055003310 +302.388ms GetStatus 
+1796055003312 +303.707ms RequestLock flags=0x6
+1796055003313 +304.753ms GetTextExt range=30..30 origin=(532, 277)
+1796055003314 +305.758ms GetStatus 
+1796055003315 +306.821ms RequestLock flags=0x6
+1796055003316 +308.163ms GetTextExt range=30..30 origin=(532, 277)
+1796055003317 +309.188ms GetStatus 
+1796055003318 +310.034ms RequestLock flags=0x6
+1796055003319 +310.976ms GetTextExt range=30..30 origin=(532, 277)
+1796055003320 +312.022ms GetStatus 
+1796055003321 +312.900ms RequestLock flags=0x6
+1796055003322 +313.949ms GetTextExt range=30..30 origin=(532, 277)
+1796055003324 +315.854ms GetStatus 
+1796055003325 +317.043ms RequestLock flags=0x6
+1796055003326 +318.127ms GetTextExt range=30..30 origin=(532, 277)
+1796055003339 +330.797ms GetStatus 
+1796055003340 +332.356ms RequestLock flags=0x6
+1796055003342 +333.714ms GetStatus 
+1796055003343 +335.111ms GetStatus 
+1796055009384 +6375.978ms GetStatus 
+1796055009386 +6377.814ms RequestLock flags=0x6
+1796055009387 +6379.128ms GetStatus 
+1796055009388 +6380.228ms RequestLock flags=0x6
+1796055009389 +6381.235ms GetStatus 
+1796055009391 +6382.446ms RequestLock flags=0x6
+1796055009392 +6383.562ms GetSelection index=4294967295 count=1
+1796055009393 +6384.788ms GetSelection index=4294967295 count=1
+1796055009394 +6386.229ms SetText range=30..30 inserted="n" text="Nib Win32 + Direct2D + TSF 探针：n"
+1796055009396 +6387.280ms SetSelection 31..31
+1796055009411 +6402.786ms GetTextExt range=30..31 origin=(532, 277)
+1796055009412 +6403.755ms GetTextExt range=30..31 origin=(532, 277)
+1796055009413 +6404.443ms GetSelection index=4294967295 count=1
+1796055009448 +6439.680ms composition_poll Some((30, 31))
+1796055009548 +6539.999ms GetStatus 
+1796055009550 +6541.583ms RequestLock flags=0x6
+1796055009551 +6543.052ms GetStatus 
+1796055009552 +6544.087ms RequestLock flags=0x6
+1796055009554 +6545.588ms GetStatus 
+1796055009555 +6547.034ms RequestLock flags=0x6
+1796055009556 +6548.122ms SetText range=30..31 inserted="ni" text="Nib Win32 + Direct2D + TSF 探针：ni"
+1796055009557 +6549.113ms SetSelection 32..32
+1796055009559 +6550.591ms GetTextExt range=30..32 origin=(532, 277)
+1796055009560 +6551.861ms GetSelection index=4294967295 count=1
+1796055009594 +6585.701ms composition_poll Some((30, 32))
+1796055009741 +6732.403ms GetStatus 
+1796055009742 +6733.932ms RequestLock flags=0x6
+1796055009744 +6735.296ms GetStatus 
+1796055009745 +6736.527ms RequestLock flags=0x6
+1796055009746 +6737.451ms GetStatus 
+1796055009747 +6738.470ms RequestLock flags=0x6
+1796055009748 +6739.640ms SetText range=30..32 inserted="ni'h" text="Nib Win32 + Direct2D + TSF 探针：ni'h"
+1796055009749 +6740.566ms SetSelection 34..34
+1796055009750 +6741.774ms GetTextExt range=30..34 origin=(532, 277)
+1796055009751 +6742.895ms GetSelection index=4294967295 count=1
+1796055009786 +6777.986ms composition_poll Some((30, 34))
+1796055009919 +6910.662ms GetStatus 
+1796055009920 +6912.144ms RequestLock flags=0x6
+1796055009922 +6913.396ms GetStatus 
+1796055009923 +6914.564ms RequestLock flags=0x6
+1796055009924 +6916.064ms GetStatus 
+1796055009926 +6917.910ms RequestLock flags=0x6
+1796055009927 +6918.604ms SetText range=30..34 inserted="ni'ha" text="Nib Win32 + Direct2D + TSF 探针：ni'ha"
+1796055009928 +6919.632ms SetSelection 35..35
+1796055009929 +6921.141ms GetTextExt range=30..35 origin=(532, 277)
+1796055009931 +6922.612ms GetSelection index=4294967295 count=1
+1796055009959 +6950.531ms composition_poll Some((30, 35))
+1796055010095 +7086.467ms GetStatus 
+1796055010096 +7088.237ms RequestLock flags=0x6
+1796055010097 +7089.206ms GetStatus 
+1796055010098 +7089.871ms RequestLock flags=0x6
+1796055010099 +7090.617ms GetStatus 
+1796055010100 +7091.287ms RequestLock flags=0x6
+1796055010100 +7091.861ms SetText range=30..35 inserted="ni'hao" text="Nib Win32 + Direct2D + TSF 探针：ni'hao"
+1796055010101 +7092.510ms SetSelection 36..36
+1796055010101 +7093.173ms GetTextExt range=30..36 origin=(532, 277)
+1796055010102 +7093.793ms GetSelection index=4294967295 count=1
+1796055010133 +7124.363ms composition_poll Some((30, 36))
+1796055011693 +8684.751ms GetStatus 
+1796055011694 +8685.552ms RequestLock flags=0x6
+1796055011695 +8686.362ms GetStatus 
+1796055011695 +8687.160ms RequestLock flags=0x6
+1796055011696 +8688.103ms GetStatus 
+1796055011697 +8689.113ms RequestLock flags=0x6
+1796055011698 +8690.191ms SetText range=30..36 inserted="你好" text="Nib Win32 + Direct2D + TSF 探针：你好"
+1796055011700 +8691.270ms SetSelection 32..32
+1796055011701 +8692.294ms GetTextExt range=32..32 origin=(532, 277)
+1796055011702 +8693.602ms GetTextExt range=32..32 origin=(532, 277)
+1796055011703 +8694.759ms GetSelection index=4294967295 count=1
+1796055011731 +8723.061ms composition_poll None
+1796055012952 +9944.087ms app_keydown vk=0x7B
+1796055012954 +9945.349ms tsf_keydown eaten=false
+1796055013313 +10304.643ms app_keydown vk=0x8
+1796055013314 +10306.074ms tsf_keydown eaten=false
+1796055013315 +10307.095ms app_backspace range=31..32 new_end=31
+1796055013317 +10308.297ms RequestLock flags=0x2
+1796055013318 +10309.367ms GetText request=0..-1 len=31
+1796055013319 +10310.553ms GetSelection index=4294967295 count=1
+1796055013320 +10311.926ms OnTextChange_notify range=31..32 new_end=31
+1796055013328 +10320.162ms app_wm_char code=0x8
+1796055013330 +10321.468ms GetStatus 
+1796055013331 +10322.196ms RequestLock flags=0x6
+1796055013331 +10322.849ms GetTextExt range=31..31 origin=(532, 277)

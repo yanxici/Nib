@@ -1,0 +1,68 @@
+﻿{
+    "generated_at":  "2026-11-30T18:44:15.6116748+08:00",
+    "scale_factor":  1.5,
+    "screen":  {
+                   "width":  1920,
+                   "height":  1200,
+                   "logical_width":  1280,
+                   "logical_height":  800
+               },
+    "cold_start":  {
+                       "runs":  [
+                                    762,
+                                    895,
+                                    907,
+                                    1045,
+                                    963,
+                                    892,
+                                    1024,
+                                    1444,
+                                    1244,
+                                    1302
+                                ],
+                       "p50_ms":  963,
+                       "p95_ms":  1444
+                   },
+    "idle_rss":  [
+                     {
+                         "WorkingSetMB":  176.2,
+                         "PrivateMB":  89.8
+                     },
+                     {
+                         "WorkingSetMB":  176.4,
+                         "PrivateMB":  89.7
+                     },
+                     {
+                         "WorkingSetMB":  175.7,
+                         "PrivateMB":  91.3
+                     }
+                 ],
+    "scroll":  {
+                   "first_frame_unix_ms":  1796035443090,
+                   "frames":  576,
+                   "p50_ms":  16.490,
+                   "p95_ms":  21.224,
+                   "p99_ms":  23.442,
+                   "max_ms":  129.403,
+                   "inputs":  0,
+                   "key_p50_ms":  0.000,
+                   "key_p95_ms":  0.000,
+                   "key_max_ms":  0.000,
+                   "extra":  "mode=Virtual;total=1000000;rows=64;line_fetches=36928;scale=1.50",
+                   "cold_start_ms":  631
+               },
+    "virtual_idle":  {
+                         "first_frame_unix_ms":  1796035453850,
+                         "frames":  84,
+                         "p50_ms":  16.538,
+                         "p95_ms":  22.297,
+                         "p99_ms":  30.876,
+                         "max_ms":  189.350,
+                         "inputs":  0,
+                         "key_p50_ms":  0.000,
+                         "key_p95_ms":  0.000,
+                         "key_max_ms":  0.000,
+                         "extra":  "mode=Virtual;total=1000000;rows=64;line_fetches=5440;scale=1.50",
+                         "cold_start_ms":  895
+                     }
+}

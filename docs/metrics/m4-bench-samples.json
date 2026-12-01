@@ -1,0 +1,55 @@
+﻿{
+    "generated_at":  "2026-12-01T12:04:44.8327093+08:00",
+    "runs":  3,
+    "sample_size":  60,
+    "measurement_time_seconds":  6,
+    "affinity_mask":  255,
+    "aggregate":  "minimum",
+    "measurements":  [
+                         {
+                             "run":  1,
+                             "measurements":  {
+                                                  "20-cursor insert and undo over 100k lines":  8632115,
+                                                  "find literal over 120k lines":  11481621.428571429,
+                                                  "find regex over 120k lines":  3869529.9019607846,
+                                                  "line_text at 50k":  366.6424090181107,
+                                                  "position_to_char at 50k":  114.73031524580558,
+                                                  "replace regex capture over 120k lines":  53450050,
+                                                  "viewport scroll by one row (64 lines)":  12811.620559114735
+                                              }
+                         },
+                         {
+                             "run":  2,
+                             "measurements":  {
+                                                  "20-cursor insert and undo over 100k lines":  8647683.333333334,
+                                                  "find literal over 120k lines":  11409370,
+                                                  "find regex over 120k lines":  1959028.2840722497,
+                                                  "line_text at 50k":  542.92391779535251,
+                                                  "position_to_char at 50k":  172.40505948072092,
+                                                  "replace regex capture over 120k lines":  34677200,
+                                                  "viewport scroll by one row (64 lines)":  24169.4243177491
+                                              }
+                         },
+                         {
+                             "run":  3,
+                             "measurements":  {
+                                                  "20-cursor insert and undo over 100k lines":  6844989.6313364059,
+                                                  "find literal over 120k lines":  10101466.666666668,
+                                                  "find regex over 120k lines":  2872400.4464285714,
+                                                  "line_text at 50k":  435.19114605720046,
+                                                  "position_to_char at 50k":  150.0691288570489,
+                                                  "replace regex capture over 120k lines":  79494275,
+                                                  "viewport scroll by one row (64 lines)":  14260.180854243965
+                                              }
+                         }
+                     ],
+    "aggregate_ns":  {
+                         "20-cursor insert and undo over 100k lines":  6844989.6313364059,
+                         "find literal over 120k lines":  10101466.666666668,
+                         "find regex over 120k lines":  1959028.2840722497,
+                         "line_text at 50k":  366.6424090181107,
+                         "position_to_char at 50k":  114.73031524580558,
+                         "replace regex capture over 120k lines":  34677200,
+                         "viewport scroll by one row (64 lines)":  12811.620559114735
+                     }
+}

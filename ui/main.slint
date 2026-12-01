@@ -1,0 +1,202 @@
+import { Theme } from "tokens.slint";
+export { Theme } from "tokens.slint";
+import { TitleBar } from "components/title-bar.slint";
+import { ActivityBar } from "components/activity-bar.slint";
+import { Sidebar } from "components/sidebar.slint";
+import { TabBar } from "components/tab-bar.slint";
+import { Editor } from "components/editor.slint";
+import { StatusBar } from "components/status-bar.slint";
+import { FindBar } from "components/find-bar.slint";
+
+export component MainWindow inherits Window {
+    in-out property <bool> sidebar-visible: true;
+    in-out property <length> sidebar-width: Theme.sidebar-width;
+    in-out property <int> active-activity: 0;
+    in-out property <int> active-tab: 0;
+    in-out property <bool> find-open: false;
+
+    in-out property <[string]> visible-lines: [];
+    in-out property <string> active-text: "";
+    in-out property <int> active-text-length: 0;
+    in-out property <int> caret-byte-offset: 0;
+    in-out property <int> first-line: 1;
+    in-out property <int> current-line: 1;
+    in-out property <int> total-lines: 48;
+    in-out property <string> current-file: "main.rs";
+    in-out property <string> first-tab-title: "main.rs";
+    in-out property <bool> editor-read-only: false;
+
+    in-out property <string> status-line-text: "行 1，列 1";
+    in-out property <string> status-selection-text: "已选 0";
+    in-out property <string> status-encoding: "UTF-8";
+    in-out property <string> status-line-ending: "CRLF";
+    in-out property <string> status-language: "Rust";
+    in-out property <string> status-indent: "空格: 4";
+    in-out property <string> status-file-size: "12.4 KB";
+
+    callback text-edited(string);
+    callback line-activated(int, int);
+    callback wheel-scrolled(float);
+    callback caret-moved(int);
+    callback tab-selected(int);
+    callback file-activated(string);
+    callback theme-toggle-requested();
+    callback find-state-changed(bool);
+    callback key-observed();
+
+    preferred-width: Theme.window-preferred-width;
+    preferred-height: Theme.window-preferred-height;
+    min-width: Theme.window-min-width;
+    min-height: Theme.window-min-height;
+    no-frame: true;
+    resize-border-width: Theme.space-1;
+    title: "Nib — " + root.current-file;
+    background: Theme.app;
+    default-font-family: Theme.font-sans;
+    default-font-size: Theme.text-13;
+
+    public function focus-editor(byte-offset: int) {
+        editor.focus-editor(byte-offset);
+    }
+
+    TitleBar {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        file-name: root.current-file;
+        maximized: root.maximized;
+
+        search-clicked => {
+            root.find-open = !root.find-open;
+            root.find-state-changed(root.find-open);
+        }
+        settings-clicked => {
+            root.theme-toggle-requested();
+        }
+        minimize-clicked => {
+            root.minimized = true;
+        }
+        maximize-clicked => {
+            root.maximized = !root.maximized;
+        }
+        close-clicked => {
+            root.close();
+        }
+    }
+
+    Rectangle {
+        x: 0;
+        y: Theme.titlebar-height;
+        width: parent.width;
+        height: parent.height - Theme.titlebar-height - Theme.status-height;
+        background: Theme.app;
+        clip: true;
+
+        ActivityBar {
+            x: 0;
+            y: 0;
+            height: parent.height;
+            active-index: root.active-activity;
+            selected(index) => {
+                root.active-activity = index;
+                if (index == 0) {
+                    root.sidebar-visible = !root.sidebar-visible;
+                } else if (index == 1) {
+                    root.find-open = true;
+                    root.find-state-changed(true);
+                } else if (index == 4) {
+                    root.theme-toggle-requested();
+                }
+            }
+        }
+
+        Sidebar {
+            x: Theme.activity-width;
+            y: 0;
+            height: parent.height;
+            visible: root.sidebar-visible;
+            panel-width <=> root.sidebar-width;
+            collapse-requested => {
+                root.sidebar-visible = false;
+            }
+            file-activated(name) => {
+                root.file-activated(name);
+            }
+        }
+
+        Rectangle {
+            x: Theme.activity-width + (root.sidebar-visible ? root.sidebar-width : 0px);
+            y: 0;
+            width: parent.width - self.x;
+            height: parent.height;
+            background: Theme.app;
+            clip: true;
+
+            TabBar {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                active-index: root.active-tab;
+                first-tab-title: root.first-tab-title;
+                tab-selected(index) => {
+                    root.active-tab = index;
+                    root.tab-selected(index);
+                }
+            }
+
+            editor := Editor {
+                x: 0;
+                y: Theme.tabbar-height;
+                width: parent.width;
+                height: parent.height - Theme.tabbar-height;
+                lines: root.visible-lines;
+                first-line: root.first-line;
+                current-line <=> root.current-line;
+                active-text <=> root.active-text;
+                active-length: root.active-text-length;
+                caret-byte-offset <=> root.caret-byte-offset;
+                total-lines: root.total-lines;
+                read-only: root.editor-read-only;
+
+                line-activated(line, column) => {
+                    root.line-activated(line, column);
+                }
+                text-edited(text) => {
+                    root.text-edited(text);
+                }
+                caret-moved(column) => {
+                    root.caret-moved(column);
+                }
+                wheel-scrolled(delta) => {
+                    root.wheel-scrolled(delta);
+                }
+                key-observed => {
+                    root.key-observed();
+                }
+            }
+
+            FindBar {
+                x: parent.width - Theme.findbar-width - Theme.space-3;
+                y: Theme.space-3;
+                visible: root.find-open;
+                close-requested => {
+                    root.find-open = false;
+                    root.find-state-changed(false);
+                }
+            }
+        }
+    }
+
+    StatusBar {
+        y: parent.height - Theme.status-height;
+        width: parent.width;
+        line-text: root.status-line-text;
+        selection-text: root.status-selection-text;
+        encoding: root.status-encoding;
+        line-ending: root.status-line-ending;
+        language: root.status-language;
+        indent: root.status-indent;
+        file-size: root.status-file-size;
+    }
+}
+
