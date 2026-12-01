@@ -17,8 +17,10 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -66,6 +68,31 @@ pub fn is_portable_install() -> bool {
 }
 
 pub fn check_latest_release() -> Result<CheckOutcome, String> {
+    // Primary path: query GitHub's web `/releases/latest` redirect without
+    // touching `api.github.com` (avoids the strict 60 req/hr unauthenticated
+    // IP rate limit on shared/proxy networks).
+    let latest_web_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
+    match winhttp_head_redirect_location(&latest_web_url) {
+        Ok((301 | 302 | 303 | 307 | 308, Some(location))) => {
+            if let Some(release) = parse_release_from_redirect(&location) {
+                return if is_newer_version(CURRENT_VERSION, &release.version) {
+                    Ok(CheckOutcome::Available(release))
+                } else {
+                    Ok(CheckOutcome::UpToDate {
+                        latest: release.version,
+                    })
+                };
+            }
+            if location.trim_end_matches('/').ends_with("/releases") {
+                return Ok(CheckOutcome::NoRelease);
+            }
+        }
+        Ok((404, _)) => return Ok(CheckOutcome::NoRelease),
+        Ok(_) => {}
+        Err(err) => return Err(err),
+    }
+
+    // Fallback: GitHub REST API (used only if the web redirect format changed).
     let url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
     let (status, body) = winhttp_get_bytes(&url, true)?;
     if status == 404 {
@@ -87,6 +114,38 @@ pub fn check_latest_release() -> Result<CheckOutcome, String> {
             latest: release.version,
         })
     }
+}
+
+pub fn parse_release_from_redirect(location: &str) -> Option<ReleaseInfo> {
+    let clean = location.split(['?', '#']).next()?.trim_end_matches('/');
+    let (_, tag) = clean.rsplit_once("/releases/tag/")?;
+    if tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    parse_semver(&version)?;
+    let base = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}");
+    let html_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{tag}");
+    let assets = vec![
+        ReleaseAsset {
+            name: format!("Nib-Setup-{version}.exe"),
+            download_url: format!("{base}/Nib-Setup-{version}.exe"),
+        },
+        ReleaseAsset {
+            name: format!("Nib-{version}-portable.zip"),
+            download_url: format!("{base}/Nib-{version}-portable.zip"),
+        },
+        ReleaseAsset {
+            name: "SHA256SUMS.txt".to_string(),
+            download_url: format!("{base}/SHA256SUMS.txt"),
+        },
+    ];
+    Some(ReleaseInfo {
+        tag: tag.to_string(),
+        version,
+        html_url,
+        assets,
+    })
 }
 
 pub fn download_and_verify<F>(
@@ -545,6 +604,110 @@ impl Drop for HInternetGuard {
     }
 }
 
+fn winhttp_head_redirect_location(url: &str) -> Result<(u32, Option<String>), String> {
+    if !is_allowed_update_url(url) {
+        return Err("仅允许访问受信任的 GitHub HTTPS 地址".to_string());
+    }
+    let (host, port, path) = split_https_url(url).ok_or_else(|| "无效 HTTPS 地址".to_string())?;
+    let agent = HSTRING::from(format!("Nib/{CURRENT_VERSION}"));
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("初始化 WinHTTP 会话失败".to_string());
+    }
+    let session = HInternetGuard(session);
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 8_000, 8_000, 15_000, 20_000);
+    }
+
+    let host_w = HSTRING::from(&host);
+    let connect = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0) };
+    if connect.is_null() {
+        return Err("连接 GitHub 服务器失败".to_string());
+    }
+    let connect = HInternetGuard(connect);
+
+    let verb = HSTRING::from("HEAD");
+    let path_w = HSTRING::from(&path);
+    let request = unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if request.is_null() {
+        return Err("创建 HTTPS 请求失败".to_string());
+    }
+    let request = HInternetGuard(request);
+
+    let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+    unsafe {
+        let _ = WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            Some(&disable_bytes),
+        );
+    }
+
+    if unsafe { WinHttpSendRequest(request.0, None, None, 0, 0, 0) }.is_err() {
+        return Err("网络请求发送失败，请检查网络连接".to_string());
+    }
+    if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.is_err() {
+        return Err("接收服务器响应失败".to_string());
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+    unsafe {
+        let _ = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut c_void),
+            &mut status_len,
+            std::ptr::null_mut(),
+        );
+    }
+
+    let mut loc_buf = [0u16; 1024];
+    let mut loc_bytes = (loc_buf.len() * 2) as u32;
+    let location = if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_LOCATION,
+            PCWSTR::null(),
+            Some(loc_buf.as_mut_ptr() as *mut c_void),
+            &mut loc_bytes,
+            std::ptr::null_mut(),
+        )
+    }
+    .is_ok()
+    {
+        let units = (loc_bytes as usize / 2).min(loc_buf.len());
+        Some(
+            String::from_utf16_lossy(&loc_buf[..units])
+                .trim()
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    Ok((status_code, location))
+}
+
 fn winhttp_open_request(
     url: &str,
     github_api_headers: bool,
@@ -966,6 +1129,24 @@ mod tests {
             select_release_asset(&release, true).unwrap().name,
             "Nib-0.2.0-portable.zip"
         );
+    }
+
+    #[test]
+    fn parses_release_from_redirect_location() {
+        let rel = parse_release_from_redirect("https://github.com/yanxici/Nib/releases/tag/v0.1.1")
+            .expect("parsed redirect release");
+        assert_eq!(rel.tag, "v0.1.1");
+        assert_eq!(rel.version, "0.1.1");
+        assert_eq!(
+            select_release_asset(&rel, false).unwrap().name,
+            "Nib-Setup-0.1.1.exe"
+        );
+        assert_eq!(
+            select_release_asset(&rel, true).unwrap().name,
+            "Nib-0.1.1-portable.zip"
+        );
+        assert!(rel.assets.iter().any(|a| a.name == "SHA256SUMS.txt"));
+        assert!(parse_release_from_redirect("https://github.com/yanxici/Nib/releases").is_none());
     }
 
     #[test]
