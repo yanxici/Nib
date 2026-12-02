@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1GeometrySink, ID2D1HwndRenderTarget,
     ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND,
-    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_DASH_STYLE_SOLID, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
     D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -23,7 +23,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
@@ -557,6 +558,7 @@ struct FormatKey {
     align: TextAlign,
     weight: u16,
     wrap: bool,
+    ellipsis: bool,
 }
 
 pub struct Renderer {
@@ -589,6 +591,7 @@ struct LayoutKey {
     width_q: u32,
     height_q: u32,
     wrap: bool,
+    ellipsis: bool,
 }
 
 struct LayoutEntry {
@@ -751,7 +754,21 @@ impl Renderer {
         height: f32,
         weight: u16,
     ) -> windows::core::Result<IDWriteTextLayout> {
-        self.layout_block(text, size, mono, align, width, height, weight, false)
+        self.layout_block(text, size, mono, align, width, height, weight, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_ellipsis_weight(
+        &mut self,
+        text: &str,
+        size: f32,
+        mono: bool,
+        align: TextAlign,
+        width: f32,
+        height: f32,
+        weight: u16,
+    ) -> windows::core::Result<IDWriteTextLayout> {
+        self.layout_block(text, size, mono, align, width, height, weight, false, true)
     }
 
     fn layout_wrapped(
@@ -772,6 +789,7 @@ impl Renderer {
             height,
             weight,
             true,
+            false,
         )
     }
 
@@ -786,6 +804,7 @@ impl Renderer {
         height: f32,
         weight: u16,
         wrap: bool,
+        ellipsis: bool,
     ) -> windows::core::Result<IDWriteTextLayout> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -800,6 +819,7 @@ impl Renderer {
             width_q: (width.max(1.0) * 16.0).round() as u32,
             height_q: (height.max(1.0) * 16.0).round() as u32,
             wrap,
+            ellipsis,
         };
         self.layout_clock = self.layout_clock.wrapping_add(1);
         let clock = self.layout_clock;
@@ -809,7 +829,7 @@ impl Renderer {
                 return Ok(entry.layout.clone());
             }
         }
-        let format = self.format(size, mono, align, weight, wrap)?;
+        let format = self.format(size, mono, align, weight, wrap, ellipsis)?;
         let wide: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe {
             self.dwrite
@@ -982,8 +1002,8 @@ impl Renderer {
             return Some(StatusTarget::Selection);
         }
         if let Some(badge) = &model.update_badge {
-            let badge_w = (self.measure(badge, 10.5, false).ok()? + 18.0).clamp(72.0, 180.0);
-            if (196.0..196.0 + badge_w).contains(&x) {
+            let badge_w = (self.measure(badge, 10.5, false).ok()? + 22.0).clamp(72.0, 180.0);
+            if (194.0..194.0 + badge_w).contains(&x) {
                 return Some(StatusTarget::Update);
             }
         }
@@ -1254,7 +1274,17 @@ impl Renderer {
         let editor_top = rect.top;
         let editor_right = rect.right;
         let status_top = rect.bottom;
-        let gutter_w = self.tokens.px("gutter-width");
+        let total_lines = view
+            .document
+            .map(|document| document.total_lines)
+            .unwrap_or_else(|| {
+                if view.mode == Mode::Virtual {
+                    1_000_000
+                } else {
+                    1
+                }
+            });
+        let gutter_w = gutter_width_for_lines(total_lines, self.tokens.px("gutter-width"));
         let line_h = editor_metrics(view.font_size).0;
         let hair = {
             let mut dpi_x = 96.0;
@@ -1279,16 +1309,18 @@ impl Renderer {
         let syntax_constant = self.tokens.color("syntax-constant", dark);
 
         let welcome = view.document.is_some_and(|document| document.welcome);
+        let content_top = editor_top + EDITOR_PAD_TOP;
+        let content_bottom = (status_top - EDITOR_PAD_BOTTOM).max(content_top + line_h);
         let visible_rows = if welcome {
             0
         } else {
-            ((status_top - editor_top) / line_h).ceil() as usize + 1
+            visible_whole_rows(editor_top, status_top, line_h)
         };
         if let Some((first, last)) = damage_rows {
             let first_row = first.saturating_sub(view.top_line).min(visible_rows);
             let last_row = (last.saturating_sub(view.top_line) + 1).min(visible_rows);
-            let band_top = editor_top + first_row as f32 * line_h;
-            let band_bottom = (editor_top + last_row as f32 * line_h).min(status_top);
+            let band_top = content_top + first_row as f32 * line_h;
+            let band_bottom = (content_top + last_row as f32 * line_h).min(content_bottom);
             fill_rect(
                 target,
                 brush,
@@ -1324,8 +1356,8 @@ impl Renderer {
                     target,
                     brush,
                     editor_x + gutter_w,
-                    editor_top,
-                    status_top - editor_top,
+                    content_top,
+                    (content_bottom - content_top).max(0.0),
                     hair,
                     edge_soft,
                 )?;
@@ -1344,8 +1376,8 @@ impl Renderer {
         } else {
             0.0
         };
-        let code_left = editor_x + gutter_w + 8.0;
-        let code_w = (editor_right - code_left - 16.0).max(1.0);
+        let code_left = editor_x + gutter_w + EDITOR_CODE_GAP;
+        let code_w = (editor_right - code_left - EDITOR_PAD_RIGHT).max(1.0);
         let scroll_x = view.scroll_x.max(0.0);
         let origin_x = code_left - scroll_x;
         let guide_x = origin_x + guide_offset;
@@ -1358,11 +1390,11 @@ impl Renderer {
                 let first_row = first.saturating_sub(view.top_line).min(visible_rows);
                 let last_row = (last.saturating_sub(view.top_line) + 1).min(visible_rows);
                 (
-                    editor_top + first_row as f32 * line_h,
-                    (editor_top + last_row as f32 * line_h).min(status_top),
+                    content_top + first_row as f32 * line_h,
+                    (content_top + last_row as f32 * line_h).min(content_bottom),
                 )
             } else {
-                (editor_top, status_top)
+                (content_top, content_bottom)
             };
             unsafe {
                 target.PushAxisAlignedClip(
@@ -1409,8 +1441,8 @@ impl Renderer {
                     continue;
                 }
             }
-            let y = editor_top + row as f32 * line_h;
-            if y >= status_top {
+            let y = content_top + row as f32 * line_h;
+            if y + line_h > content_bottom + 0.5 {
                 break;
             }
             let document_line = view
@@ -1442,13 +1474,24 @@ impl Renderer {
                 )?;
             }
             if segment_start == 0 && !empty_row {
+                unsafe {
+                    target.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: editor_x,
+                            top: content_top,
+                            right: editor_x + gutter_w,
+                            bottom: content_bottom,
+                        },
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                }
                 self.text_weight(
                     target,
                     brush,
                     &format!("{}", logical_line + 1),
-                    editor_x,
+                    editor_x + 6.0,
                     y,
-                    gutter_w - 22.0,
+                    (gutter_w - 28.0).max(1.0),
                     line_h,
                     self.tokens.px("line-number-size"),
                     if active { ink } else { ink_3 },
@@ -1476,14 +1519,15 @@ impl Renderer {
                         tokens_stroke(&self.tokens),
                     )?;
                 }
+                unsafe { target.PopAxisAlignedClip() };
             }
             unsafe {
                 target.PushAxisAlignedClip(
                     &D2D_RECT_F {
                         left: editor_x + gutter_w,
-                        top: editor_top,
+                        top: content_top,
                         right: code_left + code_w,
-                        bottom: status_top,
+                        bottom: content_bottom,
                     },
                     D2D1_ANTIALIAS_MODE_ALIASED,
                 );
@@ -1880,6 +1924,7 @@ impl Renderer {
         let syntax_function = self.tokens.color("syntax-function", model.dark);
         let syntax_property = self.tokens.color("syntax-property", model.dark);
         let syntax_constant = self.tokens.color("syntax-constant", model.dark);
+        let warning = self.tokens.color("warning", model.dark);
 
         let brush = self.brush(target)?;
         unsafe {
@@ -1896,7 +1941,18 @@ impl Renderer {
         };
         let tabbar_h = self.tokens.px("tabbar-height");
         let status_h = self.tokens.px("status-height");
-        let gutter_w = self.tokens.px("gutter-width");
+        let total_lines = model
+            .document
+            .as_ref()
+            .map(|document| document.total_lines)
+            .unwrap_or_else(|| {
+                if model.mode == Mode::Virtual {
+                    1_000_000
+                } else {
+                    1
+                }
+            });
+        let gutter_w = gutter_width_for_lines(total_lines, self.tokens.px("gutter-width"));
         let line_h = editor_metrics(model.font_size).0;
         let status_top = height - status_h;
         let editor_top = title_h + tabbar_h;
@@ -1907,16 +1963,23 @@ impl Renderer {
         if full_frame {
             fill_rect(target, &brush, 0.0, 0.0, width, height, app)?;
 
-            // Title bar.
+            // Title bar with integrated tabs (Portix-style single top bar).
             fill_rect(target, &brush, 0.0, 0.0, width, title_h, chrome)?;
-            self.draw_logo_mark(target, &brush, 12.0, 8.0, 20.0, model.dark)?;
+            self.draw_logo_mark(
+                target,
+                &brush,
+                12.0,
+                (title_h - 20.0) / 2.0,
+                20.0,
+                model.dark,
+            )?;
             self.text_weight(
                 target,
                 &brush,
                 "Nib",
-                40.0,
+                38.0,
                 0.0,
-                70.0,
+                42.0,
                 title_h,
                 13.0,
                 ink,
@@ -1925,7 +1988,15 @@ impl Renderer {
                 600,
             )?;
             set_color(&brush, edge)?;
-            fill_rect(target, &brush, 76.0, 12.0, hair, 12.0, edge)?;
+            fill_rect(
+                target,
+                &brush,
+                84.0,
+                (title_h - 14.0) / 2.0,
+                hair,
+                14.0,
+                edge,
+            )?;
             let file_name = model
                 .document
                 .as_ref()
@@ -1938,18 +2009,101 @@ impl Renderer {
                     }
                     .to_string()
                 });
-            self.text(
+            let tab_h = self.tokens.px("tab-height");
+            let tab_y = (title_h - tab_h) / 2.0;
+            let gap = self.tokens.px("space-1");
+            let (strip_left, strip_right) = tab_strip_bounds(width);
+            let plus_x = if model.tabs.is_empty() {
+                let tab_w = self
+                    .tokens
+                    .px("tab-width")
+                    .min((strip_right - strip_left).max(96.0));
+                self.tab(
+                    target, &brush, strip_left, tab_y, tab_w, tab_h, &file_name, true, false, true,
+                    false, raised, brand, warning, edge, edge_soft, hover, ink, ink_2, ink_3,
+                )?;
+                tab_plus_x(strip_left, strip_right, 1, tab_w, gap, 0.0)
+            } else {
+                let tab_w = tab_width(strip_right - strip_left, model.tabs.len());
+                let clip = D2D_RECT_F {
+                    left: strip_left,
+                    top: 0.0,
+                    right: strip_right,
+                    bottom: title_h,
+                };
+                unsafe {
+                    target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                let mut next_tab_x = strip_left - model.tab_scroll;
+                for (index, tab) in model.tabs.iter().enumerate() {
+                    if next_tab_x > strip_right {
+                        break;
+                    }
+                    if next_tab_x + tab_w < strip_left {
+                        next_tab_x += tab_w + gap;
+                        continue;
+                    }
+                    let hovered = model.hover_tab == Some(index);
+                    let show_close = tab.active || hovered;
+                    let close_hover = hovered && model.hover_tab_close;
+                    self.tab(
+                        target,
+                        &brush,
+                        next_tab_x,
+                        tab_y,
+                        tab_w,
+                        tab_h,
+                        &tab.title,
+                        tab.active,
+                        tab.dirty,
+                        show_close,
+                        close_hover,
+                        raised,
+                        brand,
+                        warning,
+                        edge,
+                        edge_soft,
+                        hover,
+                        ink,
+                        ink_2,
+                        ink_3,
+                    )?;
+                    next_tab_x += tab_w + gap;
+                }
+                unsafe {
+                    target.PopAxisAlignedClip();
+                }
+                tab_plus_x(
+                    strip_left,
+                    strip_right,
+                    model.tabs.len(),
+                    tab_w,
+                    gap,
+                    model.tab_scroll,
+                )
+            };
+            let plus_cx = plus_x + TAB_PLUS_WIDTH / 2.0;
+            let plus_cy = title_h / 2.0;
+            let plus_stroke = tokens_stroke(&self.tokens);
+            fill_round_rect(
                 target,
                 &brush,
-                &file_name,
-                84.0,
-                0.0,
-                220.0,
-                title_h,
-                12.0,
+                plus_cx - 5.0,
+                plus_cy - plus_stroke / 2.0,
+                10.0,
+                plus_stroke,
+                plus_stroke / 2.0,
                 ink_3,
-                false,
-                TextAlign::Leading,
+            )?;
+            fill_round_rect(
+                target,
+                &brush,
+                plus_cx - plus_stroke / 2.0,
+                plus_cy - 5.0,
+                plus_stroke,
+                10.0,
+                plus_stroke / 2.0,
+                ink_3,
             )?;
 
             let title_hover = model.title_hover;
@@ -1969,9 +2123,9 @@ impl Renderer {
                         target,
                         &brush,
                         x + 2.0,
-                        4.0,
+                        6.0,
                         button_width - 4.0,
-                        title_h - 8.0,
+                        title_h - 12.0,
                         5.0,
                         if pressed { select } else { hover },
                     )?;
@@ -1988,7 +2142,7 @@ impl Renderer {
                 )?;
             }
             set_color(&brush, edge)?;
-            canvas_vline(target, &brush, width - 108.0, 10.0, 16.0, hair, edge)?;
+            canvas_vline(target, &brush, width - 108.0, 12.0, 16.0, hair, edge)?;
             for action in [TitleAction::Minimize, TitleAction::Maximize] {
                 let (x, _, button_width, _) = title_action_rect(action, width, title_h);
                 if title_hover == Some(action) {
@@ -1996,9 +2150,9 @@ impl Renderer {
                         target,
                         &brush,
                         x + 1.0,
-                        4.0,
+                        6.0,
                         button_width - 2.0,
-                        title_h - 8.0,
+                        title_h - 12.0,
                         hover,
                     )?;
                 }
@@ -2041,9 +2195,9 @@ impl Renderer {
                     target,
                     &brush,
                     x + 2.0,
-                    4.0,
+                    6.0,
                     button_width - 4.0,
-                    title_h - 8.0,
+                    title_h - 12.0,
                     5.0,
                     danger,
                 )?;
@@ -2064,7 +2218,7 @@ impl Renderer {
             )?;
             hairline_h(target, &brush, 0.0, title_h, width, hair, edge)?;
 
-            // Activity rail.
+            // Activity rail (Portix-style airy white/canvas rail).
             fill_rect(
                 target,
                 &brush,
@@ -2072,7 +2226,7 @@ impl Renderer {
                 title_h,
                 activity_w,
                 status_top - title_h,
-                chrome,
+                app,
             )?;
             let item = 32.0;
             let item_x = (activity_w - item) / 2.0;
@@ -2389,7 +2543,7 @@ impl Renderer {
                                 tokens_stroke(&self.tokens),
                             )?;
                         }
-                        self.text_weight(
+                        self.text_ellipsis_weight(
                             target,
                             &brush,
                             &entry.name,
@@ -2416,111 +2570,6 @@ impl Renderer {
                     edge,
                 )?;
             }
-
-            // Tabs.
-            fill_rect(
-                target,
-                &brush,
-                editor_x,
-                title_h,
-                width - editor_x,
-                tabbar_h,
-                chrome,
-            )?;
-            let tab_y = title_h + 4.0;
-            let tab_h = 28.0;
-            if model.tabs.is_empty() {
-                let tab_w = self.tokens.px("tab-width");
-                self.tab(
-                    target,
-                    &brush,
-                    editor_x + 4.0,
-                    tab_y,
-                    tab_w,
-                    tab_h,
-                    &file_name,
-                    true,
-                    false,
-                    false,
-                    false,
-                    raised,
-                    brand,
-                    chrome,
-                    edge_soft,
-                    hover,
-                    ink,
-                    ink_3,
-                )?;
-            } else {
-                let tab_w = tab_width(width - editor_x - 44.0, model.tabs.len());
-                let gap = self.tokens.px("space-1");
-                let clip_right = width - 44.0;
-                let clip = D2D_RECT_F {
-                    left: editor_x,
-                    top: title_h,
-                    right: clip_right,
-                    bottom: title_h + tabbar_h,
-                };
-                unsafe {
-                    target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-                }
-                let mut next_tab_x = editor_x + 4.0 - model.tab_scroll;
-                for (index, tab) in model.tabs.iter().enumerate() {
-                    if next_tab_x > clip_right {
-                        break;
-                    }
-                    if next_tab_x + tab_w < editor_x {
-                        next_tab_x += tab_w + gap;
-                        continue;
-                    }
-                    let hovered = model.hover_tab == Some(index);
-                    let close_hover = hovered && model.hover_tab_close;
-                    self.tab(
-                        target,
-                        &brush,
-                        next_tab_x,
-                        tab_y,
-                        tab_w,
-                        tab_h,
-                        &tab.title,
-                        tab.active,
-                        tab.dirty,
-                        hovered,
-                        close_hover,
-                        app,
-                        brand,
-                        chrome,
-                        edge_soft,
-                        hover,
-                        ink,
-                        ink_3,
-                    )?;
-                    next_tab_x += tab_w + gap;
-                }
-                unsafe {
-                    target.PopAxisAlignedClip();
-                }
-            }
-            let plus_x = width - 32.0;
-            self.icon(
-                target,
-                &brush,
-                Icon::NewFile,
-                plus_x,
-                tab_y + 14.0,
-                11.0,
-                ink_3,
-                tokens_stroke(&self.tokens),
-            )?;
-            hairline_h(
-                target,
-                &brush,
-                editor_x,
-                title_h + tabbar_h,
-                width - editor_x,
-                hair,
-                edge,
-            )?;
         }
 
         if model.split.is_none() {
@@ -2529,16 +2578,18 @@ impl Renderer {
                 .document
                 .as_ref()
                 .is_some_and(|document| document.welcome);
+            let content_top = editor_top + EDITOR_PAD_TOP;
+            let content_bottom = (status_top - EDITOR_PAD_BOTTOM).max(content_top + line_h);
             let visible_rows = if welcome {
                 0
             } else {
-                ((status_top - editor_top) / line_h).ceil() as usize + 1
+                visible_whole_rows(editor_top, status_top, line_h)
             };
             if let Some((first, last)) = self.damage_rows {
                 let first_row = first.saturating_sub(model.top_line).min(visible_rows);
                 let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
-                let band_top = editor_top + first_row as f32 * line_h;
-                let band_bottom = (editor_top + last_row as f32 * line_h).min(status_top);
+                let band_top = content_top + first_row as f32 * line_h;
+                let band_bottom = (content_top + last_row as f32 * line_h).min(content_bottom);
                 fill_rect(
                     target,
                     &brush,
@@ -2574,8 +2625,8 @@ impl Renderer {
                         target,
                         &brush,
                         editor_x + gutter_w,
-                        editor_top,
-                        status_top - editor_top,
+                        content_top,
+                        (content_bottom - content_top).max(0.0),
                         hair,
                         edge_soft,
                     )?;
@@ -2594,8 +2645,8 @@ impl Renderer {
             } else {
                 0.0
             };
-            let code_left = editor_x + gutter_w + 8.0;
-            let code_w = (width - code_left - 16.0).max(1.0);
+            let code_left = editor_x + gutter_w + EDITOR_CODE_GAP;
+            let code_w = (width - code_left - EDITOR_PAD_RIGHT).max(1.0);
             let scroll_x = model.scroll_x.max(0.0);
             let origin_x = code_left - scroll_x;
             let guide_x = origin_x + guide_offset;
@@ -2608,11 +2659,11 @@ impl Renderer {
                     let first_row = first.saturating_sub(model.top_line).min(visible_rows);
                     let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
                     (
-                        editor_top + first_row as f32 * line_h,
-                        (editor_top + last_row as f32 * line_h).min(status_top),
+                        content_top + first_row as f32 * line_h,
+                        (content_top + last_row as f32 * line_h).min(content_bottom),
                     )
                 } else {
-                    (editor_top, status_top)
+                    (content_top, content_bottom)
                 };
                 unsafe {
                     target.PushAxisAlignedClip(
@@ -2662,8 +2713,8 @@ impl Renderer {
                         continue;
                     }
                 }
-                let y = editor_top + row as f32 * line_h;
-                if y >= status_top {
+                let y = content_top + row as f32 * line_h;
+                if y + line_h > content_bottom + 0.5 {
                     break;
                 }
                 let document_line = model
@@ -2697,13 +2748,24 @@ impl Renderer {
                     )?;
                 }
                 if segment_start == 0 && !empty_row {
+                    unsafe {
+                        target.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: editor_x,
+                                top: content_top,
+                                right: editor_x + gutter_w,
+                                bottom: content_bottom,
+                            },
+                            D2D1_ANTIALIAS_MODE_ALIASED,
+                        );
+                    }
                     self.text_weight(
                         target,
                         &brush,
                         &format!("{}", logical_line + 1),
-                        editor_x,
+                        editor_x + 6.0,
                         y,
-                        gutter_w - 22.0,
+                        (gutter_w - 28.0).max(1.0),
                         line_h,
                         self.tokens.px("line-number-size"),
                         if active { ink } else { ink_3 },
@@ -2732,14 +2794,15 @@ impl Renderer {
                             tokens_stroke(&self.tokens),
                         )?;
                     }
+                    unsafe { target.PopAxisAlignedClip() };
                 }
                 unsafe {
                     target.PushAxisAlignedClip(
                         &D2D_RECT_F {
                             left: editor_x + gutter_w,
-                            top: editor_top,
+                            top: content_top,
                             right: code_left + code_w,
-                            bottom: status_top,
+                            bottom: content_bottom,
                         },
                         D2D1_ANTIALIAS_MODE_ALIASED,
                     );
@@ -3270,18 +3333,19 @@ impl Renderer {
                     }
                 })
                 .unwrap_or("查找");
-            self.text(
+            self.text_ellipsis_weight(
                 target,
                 &brush,
                 find_text,
                 find_x + 30.0,
                 find_y,
-                200.0,
+                198.0,
                 row_h,
                 12.0,
                 ink,
                 false,
                 TextAlign::Leading,
+                400,
             )?;
             if model
                 .document
@@ -3624,40 +3688,42 @@ impl Renderer {
             TextAlign::Leading,
         )?;
         if let Some(badge) = &model.update_badge {
-            let badge_w = (self.measure(badge, 10.5, false)? + 18.0).clamp(72.0, 180.0);
+            let badge_w = (self.measure(badge, 10.5, false)? + 22.0).clamp(72.0, 180.0);
             let update_hover = model.status_hover == Some(StatusTarget::Update);
+            if update_hover {
+                fill_round_rect(
+                    target,
+                    &brush,
+                    194.0,
+                    status_top + 3.0,
+                    badge_w,
+                    status_h - 6.0,
+                    4.0,
+                    hover,
+                )?;
+            }
             fill_round_rect(
                 target,
                 &brush,
-                196.0,
-                status_top + 4.0,
-                badge_w,
-                status_h - 8.0,
+                202.0,
+                status_top + status_h / 2.0 - 2.5,
                 5.0,
-                if update_hover { hover } else { select },
-            )?;
-            stroke_round_rect(
-                target,
-                &brush,
-                196.0,
-                status_top + 4.0,
-                badge_w,
-                status_h - 8.0,
                 5.0,
+                2.5,
                 brand,
             )?;
             self.text_weight(
                 target,
                 &brush,
                 badge,
-                196.0,
-                status_top + 4.0,
-                badge_w,
-                status_h - 8.0,
+                212.0,
+                status_top,
+                (badge_w - 20.0).max(1.0),
+                status_h,
                 10.5,
-                brand,
+                if update_hover { ink } else { ink_2 },
                 false,
-                TextAlign::Center,
+                TextAlign::Leading,
                 500,
             )?;
         }
@@ -5467,6 +5533,47 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn text_ellipsis_weight(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        text: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        size: f32,
+        color: u32,
+        mono: bool,
+        align: TextAlign,
+        weight: u16,
+    ) -> windows::core::Result<()> {
+        let clamped_w = width.max(1.0);
+        set_color(brush, color)?;
+        let layout =
+            self.layout_ellipsis_weight(text, size, mono, align, clamped_w, height, weight)?;
+        unsafe {
+            target.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + clamped_w,
+                    bottom: y + height.max(1.0),
+                },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            target.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                &layout,
+                &brush.0,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+            target.PopAxisAlignedClip();
+        }
+        Ok(())
+    }
+
     fn measure(&mut self, text: &str, size: f32, mono: bool) -> windows::core::Result<f32> {
         let layout = self.layout(text, size, mono, TextAlign::Leading, 10_000.0, 100.0)?;
         let mut metrics = unsafe { std::mem::zeroed() };
@@ -5535,6 +5642,7 @@ impl Renderer {
         align: TextAlign,
         weight: u16,
         wrap: bool,
+        ellipsis: bool,
     ) -> windows::core::Result<IDWriteTextFormat> {
         let key = FormatKey {
             size_q: (size * 64.0).round() as u32,
@@ -5542,6 +5650,7 @@ impl Renderer {
             align,
             weight,
             wrap,
+            ellipsis,
         };
         if let Some(format) = self.formats.get(&key) {
             return Ok(format.clone());
@@ -5575,6 +5684,15 @@ impl Renderer {
                 TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 TextAlign::Trailing => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
+            if ellipsis {
+                let sign = self.dwrite.CreateEllipsisTrimmingSign(&format)?;
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                format.SetTrimming(&trimming, &sign)?;
+            }
         }
         self.formats.insert(key, format.clone());
         Ok(format)
@@ -5596,100 +5714,106 @@ impl Renderer {
         close_hover: bool,
         raised: u32,
         brand: u32,
-        chrome: u32,
+        warning: u32,
+        edge: u32,
         edge_soft: u32,
         hover_bg: u32,
         ink: u32,
+        ink_2: u32,
         ink_3: u32,
     ) -> windows::core::Result<()> {
         if active {
-            fill_rect(target, brush, x, y, width, height, raised)?;
-            fill_round_rect(target, brush, x, y + 1.0, width, 2.0, 1.0, brand)?;
-        } else {
-            fill_rect(target, brush, x, y, width, height, chrome)?;
-            if show_close {
-                fill_round_rect(
-                    target,
-                    brush,
-                    x + 2.0,
-                    y + 3.0,
-                    width - 4.0,
-                    height - 6.0,
-                    5.0,
-                    edge_soft,
-                )?;
-            }
-            hairline_v(
+            fill_round_rect(target, brush, x, y, width, height, 6.0, edge)?;
+            fill_round_rect(
                 target,
                 brush,
-                x + width,
-                y + 8.0,
-                height - 16.0,
-                1.0,
-                edge_soft,
+                x + 1.0,
+                y + 1.0,
+                (width - 2.0).max(1.0),
+                (height - 2.0).max(1.0),
+                5.0,
+                raised,
+            )?;
+        } else if show_close {
+            fill_round_rect(target, brush, x, y, width, height, 6.0, hover_bg)?;
+        }
+        if active {
+            fill_round_rect(
+                target,
+                brush,
+                x + 10.0,
+                y + height / 2.0 - 2.5,
+                5.0,
+                5.0,
+                2.5,
+                if dirty { warning } else { brand },
+            )?;
+        } else {
+            self.icon(
+                target,
+                brush,
+                Icon::File,
+                x + 13.0,
+                y + height / 2.0,
+                11.5,
+                ink_3,
+                tokens_stroke(&self.tokens),
             )?;
         }
-        self.icon(
-            target,
-            brush,
-            Icon::File,
-            x + 14.0,
-            y + height / 2.0,
-            12.0,
-            ink_3,
-            tokens_stroke(&self.tokens),
-        )?;
-        let title_width = if show_close {
-            width - 48.0
+        let text_left = if active { x + 21.0 } else { x + 24.0 };
+        let show_right_dirty = dirty && !active && !show_close;
+        let right_reserve = if show_close {
+            24.0
+        } else if show_right_dirty {
+            20.0
         } else {
-            width - 34.0
+            10.0
         };
-        self.text(
+        let title_width = (x + width - right_reserve - text_left).max(1.0);
+        self.text_ellipsis_weight(
             target,
             brush,
             title,
-            x + 24.0,
+            text_left,
             y,
             title_width,
             height,
             11.5,
-            if active { ink } else { ink_3 },
+            if active { ink } else { ink_2 },
             false,
             TextAlign::Leading,
+            if active { 500 } else { 400 },
         )?;
-        if dirty && !show_close {
-            let dot_x = if show_close {
-                x + width - 24.0
-            } else {
-                x + width - 12.0
-            };
+        if show_right_dirty {
             fill_round_rect(
                 target,
                 brush,
-                dot_x - 2.2,
+                x + width - 14.2,
                 y + height / 2.0 - 2.2,
                 4.4,
                 4.4,
                 2.2,
-                brand,
+                warning,
             )?;
         }
         if show_close {
-            fill_round_rect(
-                target,
-                brush,
-                x + width - 23.0,
-                y + height / 2.0 - 8.0,
-                16.0,
-                16.0,
-                4.0,
-                if close_hover { hover_bg } else { edge_soft },
-            )?;
+            if close_hover {
+                fill_round_rect(
+                    target,
+                    brush,
+                    x + width - 22.0,
+                    y + height / 2.0 - 8.0,
+                    16.0,
+                    16.0,
+                    4.0,
+                    edge_soft,
+                )?;
+            }
             self.icon(
                 target,
                 brush,
                 Icon::Close,
-                x + width - 15.0,
+                x + width - 14.0,
                 y + height / 2.0,
                 7.0,
                 if close_hover { ink } else { ink_3 },
@@ -6410,17 +6534,60 @@ pub fn bind_rect(width: u32, height: u32) -> RECT {
     }
 }
 
+pub const TAB_STRIP_LEFT: f32 = 96.0;
+pub const TAB_STRIP_RIGHT_RESERVE: f32 = 192.0;
+pub const TAB_PLUS_WIDTH: f32 = 28.0;
+pub const EDITOR_PAD_TOP: f32 = 10.0;
+pub const EDITOR_PAD_BOTTOM: f32 = 18.0;
+pub const EDITOR_CODE_GAP: f32 = 14.0;
+pub const EDITOR_PAD_RIGHT: f32 = 20.0;
+pub const SCROLLOFF_ROWS: usize = 3;
+
+pub fn gutter_width_for_lines(total_lines: usize, min_width: f32) -> f32 {
+    let max_line = total_lines.max(1);
+    let digits = (max_line.ilog10() as usize + 1).max(4);
+    let needed = (10.0 + digits as f32 * 7.2 + 22.0).ceil();
+    needed.max(min_width)
+}
+
+pub fn visible_whole_rows(rect_top: f32, rect_bottom: f32, line_h: f32) -> usize {
+    let usable = (rect_bottom - EDITOR_PAD_BOTTOM) - (rect_top + EDITOR_PAD_TOP);
+    (usable / line_h.max(1.0)).floor().max(1.0) as usize
+}
+
+pub fn tab_strip_bounds(window_width: f32) -> (f32, f32) {
+    let left = TAB_STRIP_LEFT;
+    let right = (window_width - TAB_STRIP_RIGHT_RESERVE - TAB_PLUS_WIDTH - 8.0).max(left + 96.0);
+    (left, right)
+}
+
+pub fn tab_plus_x(
+    strip_left: f32,
+    strip_right: f32,
+    count: usize,
+    tab_w: f32,
+    gap: f32,
+    scroll: f32,
+) -> f32 {
+    if count == 0 {
+        return strip_left;
+    }
+    let total = count as f32 * tab_w + (count.saturating_sub(1)) as f32 * gap;
+    let natural_right = strip_left - scroll.max(0.0) + total;
+    natural_right.min(strip_right) + 6.0
+}
+
 pub fn tab_width(available_width: f32, count: usize) -> f32 {
     if count == 0 {
         return 0.0;
     }
     let fitted = (available_width - 4.0) / count as f32 - 4.0;
-    fitted.clamp(96.0, 160.0)
+    fitted.clamp(112.0, 188.0)
 }
 
-pub const SIDEBAR_FILTER_Y: f32 = 76.0;
+pub const SIDEBAR_FILTER_Y: f32 = 80.0;
 pub const SIDEBAR_FILTER_H: f32 = 28.0;
-pub const SIDEBAR_TREE_Y: f32 = 112.0;
+pub const SIDEBAR_TREE_Y: f32 = 116.0;
 pub const SIDEBAR_ROW_H: f32 = 24.0;
 pub const PROJECT_SEARCH_ROW_H: f32 = 40.0;
 
@@ -6568,7 +6735,9 @@ impl ProjectSearchLayout {
 #[cfg(test)]
 mod tests {
     use super::{
-        title_action_at, title_action_rect, ui_button_at, Renderer, TitleAction, UiButton,
+        gutter_width_for_lines, tab_plus_x, tab_strip_bounds, title_action_at, title_action_rect,
+        ui_button_at, visible_whole_rows, Renderer, TitleAction, UiButton, EDITOR_PAD_BOTTOM,
+        EDITOR_PAD_TOP,
     };
 
     #[test]
@@ -6587,7 +6756,7 @@ mod tests {
     #[test]
     fn title_actions_cover_disjoint_window_control_regions() {
         let width = 1280.0;
-        let title_height = 36.0;
+        let title_height = 40.0;
         let actions = [
             TitleAction::Theme,
             TitleAction::Search,
@@ -6598,28 +6767,28 @@ mod tests {
         for action in actions {
             let (left, _, button_width, _) = title_action_rect(action, width, title_height);
             assert_eq!(
-                title_action_at(width, title_height, left + button_width / 2.0, 18.0),
+                title_action_at(width, title_height, left + button_width / 2.0, 20.0),
                 Some(action)
             );
         }
         assert_eq!(
-            title_action_at(width, title_height, width - 204.0, 18.0),
+            title_action_at(width, title_height, width - 204.0, 20.0),
             None
         );
         let (close_x, _, close_width, _) =
             title_action_rect(TitleAction::Close, width, title_height);
         assert_eq!(close_x + close_width, width);
         assert_eq!(
-            title_action_at(width, title_height, close_x - 1.0, 18.0),
+            title_action_at(width, title_height, close_x - 1.0, 20.0),
             Some(TitleAction::Maximize)
         );
     }
 
     #[test]
     fn activity_rail_maps_explorer_command_panel_and_settings() {
-        let title_h = 36.0;
+        let title_h = 40.0;
         let activity_w = 44.0;
-        let status_top = 692.0;
+        let status_top = 694.0;
         assert_eq!(
             ui_button_at(
                 22.0,
@@ -6680,5 +6849,42 @@ mod tests {
             ),
             Some(UiButton::Activity(3))
         );
+    }
+
+    #[test]
+    fn visible_whole_rows_never_clips_partial_bottom_line() {
+        for height in [400.0_f32, 613.0, 720.0, 901.5] {
+            for line_h in [17.0_f32, 20.0, 23.0, 25.0] {
+                let top = 40.0;
+                let bottom = height - 26.0;
+                let rows = visible_whole_rows(top, bottom, line_h);
+                assert!(rows >= 1);
+                let last_bottom = top + EDITOR_PAD_TOP + rows as f32 * line_h;
+                assert!(
+                    last_bottom <= bottom - EDITOR_PAD_BOTTOM + 0.001,
+                    "height={height} line_h={line_h} rows={rows} last_bottom={last_bottom} limit={}",
+                    bottom - EDITOR_PAD_BOTTOM
+                );
+            }
+        }
+        let (strip_left, strip_right) = tab_strip_bounds(1280.0);
+        let plus_x = tab_plus_x(strip_left, strip_right, 2, 188.0, 4.0, 0.0);
+        assert!((plus_x - (strip_left + 188.0 * 2.0 + 4.0 + 6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn gutter_width_expands_for_large_line_counts() {
+        let w4 = gutter_width_for_lines(9_999, 48.0);
+        let w5 = gutter_width_for_lines(16_281, 48.0);
+        let w6 = gutter_width_for_lines(144_851, 48.0);
+        let w7 = gutter_width_for_lines(1_000_000, 48.0);
+        assert!(w4 < w5 && w5 < w6 && w6 < w7);
+        for (digits, width) in [(4, w4), (5, w5), (6, w6), (7, w7)] {
+            assert!(
+                width - 28.0 >= digits as f32 * 6.8,
+                "digits={digits} width={width} text_box={}",
+                width - 28.0
+            );
+        }
     }
 }

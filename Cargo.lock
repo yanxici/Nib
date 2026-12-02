@@ -2723,7 +2723,7 @@ dependencies = [
 
 [[package]]
 name = "nib-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "encoding_rs",
@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "nib-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "regex",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "nib-syntax"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "cc",
  "tree-sitter",
@@ -2773,7 +2773,7 @@ dependencies = [
 
 [[package]]
 name = "nib-ui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "criterion",
  "nib-core",

@@ -1124,13 +1124,6 @@ impl Document {
         self.text_line_count()
     }
 
-    pub fn max_line_chars(&self) -> usize {
-        match &self.large {
-            Some(_) => 0,
-            None => self.buffer.max_line_chars(),
-        }
-    }
-
     pub fn line_text(&self, line: usize) -> String {
         self.text_line_text(line)
     }

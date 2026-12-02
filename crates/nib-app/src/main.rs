@@ -115,15 +115,15 @@ use wrap::{WrapIndex, WrapRequest, WrapService};
 
 const VIRTUAL_TOTAL: usize = 1_000_000;
 const VIRTUAL_ROWS: usize = 64;
-const TITLE_HEIGHT: f32 = 36.0;
+const TITLE_HEIGHT: f32 = 40.0;
 const ACTIVITY_WIDTH: f32 = 44.0;
 const SIDEBAR_WIDTH: f32 = 248.0;
 const SIDEBAR_MIN_WIDTH: f32 = 160.0;
 const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 const SIDEBAR_DRAG_EDGE: f32 = 4.0;
 const GUTTER_WIDTH: f32 = 48.0;
-const TABBAR_HEIGHT: f32 = 36.0;
-const STATUS_HEIGHT: f32 = 28.0;
+const TABBAR_HEIGHT: f32 = 0.0;
+const STATUS_HEIGHT: f32 = 26.0;
 const FINDBAR_WIDTH: f32 = 480.0;
 const FINDBAR_ROW_HEIGHT: f32 = 44.0;
 const FINDBAR_REPLACE_HEIGHT: f32 = 84.0;
@@ -1018,23 +1018,21 @@ fn filter_completion_words(words: &[String], prefix: &str) -> Vec<String> {
     items
 }
 
+const HSCROLL_PAD_PX: f32 = 24.0;
+
 #[allow(clippy::too_many_arguments)]
 fn compute_horizontal_scroll(
     current_scroll_x: f32,
     sticky_max_content_px: f32,
     visible_max_line_px: f32,
-    doc_max_line_px: f32,
     cursor_px: f32,
     viewport_w: f32,
     mono_advance: f32,
     follow_cursor_x: bool,
+    dragging_hscroll: bool,
 ) -> (f32, f32, f32) {
-    let next_max_content_px = sticky_max_content_px
-        .max(visible_max_line_px)
-        .max(doc_max_line_px)
-        .max(cursor_px);
-    let max_scroll_x = (next_max_content_px + 32.0 - viewport_w).max(0.0);
-    let mut scroll_x = current_scroll_x;
+    let natural_content_px = visible_max_line_px.max(cursor_px);
+    let mut scroll_x = current_scroll_x.max(0.0);
     if follow_cursor_x {
         let margin = (mono_advance * 4.0).min(viewport_w * 0.25);
         if cursor_px < scroll_x {
@@ -1043,6 +1041,15 @@ fn compute_horizontal_scroll(
             scroll_x = (cursor_px - viewport_w + margin).max(0.0);
         }
     }
+    let next_max_content_px = if dragging_hscroll {
+        sticky_max_content_px.max(natural_content_px)
+    } else if scroll_x > 0.5 {
+        let min_for_scroll = (scroll_x + viewport_w - HSCROLL_PAD_PX).max(0.0);
+        natural_content_px.max(min_for_scroll)
+    } else {
+        natural_content_px
+    };
+    let max_scroll_x = (next_max_content_px + HSCROLL_PAD_PX - viewport_w).max(0.0);
     (
         scroll_x.clamp(0.0, max_scroll_x),
         max_scroll_x,
@@ -1391,38 +1398,68 @@ fn tab_hit_layout(
     )
 }
 
+fn compute_top_line_with_scrolloff(
+    current_top: usize,
+    cursor_row: usize,
+    visible_rows: usize,
+    total_rows: usize,
+    scrolloff: usize,
+) -> usize {
+    if visible_rows == 0 {
+        return current_top;
+    }
+    let effective_scrolloff = scrolloff.min(visible_rows.saturating_sub(1) / 2);
+    let max_top =
+        total_rows.saturating_sub(visible_rows.saturating_sub(effective_scrolloff).max(1));
+    let mut top = current_top.min(max_top);
+    if cursor_row < top.saturating_add(effective_scrolloff) {
+        top = cursor_row.saturating_sub(effective_scrolloff);
+    } else if cursor_row.saturating_add(effective_scrolloff) >= top.saturating_add(visible_rows) {
+        top = cursor_row
+            .saturating_add(1)
+            .saturating_add(effective_scrolloff)
+            .saturating_sub(visible_rows)
+            .min(max_top);
+    }
+    top
+}
+
 fn tab_hit_layout_scroll(
     x: f32,
     y: f32,
     logical_width: f32,
-    sidebar_visible: bool,
-    sidebar_width: f32,
+    _sidebar_visible: bool,
+    _sidebar_width: f32,
     tab_count: usize,
     scroll: f32,
 ) -> Option<TabHit> {
     if tab_count == 0 {
         return None;
     }
-    let editor_x = ACTIVITY_WIDTH + if sidebar_visible { sidebar_width } else { 0.0 };
-    let tab_y = TITLE_HEIGHT + 4.0;
     let tab_h = 28.0;
-    if y < tab_y || y >= tab_y + tab_h || x < editor_x + 4.0 {
+    let tab_y = (TITLE_HEIGHT - tab_h) / 2.0;
+    let (strip_left, strip_right) = render::tab_strip_bounds(logical_width);
+    if y < tab_y || y >= tab_y + tab_h || x < strip_left {
         return None;
     }
-    let tab_w = render::tab_width(logical_width - editor_x - 44.0, tab_count);
+    let tab_w = render::tab_width(strip_right - strip_left, tab_count);
     let gap = 4.0;
-    if x >= logical_width - 44.0 && x < logical_width - 18.0 {
+    let plus_x = render::tab_plus_x(strip_left, strip_right, tab_count, tab_w, gap, scroll);
+    if x >= plus_x && x < plus_x + render::TAB_PLUS_WIDTH {
         return Some(TabHit::Plus);
     }
-    let clip_left = editor_x + 4.0;
-    let clip_right = logical_width - 44.0;
-    let mut tab_x = clip_left - scroll.max(0.0);
+    if x >= strip_right {
+        return None;
+    }
+    let mut tab_x = strip_left - scroll.max(0.0);
     for index in 0..tab_count {
-        if tab_x > clip_right {
+        if tab_x > strip_right {
             break;
         }
-        if tab_x + tab_w > clip_left && x >= tab_x && x < tab_x + tab_w {
-            if x >= tab_x + tab_w - 20.0 {
+        let visible_left = tab_x.max(strip_left);
+        let visible_right = (tab_x + tab_w).min(strip_right);
+        if visible_right > visible_left && x >= visible_left && x < visible_right {
+            if x >= tab_x + tab_w - 22.0 {
                 return Some(TabHit::Close(index));
             }
             return Some(TabHit::Tab(index));
@@ -3114,7 +3151,16 @@ impl App {
 
     fn visible_rows(&self) -> usize {
         let rect = self.active_editor_rect();
-        (((rect.bottom - rect.top) / self.line_height).ceil() as usize + 1).max(1)
+        render::visible_whole_rows(rect.top, rect.bottom, self.line_height)
+    }
+
+    fn gutter_width(&self) -> f32 {
+        let total_lines = if self.model.mode == render::Mode::Virtual {
+            VIRTUAL_TOTAL
+        } else {
+            self.document.line_count()
+        };
+        render::gutter_width_for_lines(total_lines, GUTTER_WIDTH)
     }
 
     fn wrap_enabled(&self) -> bool {
@@ -3512,7 +3558,7 @@ impl App {
         } else {
             0.0
         };
-        let code_left = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
+        let code_left = ACTIVITY_WIDTH + sidebar_w + self.gutter_width() + render::EDITOR_CODE_GAP;
         let cursor = self.document.cursor();
         let text = self.document.cursor_line_text();
         let prefix_chars = self.completion_prefix.chars().count();
@@ -3524,7 +3570,7 @@ impl App {
             .sum::<f32>()
             * self.mono_advance;
         let row = self.wrap_cursor_row().saturating_sub(self.model.top_line);
-        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
+        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT + render::EDITOR_PAD_TOP;
         let status_top = height - STATUS_HEIGHT;
         let popup_width = 260.0f32.min((width - 24.0).max(120.0));
         let row_height = 22.0;
@@ -3781,7 +3827,12 @@ impl App {
                 continue;
             }
             let rect = rects[index];
-            let width = (((rect.right - rect.left - GUTTER_WIDTH - 24.0)
+            let gutter_w = self.gutter_width();
+            let width = (((rect.right
+                - rect.left
+                - gutter_w
+                - render::EDITOR_CODE_GAP
+                - render::EDITOR_PAD_RIGHT)
                 / self.mono_advance.max(1.0))
             .floor()
             .max(8.0)) as usize;
@@ -4820,14 +4871,9 @@ impl App {
             return 0;
         }
         let width = self.target_size.0 as f32 / self.scale;
-        let editor_x = ACTIVITY_WIDTH
-            + if self.sidebar_visible {
-                self.sidebar_width
-            } else {
-                0.0
-            };
-        let tab_w = render::tab_width(width - editor_x - 44.0, count);
-        tab_insert_index_at_position(x, count, tab_w, 4.0, editor_x + 4.0 - self.tab_scroll)
+        let (strip_left, strip_right) = render::tab_strip_bounds(width);
+        let tab_w = render::tab_width(strip_right - strip_left, count);
+        tab_insert_index_at_position(x, count, tab_w, 4.0, strip_left - self.tab_scroll)
     }
 
     fn finish_tab_drag(&mut self) {
@@ -4854,20 +4900,15 @@ impl App {
 
     fn ensure_active_tab_visible(&mut self) {
         let width = self.target_size.0 as f32 / self.scale;
-        let editor_x = ACTIVITY_WIDTH
-            + if self.sidebar_visible {
-                self.sidebar_width
-            } else {
-                0.0
-            };
         let count = self.tabs.len();
         if count == 0 {
             self.tab_scroll = 0.0;
             return;
         }
-        let tab_w = render::tab_width(width - editor_x - 44.0, count);
+        let (strip_left, strip_right) = render::tab_strip_bounds(width);
+        let viewport = (strip_right - strip_left).max(0.0);
+        let tab_w = render::tab_width(viewport, count);
         let gap = 4.0;
-        let viewport = (width - 44.0 - (editor_x + 4.0)).max(0.0);
         let total = count as f32 * (tab_w + gap) - gap;
         let max_scroll = (total - viewport).max(0.0);
         let left = self.active_tab as f32 * (tab_w + gap);
@@ -5027,11 +5068,18 @@ impl App {
                 .map(|index| index.row_for_line(cursor.line))
                 .unwrap_or(cursor.line)
         };
-        if cursor_row < self.model.top_line {
-            self.model.top_line = cursor_row;
-        } else if cursor_row >= self.model.top_line + visible_rows {
-            self.model.top_line = cursor_row + 1 - visible_rows;
-        }
+        let total_rows = self
+            .wrap_index
+            .as_ref()
+            .map(WrapIndex::total_rows)
+            .unwrap_or(line_count);
+        self.model.top_line = compute_top_line_with_scrolloff(
+            self.model.top_line,
+            cursor_row,
+            visible_rows,
+            total_rows,
+            render::SCROLLOFF_ROWS,
+        );
         let mut logical_lines = Vec::with_capacity(visible_rows);
         let mut segment_starts = Vec::with_capacity(visible_rows);
         let mut segment_last = Vec::with_capacity(visible_rows);
@@ -5115,7 +5163,6 @@ impl App {
                 units * self.mono_advance
             })
             .fold(0.0f32, f32::max);
-        let doc_max_line_px = self.document.max_line_chars() as f32 * self.mono_advance;
         let cursor_line_text = self.document.cursor_line_text();
         let cursor_px = cursor_line_text
             .chars()
@@ -5131,11 +5178,11 @@ impl App {
                 self.model.scroll_x,
                 self.max_content_px,
                 visible_max_line_px,
-                doc_max_line_px,
                 cursor_px,
                 viewport_w,
                 self.mono_advance,
                 follow_x,
+                self.hscrollbar_dragging,
             )
         };
         self.model.scroll_x = scroll_x;
@@ -5586,8 +5633,9 @@ impl App {
             cursor.line.saturating_sub(self.model.top_line)
         };
         let rect = self.active_editor_rect();
-        let logical_x = rect.left + GUTTER_WIDTH + 8.0 - self.model.scroll_x;
-        let logical_y = rect.top + row as f32 * self.line_height;
+        let logical_x =
+            rect.left + self.gutter_width() + render::EDITOR_CODE_GAP - self.model.scroll_x;
+        let logical_y = rect.top + render::EDITOR_PAD_TOP + row as f32 * self.line_height;
         let mut origin = POINT {
             x: (logical_x * scale).round() as i32,
             y: (logical_y * scale).round() as i32,
@@ -5935,10 +5983,27 @@ impl App {
         let before_scroll_x = self.model.scroll_x;
         let before_max_scroll_x = self.model.max_scroll_x;
         let before_has_hscroll = before_max_scroll_x > 0.5;
+        let before_gutter_w = render::gutter_width_for_lines(
+            self.model
+                .document
+                .as_ref()
+                .map(|document| document.total_lines)
+                .unwrap_or(1),
+            GUTTER_WIDTH,
+        );
         self.sync_model();
+        let after_gutter_w = render::gutter_width_for_lines(
+            self.model
+                .document
+                .as_ref()
+                .map(|document| document.total_lines)
+                .unwrap_or(1),
+            GUTTER_WIDTH,
+        );
         let hscroll_changed = (self.model.scroll_x - before_scroll_x).abs() > 0.01
             || (self.model.max_scroll_x > 0.5) != before_has_hscroll
-            || (self.model.max_scroll_x - before_max_scroll_x).abs() > 0.5;
+            || (self.model.max_scroll_x - before_max_scroll_x).abs() > 0.5
+            || (after_gutter_w - before_gutter_w).abs() > 0.5;
         self.update_text_geometry();
         let sync_elapsed = sync_start.elapsed().as_secs_f64() * 1000.0;
         let draw_start = Instant::now();
@@ -5976,7 +6041,7 @@ impl App {
         let logical_height = height as f32 / self.scale;
         let clip_top = damage_rows.map(|(first, _)| {
             let row = first.saturating_sub(self.model.top_line);
-            TITLE_HEIGHT + TABBAR_HEIGHT + row as f32 * self.line_height
+            TITLE_HEIGHT + TABBAR_HEIGHT + render::EDITOR_PAD_TOP + row as f32 * self.line_height
         });
         let clip = clip_top.map(|top| D2D_RECT_F {
             left: 0.0,
@@ -6172,10 +6237,16 @@ impl App {
         let rect = self.editor_rects()[index.min(1)];
         let visible_rows =
             (((rect.bottom - rect.top) / self.line_height).ceil() as usize + 1).max(1);
+        let gutter_w = self.gutter_width();
         let width_cells = if pane.wrap {
-            (((rect.right - rect.left - GUTTER_WIDTH - 24.0) / self.mono_advance.max(1.0))
-                .floor()
-                .max(8.0)) as usize
+            (((rect.right
+                - rect.left
+                - gutter_w
+                - render::EDITOR_CODE_GAP
+                - render::EDITOR_PAD_RIGHT)
+                / self.mono_advance.max(1.0))
+            .floor()
+            .max(8.0)) as usize
         } else {
             usize::MAX / 4
         };
@@ -8350,7 +8421,7 @@ impl App {
         if self.model.max_scroll_x > 0.5
             && logical_y >= active_rect.bottom - 12.0
             && logical_y < active_rect.bottom
-            && logical_x >= active_rect.left + GUTTER_WIDTH
+            && logical_x >= active_rect.left + self.gutter_width()
             && logical_x < active_rect.right - 12.0
         {
             if let Some((thumb_left, thumb_width, _, _, _)) = self.hscrollbar_metrics() {
@@ -8686,7 +8757,7 @@ impl App {
             .pane_at(x, y)
             .unwrap_or_else(|| self.active_pane_index());
         let rect = self.editor_rects()[pane];
-        let code_x = rect.left + GUTTER_WIDTH + 8.0;
+        let code_x = rect.left + self.gutter_width() + render::EDITOR_CODE_GAP;
         if y >= rect.top
             && y < rect.bottom
                 - if self.model.max_scroll_x > 0.5 {
@@ -8777,7 +8848,12 @@ impl App {
 
     fn editor_code_width(&self) -> f32 {
         let rect = self.active_editor_rect();
-        (rect.right - rect.left - GUTTER_WIDTH - 24.0).max(1.0)
+        (rect.right
+            - rect.left
+            - self.gutter_width()
+            - render::EDITOR_CODE_GAP
+            - render::EDITOR_PAD_RIGHT)
+            .max(1.0)
     }
 
     fn hscrollbar_metrics(&self) -> Option<(f32, f32, f32, f32, f32)> {
@@ -8786,7 +8862,7 @@ impl App {
             return None;
         }
         let rect = self.active_editor_rect();
-        let track_left = rect.left + GUTTER_WIDTH + 6.0;
+        let track_left = rect.left + self.gutter_width() + 6.0;
         let track_width = (rect.right - 14.0 - track_left).max(1.0);
         let code_w = self.editor_code_width();
         let content_width = code_w + max_scroll;
@@ -8929,7 +9005,7 @@ impl App {
         let hscrollbar_hover = self.model.max_scroll_x > 0.5
             && logical_y >= height - STATUS_HEIGHT - 12.0
             && logical_y < height - STATUS_HEIGHT
-            && logical_x >= ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH
+            && logical_x >= ACTIVITY_WIDTH + sidebar_w + self.gutter_width()
             && logical_x < width - 12.0;
         let (hovered, hovered_close) = match self.tab_hit_at(logical_x, logical_y) {
             Some(TabHit::Tab(index)) => (Some(index), false),
@@ -9379,14 +9455,11 @@ impl App {
                 self.switch_active_pane(pane);
             }
         }
-        let editor_x = ACTIVITY_WIDTH
-            + if self.sidebar_visible {
-                self.sidebar_width
-            } else {
-                0.0
-            };
-        if logical_x >= editor_x
-            && (TITLE_HEIGHT..TITLE_HEIGHT + TABBAR_HEIGHT).contains(&logical_y)
+        let width = self.target_size.0 as f32 / self.scale;
+        let (strip_left, strip_right) = render::tab_strip_bounds(width);
+        if logical_x >= strip_left
+            && logical_x < strip_right
+            && (0.0..TITLE_HEIGHT).contains(&logical_y)
         {
             self.scroll_tabs(delta);
             return;
@@ -9421,19 +9494,14 @@ impl App {
 
     fn scroll_tabs(&mut self, delta: i16) {
         let width = self.target_size.0 as f32 / self.scale;
-        let editor_x = ACTIVITY_WIDTH
-            + if self.sidebar_visible {
-                self.sidebar_width
-            } else {
-                0.0
-            };
         let count = self.tabs.len();
         if count == 0 {
             return;
         }
-        let tab_w = render::tab_width(width - editor_x - 44.0, count);
+        let (strip_left, strip_right) = render::tab_strip_bounds(width);
+        let viewport = (strip_right - strip_left).max(0.0);
+        let tab_w = render::tab_width(viewport, count);
         let gap = 4.0;
-        let viewport = (width - 44.0 - (editor_x + 4.0)).max(0.0);
         let total = count as f32 * (tab_w + gap) - gap;
         let max_scroll = (total - viewport).max(0.0);
         let step = (delta as f32 / 120.0) * (tab_w + gap) * 0.75;
@@ -9457,11 +9525,17 @@ impl App {
         let logical_x = x as f32 / self.scale;
         let logical_y = y as f32 / self.scale;
         let rect = self.active_editor_rect();
-        let code_x = rect.left + GUTTER_WIDTH + 8.0;
+        let code_x = rect.left + self.gutter_width() + render::EDITOR_CODE_GAP;
         if logical_y < rect.top || logical_y >= rect.bottom || logical_x < code_x {
             return None;
         }
-        let row = ((logical_y - rect.top) / self.line_height).floor() as usize;
+        let content_top = rect.top + render::EDITOR_PAD_TOP;
+        let max_row = self.visible_rows().saturating_sub(1);
+        let row = if logical_y < content_top {
+            0
+        } else {
+            (((logical_y - content_top) / self.line_height).floor() as usize).min(max_row)
+        };
         if self.wrap_active() {
             if let Some(index) = &self.wrap_index {
                 let visual_row = self.model.top_line + row;
@@ -9495,14 +9569,20 @@ impl App {
 
     fn fold_marker_at(&self, x: f32, y: f32) -> Option<usize> {
         let rect = self.active_editor_rect();
-        if y < rect.top
-            || y >= rect.bottom
-            || x < rect.left + GUTTER_WIDTH - 20.0
-            || x >= rect.left + GUTTER_WIDTH
+        let content_top = rect.top + render::EDITOR_PAD_TOP;
+        let content_bottom = rect.bottom - render::EDITOR_PAD_BOTTOM;
+        let gutter_w = self.gutter_width();
+        if y < content_top
+            || y >= content_bottom
+            || x < rect.left + gutter_w - 20.0
+            || x >= rect.left + gutter_w
         {
             return None;
         }
-        let row = ((y - rect.top) / self.line_height).floor() as usize;
+        let row = ((y - content_top) / self.line_height).floor() as usize;
+        if row >= self.visible_rows() {
+            return None;
+        }
         let visual_row = self.model.top_line + row;
         let line = if self.wrap_active() {
             self.wrap_index
@@ -9542,8 +9622,14 @@ impl App {
         } else if bottom {
             HTBOTTOM
         } else {
-            let title = (TITLE_HEIGHT * self.scale).round() as i32;
-            if y < rect.top + title && x < rect.right - (184.0 * self.scale) as i32 {
+            let logical_width = (rect.right - rect.left) as f32 / self.scale.max(0.1);
+            let logical_x = (x - rect.left) as f32 / self.scale.max(0.1);
+            let logical_y = (y - rect.top) as f32 / self.scale.max(0.1);
+            if logical_y < TITLE_HEIGHT
+                && render::title_action_at(logical_width, TITLE_HEIGHT, logical_x, logical_y)
+                    .is_none()
+                && self.tab_hit_at(logical_x, logical_y).is_none()
+            {
                 HTCAPTION
             } else {
                 HTCLIENT
@@ -11010,81 +11096,109 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        auto_pair_is_suppressed, auto_pair_should_skip, compute_horizontal_scroll, edit_damage,
-        filter_completion_words, ime_commit_required, include_bracket_match, line_comment_token,
-        matching_pair, moved_tab_active, paths_equal, remember_closed_tab, replaced_cursor_offset,
-        save_png, tab_hit_layout, tab_hit_layout_scroll, tab_insert_index_at_position,
-        welcome_recent_hit, Damage, Document, LanguageId, PaneState, Settings, SharedUi, TabHit,
-        WrapIndex, ACTIVITY_WIDTH, SIDEBAR_WIDTH, TITLE_HEIGHT,
+        auto_pair_is_suppressed, auto_pair_should_skip, compute_horizontal_scroll,
+        compute_top_line_with_scrolloff, edit_damage, filter_completion_words, ime_commit_required,
+        include_bracket_match, line_comment_token, matching_pair, moved_tab_active, paths_equal,
+        remember_closed_tab, replaced_cursor_offset, save_png, tab_hit_layout,
+        tab_hit_layout_scroll, tab_insert_index_at_position, welcome_recent_hit, Damage, Document,
+        LanguageId, PaneState, Settings, SharedUi, TabHit, WrapIndex, ACTIVITY_WIDTH,
+        SIDEBAR_WIDTH, TITLE_HEIGHT,
     };
+    use crate::render;
     use std::cell::RefCell;
     use std::io::BufReader;
     use std::path::PathBuf;
     use std::rc::Rc;
 
     #[test]
-    fn tab_hit_uses_the_visible_sidebar_width() {
+    fn tab_hit_maps_merged_top_bar_tabs_close_and_plus() {
         let width = 1280.0;
-        let y = TITLE_HEIGHT + 10.0;
+        let y = TITLE_HEIGHT / 2.0;
+        let (strip_left, strip_right) = render::tab_strip_bounds(width);
+        let tab_w = render::tab_width(strip_right - strip_left, 2);
 
-        // Hidden sidebar: the first tab starts right after the activity bar.
-        assert_eq!(
-            tab_hit_layout(ACTIVITY_WIDTH + 8.0, y, width, false, SIDEBAR_WIDTH, 2),
-            Some(TabHit::Tab(0))
-        );
-        assert_eq!(
-            tab_hit_layout(
-                ACTIVITY_WIDTH + 4.0 + 160.0 + 4.0 + 8.0,
-                y,
-                width,
-                false,
-                SIDEBAR_WIDTH,
-                2
-            ),
-            Some(TabHit::Tab(1))
-        );
-        assert_eq!(
-            tab_hit_layout(
-                ACTIVITY_WIDTH + 4.0 + 160.0 - 10.0,
-                y,
-                width,
-                false,
-                SIDEBAR_WIDTH,
-                2
-            ),
-            Some(TabHit::Close(0))
-        );
-
-        // Visible sidebar: the same origin is inside the sidebar, not the tab bar.
-        assert_eq!(
-            tab_hit_layout(ACTIVITY_WIDTH + 8.0, y, width, true, SIDEBAR_WIDTH, 2),
-            None
-        );
-        assert_eq!(
-            tab_hit_layout(
-                ACTIVITY_WIDTH + SIDEBAR_WIDTH + 8.0,
-                y,
-                width,
-                true,
-                SIDEBAR_WIDTH,
-                2
-            ),
-            Some(TabHit::Tab(0))
-        );
+        // Tabs live in the unified top bar regardless of sidebar visibility.
+        for sidebar_visible in [false, true] {
+            assert_eq!(
+                tab_hit_layout(
+                    strip_left + 8.0,
+                    y,
+                    width,
+                    sidebar_visible,
+                    SIDEBAR_WIDTH,
+                    2
+                ),
+                Some(TabHit::Tab(0))
+            );
+            assert_eq!(
+                tab_hit_layout(
+                    strip_left + tab_w - 10.0,
+                    y,
+                    width,
+                    sidebar_visible,
+                    SIDEBAR_WIDTH,
+                    2
+                ),
+                Some(TabHit::Close(0))
+            );
+            assert_eq!(
+                tab_hit_layout(
+                    strip_left + tab_w + 4.0 + 8.0,
+                    y,
+                    width,
+                    sidebar_visible,
+                    SIDEBAR_WIDTH,
+                    2
+                ),
+                Some(TabHit::Tab(1))
+            );
+            let plus_x = render::tab_plus_x(strip_left, strip_right, 2, tab_w, 4.0, 0.0);
+            assert_eq!(
+                tab_hit_layout(plus_x + 10.0, y, width, sidebar_visible, SIDEBAR_WIDTH, 2),
+                Some(TabHit::Plus)
+            );
+            // Empty caption drag space to the right of '+' does not hit any tab.
+            assert_eq!(
+                tab_hit_layout(
+                    plus_x + render::TAB_PLUS_WIDTH + 40.0,
+                    y,
+                    width,
+                    sidebar_visible,
+                    SIDEBAR_WIDTH,
+                    2
+                ),
+                None
+            );
+        }
     }
 
     #[test]
     fn tab_hit_respects_horizontal_scroll() {
-        let y = TITLE_HEIGHT + 10.0;
-        let x = ACTIVITY_WIDTH + 12.0;
+        let width = 640.0;
+        let y = TITLE_HEIGHT / 2.0;
+        let (strip_left, strip_right) = render::tab_strip_bounds(width);
+        let tab_w = render::tab_width(strip_right - strip_left, 10);
+        let x = strip_left + 12.0;
         assert_eq!(
-            tab_hit_layout_scroll(x, y, 500.0, false, SIDEBAR_WIDTH, 10, 0.0),
+            tab_hit_layout_scroll(x, y, width, false, SIDEBAR_WIDTH, 10, 0.0),
             Some(TabHit::Tab(0))
         );
         assert_eq!(
-            tab_hit_layout_scroll(x, y, 500.0, false, SIDEBAR_WIDTH, 10, 100.0),
+            tab_hit_layout_scroll(x, y, width, false, SIDEBAR_WIDTH, 10, tab_w + 4.0),
             Some(TabHit::Tab(1))
         );
+    }
+
+    #[test]
+    fn scrolloff_protects_bottom_and_eof_lines() {
+        // Short file stays pinned at top 0.
+        assert_eq!(compute_top_line_with_scrolloff(0, 4, 24, 5, 3), 0);
+        // Moving into bottom 3-line protection band scrolls ahead.
+        assert_eq!(compute_top_line_with_scrolloff(0, 21, 24, 100, 3), 1);
+        // Reaching EOF preserves 3 lines of breathing space below the last line.
+        assert_eq!(compute_top_line_with_scrolloff(0, 99, 24, 100, 3), 79);
+        // Moving back into top 3-line protection band scrolls up smoothly.
+        assert_eq!(compute_top_line_with_scrolloff(79, 80, 24, 100, 3), 77);
     }
 
     #[test]
@@ -11314,18 +11428,41 @@ mod tests {
 
     #[test]
     fn horizontal_scroll_stays_fixed_across_short_lines_during_vertical_scroll() {
-        // User scrolled right to 900 px on a wide log line (2000 px), then scrolled down
+        // User scrolled right to 900 px on a wide log line, then scrolled down
         // into a section where visible lines are only 200 px wide and cursor is at col 0.
         let (scroll_x, max_scroll_x, sticky) =
-            compute_horizontal_scroll(900.0, 2000.0, 200.0, 0.0, 0.0, 800.0, 8.0, false);
+            compute_horizontal_scroll(900.0, 2000.0, 200.0, 0.0, 800.0, 8.0, false, false);
         assert!((scroll_x - 900.0).abs() < 0.01);
-        assert!((max_scroll_x - 1232.0).abs() < 0.01);
-        assert!((sticky - 2000.0).abs() < 0.01);
+        // Max scroll does not inflate beyond the current horizontal view into blank void.
+        assert!((max_scroll_x - 900.0).abs() < 0.01);
+        assert!((sticky - 1676.0).abs() < 0.01);
 
-        // When user explicitly presses Left/Right/Home or edits, cursor following kicks in.
-        let (followed, _, _) =
-            compute_horizontal_scroll(scroll_x, sticky, 200.0, 0.0, 0.0, 800.0, 8.0, true);
+        // When user explicitly presses Left/Right/Home or edits, cursor following kicks in
+        // and the horizontal scroll range shrinks cleanly back to the visible lines.
+        let (followed, shrunk_max, shrunk_sticky) =
+            compute_horizontal_scroll(scroll_x, sticky, 200.0, 0.0, 800.0, 8.0, true, false);
         assert!((followed - 0.0).abs() < 0.01);
+        assert!((shrunk_max - 0.0).abs() < 0.01);
+        assert!((shrunk_sticky - 200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn horizontal_scroll_matches_visible_lines_and_freezes_only_during_drag() {
+        // When scroll_x == 0 and visible lines fit in viewport, no horizontal scrollbar exists.
+        let (scroll_x, max_scroll_x, _) =
+            compute_horizontal_scroll(0.0, 8000.0, 650.0, 0.0, 800.0, 8.0, false, false);
+        assert_eq!(scroll_x, 0.0);
+        assert_eq!(max_scroll_x, 0.0);
+
+        // When a visible line exceeds the viewport, max_scroll_x stops right after its end + pad.
+        let (_, max_scroll_x, _) =
+            compute_horizontal_scroll(0.0, 8000.0, 1000.0, 0.0, 800.0, 8.0, false, false);
+        assert!((max_scroll_x - 224.0).abs() < 0.01);
+
+        // While actively dragging the scrollbar thumb, sticky width stays frozen to prevent jump.
+        let (_, drag_max, _) =
+            compute_horizontal_scroll(400.0, 2000.0, 600.0, 0.0, 800.0, 8.0, false, true);
+        assert!((drag_max - 1224.0).abs() < 0.01);
     }
 
     #[test]
