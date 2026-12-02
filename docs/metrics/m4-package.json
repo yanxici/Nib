@@ -1,118 +1,37 @@
-﻿{
-    "generated_at":  "2026-12-01T23:00:33.0953568+08:00",
-    "version":  "0.1.3",
-    "exe":  {
-                "path":  "D:\\Nib\\target\\release\\nib-app.exe",
-                "bytes":  11695616,
-                "sha256":  "1AAB100217480665B39DBAA56CBFD87DBFAA27A2384640115A1B7873D4ED25EA",
-                "signature":  "NotSigned"
-            },
-    "portable_zip":  {
-                         "path":  "D:\\Nib\\dist\\Nib-0.1.3-portable.zip",
-                         "bytes":  1997313,
-                         "sha256":  "3F6BFCF790984EB36A5DDD491946C78CF6234F0CC5E0507861211950BCE80420",
-                         "signature":  "UnknownError"
-                     },
-    "installer":  {
-                      "path":  "D:\\Nib\\dist\\Nib-Setup-0.1.3.exe",
-                      "bytes":  3370953,
-                      "sha256":  "3AA254FCA62C683BDDB1D5076BABF72E952C5B04209ECEF1DA5A5B5EA6220826",
-                      "signature":  "NotSigned"
-                  },
-    "sha256sums":  {
-                       "path":  "D:\\Nib\\dist\\SHA256SUMS.txt",
-                       "bytes":  176,
-                       "sha256":  "3BB66017471322BC98BE7D0D986E44B279F78632D029DC0977CAC32380F670B6",
-                       "signature":  "UnknownError"
-                   },
-    "inno_setup":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Inno Setup 6\\ISCC.exe",
-    "signing_interface":  {
-                              "sign_tool_env":  "NIB_SIGNTOOL",
-                              "certificate_sha1_env":  "NIB_CERT_SHA1",
-                              "pfx_path_env":  "NIB_PFX_PATH",
-                              "timestamp_url_env":  "NIB_TIMESTAMP_URL",
-                              "signed":  false
-                          },
-    "portable_smoke":  {
-                           "started_at":  "2026-12-01T23:00:24.4492745+08:00",
-                           "portable":  true,
-                           "settings_path":  "D:\\Nib\\dist\\Nib-0.1.3-portable\\NibData\\settings.toml",
-                           "settings_exists":  true,
-                           "settings":  "theme = \"dark\"\nfont_size = 15\nline_width = 120\nsidebar_width = 248\nauto_check_updates = true\nshortcut.new = \"Ctrl+N\"\nshortcut.open = \"Ctrl+O\"\nshortcut.save = \"Ctrl+S\"\nshortcut.save_as = \"Ctrl+Shift+S\"\nshortcut.find = \"Ctrl+F\"\nshortcut.replace = \"Ctrl+H\"\nshortcut.goto = \"Ctrl+G\"\nshortcut.command_palette = \"Ctrl+Alt+P\"\nshortcut.next_tab = \"Ctrl+Tab\"\nshortcut.previous_tab = \"Ctrl+Shift+Tab\"\nshortcut.close_tab = \"Ctrl+W\"\nshortcut.toggle_theme = \"Ctrl+Shift+D\"\nshortcut.settings = \"Ctrl+Comma\"\nshortcut.check_update = \"Ctrl+Shift+U\"\n",
-                           "palette_rebound":  true,
-                           "theme_dark":  true,
-                           "font_15":  true,
-                           "width_120":  true,
-                           "screenshots":  [
-                                               "editor-dark.png",
-                                               "palette-light.png",
-                                               "palette-rebound.png",
-                                               "settings-dark.png",
-                                               "settings-light.png",
-                                               "window.png"
-                                           ],
-                           "log_tail":  [
-                                            "1796137230770 +6109.175ms tsf_keydown eaten=false",
-                                            "1796137230770 +6109.917ms GetStatus ",
-                                            "1796137230771 +6110.168ms GetStatus ",
-                                            "1796137230771 +6110.412ms GetStatus ",
-                                            "1796137230771 +6110.818ms GetStatus ",
-                                            "1796137230772 +6111.116ms GetStatus ",
-                                            "1796137230772 +6111.549ms GetStatus ",
-                                            "1796137230772 +6111.971ms GetStatus ",
-                                            "1796137230773 +6112.297ms GetStatus ",
-                                            "1796137230773 +6112.609ms GetStatus ",
-                                            "1796137230773 +6112.890ms GetStatus ",
-                                            "1796137230774 +6113.175ms GetStatus ",
-                                            "1796137230774 +6113.432ms GetStatus ",
-                                            "1796137230780 +6119.819ms app_wm_char code=0x1B",
-                                            "1796137230782 +6121.272ms GetStatus ",
-                                            "1796137230782 +6121.603ms RequestLock flags=0x6",
-                                            "1796137230782 +6121.915ms GetTextExt range=0..0 doc=0..0",
-                                            "1796137230783 +6122.243ms GetStatus ",
-                                            "1796137230783 +6122.511ms RequestLock flags=0x6",
-                                            "1796137230783 +6122.753ms GetTextExt range=0..0 doc=0..0",
-                                            "1796137230784 +6123.032ms GetStatus ",
-                                            "1796137230784 +6123.307ms RequestLock flags=0x6",
-                                            "1796137230784 +6123.575ms GetTextExt range=0..0 doc=0..0",
-                                            "1796137230791 +6130.179ms GetStatus ",
-                                            "1796137230791 +6130.555ms RequestLock flags=0x6",
-                                            "1796137231177 +6516.429ms app_keydown vk=0x7B",
-                                            "1796137231177 +6516.753ms tsf_keydown eaten=false",
-                                            "1796137231573 +6912.483ms app_keydown vk=0x11",
-                                            "1796137231573 +6912.789ms tsf_keydown eaten=false",
-                                            "1796137231602 +6941.047ms app_keydown vk=0x12",
-                                            "1796137231602 +6941.353ms tsf_keydown eaten=false",
-                                            "1796137231615 +6954.918ms app_keydown vk=0x50",
-                                            "1796137232038 +7377.288ms app_keydown vk=0x7B",
-                                            "1796137232038 +7377.626ms tsf_keydown eaten=false",
-                                            "1796137232433 +7772.369ms app_keydown vk=0x1B",
-                                            "1796137232433 +7772.673ms tsf_keydown eaten=false",
-                                            "1796137232433 +7772.968ms GetStatus ",
-                                            "1796137232434 +7773.289ms GetStatus ",
-                                            "1796137232434 +7773.701ms GetStatus ",
-                                            "1796137232435 +7774.019ms GetStatus ",
-                                            "1796137232435 +7774.338ms GetStatus ",
-                                            "1796137232435 +7774.861ms GetStatus ",
-                                            "1796137232436 +7775.304ms GetStatus ",
-                                            "1796137232436 +7775.627ms GetStatus ",
-                                            "1796137232436 +7775.878ms GetStatus ",
-                                            "1796137232437 +7776.104ms GetStatus ",
-                                            "1796137232437 +7776.329ms GetStatus ",
-                                            "1796137232437 +7776.574ms GetStatus ",
-                                            "1796137232444 +7783.225ms app_wm_char code=0x1B",
-                                            "1796137232445 +7784.959ms GetStatus ",
-                                            "1796137232446 +7785.294ms RequestLock flags=0x6",
-                                            "1796137232446 +7785.559ms GetTextExt range=0..0 doc=0..0",
-                                            "1796137232446 +7785.863ms GetStatus ",
-                                            "1796137232447 +7786.166ms RequestLock flags=0x6",
-                                            "1796137232447 +7786.486ms GetTextExt range=0..0 doc=0..0",
-                                            "1796137232447 +7786.816ms GetStatus ",
-                                            "1796137232448 +7787.087ms RequestLock flags=0x6",
-                                            "1796137232448 +7787.354ms GetTextExt range=0..0 doc=0..0",
-                                            "1796137232455 +7794.383ms GetStatus ",
-                                            "1796137232455 +7794.870ms RequestLock flags=0x6"
-                                        ],
-                           "finished_at":  "2026-12-01T23:00:32.7523025+08:00"
-                       }
+{
+  "generated_at": "2026-12-02T11:05:53.5324266+08:00",
+  "version": "0.1.4",
+  "exe": {
+    "path": "D:\\Nib\\target\\release\\nib-app.exe",
+    "bytes": 23176192,
+    "sha256": "CB8D6B78F2796BB929ADCAD3293DA53ACE9E5A524DCE5D6EEAE919A5F90444AB",
+    "signature": "NotSigned"
+  },
+  "portable_zip": {
+    "path": "D:\\Nib\\dist\\Nib-0.1.4-portable.zip",
+    "bytes": 3421017,
+    "sha256": "01FC6EA485C7E50138C76E4728666976D0DA4B2F9F568ED2BEB4B17807DA74ED",
+    "signature": "UnknownError"
+  },
+  "installer": {
+    "path": "D:\\Nib\\dist\\Nib-Setup-0.1.4.exe",
+    "bytes": 4180825,
+    "sha256": "49894016A4026E5B6CE300C78E0597D64AB7B3163F33F3E9667600398E2960AB",
+    "signature": "NotSigned"
+  },
+  "sha256sums": {
+    "path": "D:\\Nib\\dist\\SHA256SUMS.txt",
+    "bytes": 176,
+    "sha256": "26B6B84BA8DA42C631CBD4FCC7C9C317F382F61DBC46A19EAD789CE71A740710",
+    "signature": "UnknownError"
+  },
+  "inno_setup": "C:\\Users\\yuzhu22\\AppData\\Local\\Programs\\Inno Setup 6\\ISCC.exe",
+  "signing_interface": {
+    "sign_tool_env": "NIB_SIGNTOOL",
+    "certificate_sha1_env": "NIB_CERT_SHA1",
+    "pfx_path_env": "NIB_PFX_PATH",
+    "timestamp_url_env": "NIB_TIMESTAMP_URL",
+    "signed": false
+  },
+  "portable_smoke": null
 }

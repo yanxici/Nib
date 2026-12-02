@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
@@ -9,11 +10,37 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::SystemTime;
 
 use nib_core::search::{SearchOptions, SearchResult};
-use nib_core::{Buffer, Position};
+use nib_core::{Buffer, BufferSnapshot, Position};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Globalization::{
+    GetACP, MultiByteToWideChar, WideCharToMultiByte, CP_ACP, MB_ERR_INVALID_CHARS,
+    WC_NO_BEST_FIT_CHARS,
+};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
 };
+
+pub fn decode_bytes(bytes: Vec<u8>) -> Result<(Encoding, String), String> {
+    decode_detected(bytes).map(|(detection, text)| (detection.encoding, text))
+}
+
+pub fn detect_text_line_ending(text: &str) -> (LineEnding, bool) {
+    detect_line_ending(text, None)
+}
+
+pub fn encode_text(
+    text: &str,
+    encoding: Encoding,
+    line_ending: LineEnding,
+    allow_lossy: bool,
+) -> Result<Vec<u8>, String> {
+    let text = match line_ending {
+        LineEnding::Lf => text.to_string(),
+        LineEnding::CrLf => text.replace('\n', "\r\n"),
+        LineEnding::Cr => text.replace('\n', "\r"),
+    };
+    Ok(encode_report(&text, encoding, allow_lossy)?.bytes)
+}
 
 const MAX_UNDO_STEPS: usize = 10_000;
 pub const LARGE_FILE_READ_ONLY_BYTES: usize = 50 * 1024 * 1024;
@@ -26,6 +53,8 @@ pub enum Encoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    WindowsAnsi,
+    Gb18030,
 }
 
 impl Encoding {
@@ -35,7 +64,21 @@ impl Encoding {
             Self::Utf8Bom => "UTF-8 BOM",
             Self::Utf16Le => "UTF-16 LE",
             Self::Utf16Be => "UTF-16 BE",
+            Self::WindowsAnsi => "Windows ACP",
+            Self::Gb18030 => "GB18030",
         }
+    }
+
+    pub fn with_bom(self, enabled: bool) -> Self {
+        match (self, enabled) {
+            (Self::Utf8, true) | (Self::Utf8Bom, true) => Self::Utf8Bom,
+            (Self::Utf8, false) | (Self::Utf8Bom, false) => Self::Utf8,
+            (other, _) => other,
+        }
+    }
+
+    pub fn has_bom(self) -> bool {
+        matches!(self, Self::Utf8Bom | Self::Utf16Le | Self::Utf16Be)
     }
 }
 
@@ -43,6 +86,7 @@ impl Encoding {
 pub enum LineEnding {
     Lf,
     CrLf,
+    Cr,
 }
 
 impl LineEnding {
@@ -50,8 +94,17 @@ impl LineEnding {
         match self {
             Self::Lf => "LF",
             Self::CrLf => "CRLF",
+            Self::Cr => "CR",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EncodingDetection {
+    pub encoding: Encoding,
+    pub line_ending: LineEnding,
+    pub had_bom: bool,
+    pub mixed_line_endings: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +132,14 @@ pub struct Cursor {
     pub anchor: Position,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ViewSnapshot {
+    pub cursor: Position,
+    pub anchor: Position,
+    pub preferred_column: Option<usize>,
+    pub extra_cursors: Vec<Cursor>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MoveDirection {
     Left,
@@ -101,9 +162,44 @@ pub struct TextChange {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaseMode {
+    Upper,
+    Lower,
+    Title,
+}
+
+fn title_case(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut at_word_start = true;
+    for character in text.chars() {
+        if character.is_alphanumeric() {
+            if at_word_start {
+                output.extend(character.to_uppercase());
+            } else {
+                output.extend(character.to_lowercase());
+            }
+            at_word_start = false;
+        } else {
+            output.push(character);
+            at_word_start = true;
+        }
+    }
+    output
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FileStamp {
     pub modified: Option<SystemTime>,
     pub len: u64,
+}
+
+pub struct DocumentBackupSnapshot {
+    pub buffer: BufferSnapshot,
+    pub path: Option<PathBuf>,
+    pub encoding: Encoding,
+    pub line_ending: LineEnding,
+    pub revision: u64,
+    pub stamp: Option<FileStamp>,
 }
 
 struct Mapping {
@@ -454,17 +550,13 @@ impl LargeText {
         let position = self.char_to_position(char_offset)?;
         let start = self.line_start(position.line)?;
         let line = self.line_bytes(position.line)?;
-        let byte_in_line: usize = String::from_utf8_lossy(line)
-            .chars()
-            .take(position.column)
-            .map(char::len_utf8)
-            .sum();
-        Some(start + byte_in_line)
+        Some(start + byte_offset_for_column(line, position.column))
     }
 
     fn slice_chars(&self, start: usize, end: usize) -> Option<String> {
-        let start = self.char_to_byte(start)?;
-        let end = self.char_to_byte(end)?;
+        let bytes = self.bytes();
+        let start = self.char_to_byte(start)?.min(bytes.len());
+        let end = self.char_to_byte(end)?.min(bytes.len()).max(start);
         Some(String::from_utf8_lossy(&self.bytes()[start..end]).into_owned())
     }
 
@@ -472,6 +564,46 @@ impl LargeText {
         self.finish();
         String::from_utf8_lossy(self.bytes()).into_owned()
     }
+}
+
+/// Return the byte offset for a character column, counting each maximal
+/// invalid UTF-8 subsequence as one replacement character, matching
+/// `String::from_utf8_lossy` / `chars_in_line`.
+fn byte_offset_for_column(bytes: &[u8], column: usize) -> usize {
+    let mut offset = 0usize;
+    let mut chars = 0usize;
+    while offset < bytes.len() {
+        if chars >= column {
+            return offset;
+        }
+        match std::str::from_utf8(&bytes[offset..]) {
+            Ok(rest) => {
+                for character in rest.chars() {
+                    if chars >= column {
+                        return offset;
+                    }
+                    offset += character.len_utf8();
+                    chars += 1;
+                }
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                for character in String::from_utf8_lossy(&bytes[offset..offset + valid]).chars() {
+                    if chars >= column {
+                        return offset;
+                    }
+                    offset += character.len_utf8();
+                    chars += 1;
+                }
+                if chars >= column {
+                    return offset;
+                }
+                chars += 1;
+                offset += error.error_len().unwrap_or(bytes.len() - offset);
+            }
+        }
+    }
+    offset
 }
 
 impl Drop for LargeText {
@@ -528,6 +660,10 @@ fn chars_in_line(bytes: &[u8]) -> usize {
         .count()
 }
 
+fn normalize_large_search_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn checkpoint_for_chars(checkpoints: &[Checkpoint], chars: usize) -> Checkpoint {
     let index = match checkpoints.binary_search_by_key(&chars, |checkpoint| checkpoint.chars) {
         Ok(index) => index,
@@ -542,8 +678,11 @@ pub struct Document {
     path: Option<PathBuf>,
     encoding: Encoding,
     line_ending: LineEnding,
+    had_bom: bool,
+    mixed_line_endings: bool,
     read_only: bool,
     dirty: bool,
+    recovery_conflict: bool,
     cursor: Position,
     anchor: Position,
     preferred_column: Option<usize>,
@@ -552,6 +691,7 @@ pub struct Document {
     redo: Vec<Transaction>,
     disk_stamp: Option<FileStamp>,
     revision: u64,
+    last_change: Option<TextChange>,
 }
 
 impl Document {
@@ -568,8 +708,11 @@ impl Document {
             path: None,
             encoding: Encoding::Utf8,
             line_ending,
+            had_bom: false,
+            mixed_line_endings: false,
             read_only: false,
             dirty: false,
+            recovery_conflict: false,
             cursor: Position::default(),
             anchor: Position::default(),
             preferred_column: None,
@@ -578,6 +721,7 @@ impl Document {
             redo: Vec::new(),
             disk_stamp: None,
             revision: 0,
+            last_change: None,
         }
     }
 
@@ -593,6 +737,9 @@ impl Document {
             .read_to_end(&mut header)
             .map_err(|error| format!("读取文件头失败: {error}"))?;
         let utf16 = header.starts_with(&[0xFF, 0xFE]) || header.starts_with(&[0xFE, 0xFF]);
+        if len > LARGE_FILE_READ_ONLY_BYTES && utf16 {
+            return Err("超过 50 MB 的 UTF-16 文件暂不支持只读映射".to_string());
+        }
         if len > LARGE_FILE_READ_ONLY_BYTES && !utf16 {
             let bom = usize::from(header.starts_with(&[0xEF, 0xBB, 0xBF])) * 3;
             let large = LargeText::open(file, len, bom)?;
@@ -608,8 +755,11 @@ impl Document {
                 path: Some(path.to_path_buf()),
                 encoding,
                 line_ending,
+                had_bom: bom > 0,
+                mixed_line_endings: false,
                 read_only: true,
                 dirty: false,
+                recovery_conflict: false,
                 cursor: Position::default(),
                 anchor: Position::default(),
                 preferred_column: None,
@@ -618,12 +768,14 @@ impl Document {
                 redo: Vec::new(),
                 disk_stamp: file_stamp(path),
                 revision: 0,
+                last_change: None,
             });
         }
         let bytes = fs::read(path).map_err(|error| format!("读取失败: {error}"))?;
         let read_only = bytes.len() > LARGE_FILE_READ_ONLY_BYTES;
-        let (encoding, text) = decode(bytes)?;
-        let (line_ending, has_carriage_return) = detect_line_ending(&text);
+        let (detection, text) = decode_detected(bytes)?;
+        let (line_ending, has_carriage_return) =
+            detect_line_ending(&text, Some(detection.line_ending));
         let text = if has_carriage_return {
             normalize_newlines(&text)
         } else {
@@ -634,10 +786,13 @@ impl Document {
             buffer,
             large: None,
             path: Some(path.to_path_buf()),
-            encoding,
+            encoding: detection.encoding,
             line_ending,
+            had_bom: detection.had_bom,
+            mixed_line_endings: detection.mixed_line_endings,
             read_only,
             dirty: false,
+            recovery_conflict: false,
             cursor: Position::default(),
             anchor: Position::default(),
             preferred_column: None,
@@ -646,6 +801,7 @@ impl Document {
             redo: Vec::new(),
             disk_stamp: file_stamp(path),
             revision: 0,
+            last_change: None,
         })
     }
 
@@ -669,15 +825,179 @@ impl Document {
     }
 
     fn write_to(&mut self, path: &Path) -> Result<(), String> {
+        self.write_to_with(path, self.encoding, self.line_ending, false)
+    }
+
+    fn write_to_with(
+        &mut self,
+        path: &Path,
+        encoding: Encoding,
+        line_ending: LineEnding,
+        allow_lossy: bool,
+    ) -> Result<(), String> {
+        if self.recovery_conflict && self.path.as_deref() == Some(path) {
+            return Err("恢复内容与原文件存在冲突；请使用“另存为”避免覆盖".to_string());
+        }
         let text = self.buffer.to_string();
-        let text = match self.line_ending {
+        let text = match line_ending {
             LineEnding::Lf => text,
             LineEnding::CrLf => text.replace('\n', "\r\n"),
+            LineEnding::Cr => text.replace('\n', "\r"),
         };
-        let bytes = encode(&text, self.encoding);
-        fs::write(path, bytes).map_err(|error| format!("保存失败: {error}"))?;
+        let report = encode_report(&text, encoding, allow_lossy)?;
+        crate::atomic::write_atomic(path, &report.bytes)?;
+        self.encoding = encoding;
+        self.line_ending = line_ending;
+        self.had_bom = encoding.has_bom();
         self.dirty = false;
+        self.recovery_conflict = false;
         self.disk_stamp = file_stamp(path);
+        Ok(())
+    }
+
+    pub fn backup_snapshot(&self) -> Option<DocumentBackupSnapshot> {
+        if self.read_only || !self.dirty || self.large.is_some() {
+            return None;
+        }
+        Some(DocumentBackupSnapshot {
+            buffer: self.buffer.snapshot(),
+            path: self.path.clone(),
+            encoding: self.encoding,
+            line_ending: self.line_ending,
+            revision: self.revision,
+            stamp: self.disk_stamp,
+        })
+    }
+
+    pub fn word_index_snapshot(&self) -> Option<(u64, BufferSnapshot)> {
+        if self.large.is_some() {
+            return None;
+        }
+        Some((self.revision, self.buffer.snapshot()))
+    }
+
+    pub fn wrap_snapshot(&self) -> Option<BufferSnapshot> {
+        self.large.is_none().then(|| self.buffer.snapshot())
+    }
+
+    pub fn from_recovered(
+        text: &str,
+        path: Option<PathBuf>,
+        encoding: Encoding,
+        line_ending: LineEnding,
+        stamp: Option<FileStamp>,
+        conflict: bool,
+    ) -> Self {
+        let buffer = Buffer::from_text(&normalize_newlines(text));
+        let disk_stamp = path.as_deref().and_then(file_stamp);
+        Self {
+            buffer,
+            large: None,
+            path,
+            encoding,
+            line_ending,
+            had_bom: encoding.has_bom(),
+            mixed_line_endings: false,
+            read_only: false,
+            dirty: true,
+            recovery_conflict: conflict,
+            cursor: Position::default(),
+            anchor: Position::default(),
+            preferred_column: None,
+            extra_cursors: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            disk_stamp: stamp.or(disk_stamp),
+            revision: 0,
+            last_change: None,
+        }
+    }
+
+    pub fn has_recovery_conflict(&self) -> bool {
+        self.recovery_conflict
+    }
+
+    pub fn encoding_detection(&self) -> EncodingDetection {
+        EncodingDetection {
+            encoding: self.encoding,
+            line_ending: self.line_ending,
+            had_bom: self.had_bom,
+            mixed_line_endings: self.mixed_line_endings,
+        }
+    }
+
+    pub fn reopen_with_encoding(&mut self, encoding: Encoding) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Err("文档没有磁盘路径".to_string());
+        };
+        let bytes = fs::read(&path).map_err(|error| format!("读取失败: {error}"))?;
+        if bytes.len() > LARGE_FILE_READ_ONLY_BYTES {
+            return Err("大文件不能以指定编码重新打开".to_string());
+        }
+        let text = decode_forced(&bytes, encoding)?;
+        let (line_ending, _) = detect_line_ending(&text, None);
+        let buffer = Buffer::from_text(&normalize_newlines(&text));
+        self.buffer = buffer;
+        self.large = None;
+        self.encoding = encoding;
+        self.line_ending = line_ending;
+        self.had_bom = encoding.has_bom();
+        self.mixed_line_endings = false;
+        self.read_only = false;
+        self.dirty = false;
+        self.cursor = Position::default();
+        self.anchor = Position::default();
+        self.preferred_column = None;
+        self.extra_cursors.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.disk_stamp = file_stamp(&path);
+        self.revision = self.revision.wrapping_add(1);
+        self.last_change = None;
+        Ok(())
+    }
+
+    pub fn conversion_loss(
+        &self,
+        encoding: Encoding,
+        line_ending: LineEnding,
+    ) -> Result<usize, String> {
+        let text = self.buffer.to_string();
+        let text = match line_ending {
+            LineEnding::Lf => text,
+            LineEnding::CrLf => text.replace('\n', "\r\n"),
+            LineEnding::Cr => text.replace('\n', "\r"),
+        };
+        Ok(encode_report(&text, encoding, true)?.lossy_chars)
+    }
+
+    pub fn convert_and_save(
+        &mut self,
+        encoding: Encoding,
+        line_ending: LineEnding,
+        allow_lossy: bool,
+    ) -> Result<(), String> {
+        if self.read_only {
+            return Err("大文件以只读模式打开，不能转换编码".to_string());
+        }
+        let Some(path) = self.path.clone() else {
+            return Err("尚未指定文件路径".to_string());
+        };
+        self.write_to_with(&path, encoding, line_ending, allow_lossy)
+    }
+
+    pub fn save_as_with(
+        &mut self,
+        path: &Path,
+        encoding: Encoding,
+        line_ending: LineEnding,
+        allow_lossy: bool,
+    ) -> Result<(), String> {
+        if self.read_only {
+            return Err("大文件以只读模式打开，不能另存为".to_string());
+        }
+        self.write_to_with(path, encoding, line_ending, allow_lossy)?;
+        self.path = Some(path.to_path_buf());
         Ok(())
     }
 
@@ -720,6 +1040,10 @@ impl Document {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    pub fn is_large(&self) -> bool {
+        self.large.is_some()
     }
 
     fn text_line_count(&self) -> usize {
@@ -831,6 +1155,67 @@ impl Document {
         self.cursor
     }
 
+    pub fn view_snapshot(&self) -> ViewSnapshot {
+        ViewSnapshot {
+            cursor: self.cursor,
+            anchor: self.anchor,
+            preferred_column: self.preferred_column,
+            extra_cursors: self.extra_cursors.clone(),
+        }
+    }
+
+    pub fn restore_view(&mut self, snapshot: &ViewSnapshot) {
+        let line_count = self.line_count().max(1);
+        let cursor_line = snapshot.cursor.line.min(line_count - 1);
+        let anchor_line = snapshot.anchor.line.min(line_count - 1);
+        let cursor = Position::new(
+            cursor_line,
+            snapshot
+                .cursor
+                .column
+                .min(self.text_line_len_chars(cursor_line)),
+        );
+        let anchor = Position::new(
+            anchor_line,
+            snapshot
+                .anchor
+                .column
+                .min(self.text_line_len_chars(anchor_line)),
+        );
+        self.cursor = cursor;
+        self.anchor = anchor;
+        self.preferred_column = snapshot
+            .preferred_column
+            .map(|column| column.min(self.text_line_len_chars(self.cursor.line)));
+        let mut extra = Vec::with_capacity(snapshot.extra_cursors.len());
+        for saved in &snapshot.extra_cursors {
+            let line = saved.cursor.line.min(line_count - 1);
+            let cursor = Position::new(
+                line,
+                saved.cursor.column.min(self.text_line_len_chars(line)),
+            );
+            if cursor == self.cursor
+                || extra
+                    .iter()
+                    .any(|existing: &Cursor| existing.cursor == cursor)
+            {
+                continue;
+            }
+            let anchor_line = saved.anchor.line.min(line_count - 1);
+            extra.push(Cursor {
+                cursor,
+                anchor: Position::new(
+                    anchor_line,
+                    saved
+                        .anchor
+                        .column
+                        .min(self.text_line_len_chars(anchor_line)),
+                ),
+            });
+        }
+        self.extra_cursors = extra;
+    }
+
     pub fn selection(&self) -> Option<(Position, Position)> {
         let range = self.selection_char_range()?;
         let start = self.text_char_to_position(range.start)?;
@@ -868,7 +1253,13 @@ impl Document {
         options: SearchOptions,
         limit: usize,
     ) -> Result<SearchResult, String> {
-        nib_core::search::find_all(&self.text_string(), query, options, limit)
+        let text = self.text_string();
+        if self.large.is_some() {
+            let text = normalize_large_search_text(&text);
+            nib_core::search::find_all(&text, query, options, limit)
+        } else {
+            nib_core::search::find_all(&text, query, options, limit)
+        }
     }
 
     pub fn replace_whole_text(&mut self, text: &str) -> Option<TextChange> {
@@ -1214,7 +1605,6 @@ impl Document {
         if !changed {
             return false;
         }
-        edits.reverse();
         let primary_merged = merged
             .iter()
             .position(|(start, end)| *start <= primary_start && primary_start <= *end)
@@ -1242,6 +1632,7 @@ impl Document {
         self.preferred_column = None;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.last_change = None;
         self.redo.clear();
         self.undo.push(Transaction {
             edits,
@@ -1321,7 +1712,9 @@ impl Document {
         let Some(transaction) = self.undo.pop() else {
             return;
         };
-        for edit in &transaction.edits {
+        let mut edits: Vec<&Edit> = transaction.edits.iter().collect();
+        edits.sort_unstable_by_key(|edit| edit.start);
+        for edit in edits {
             let inserted_len = edit.inserted.chars().count();
             let _ = self
                 .buffer
@@ -1333,6 +1726,7 @@ impl Document {
         self.preferred_column = None;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.last_change = None;
         self.redo.push(transaction);
     }
 
@@ -1343,11 +1737,17 @@ impl Document {
         let Some(transaction) = self.redo.pop() else {
             return;
         };
-        for edit in transaction.edits.iter().rev() {
+        let mut edits: Vec<&Edit> = transaction.edits.iter().collect();
+        edits.sort_unstable_by_key(|edit| edit.start);
+        let mut delta = 0isize;
+        for edit in edits {
             let removed_len = edit.removed.chars().count();
+            let inserted_len = edit.inserted.chars().count();
+            let start = edit.start.saturating_add_signed(delta);
             let _ = self
                 .buffer
-                .replace_range(edit.start..edit.start + removed_len, &edit.inserted);
+                .replace_range(start..start + removed_len, &edit.inserted);
+            delta += inserted_len as isize - removed_len as isize;
         }
         self.cursor = transaction.after_cursor;
         self.anchor = transaction.after_anchor;
@@ -1355,7 +1755,557 @@ impl Document {
         self.preferred_column = None;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.last_change = None;
         self.undo.push(transaction);
+    }
+
+    pub fn apply_multi_text(&mut self, mut replacements: Vec<(usize, usize, String)>) -> bool {
+        if self.read_only || replacements.is_empty() {
+            return false;
+        }
+        replacements.retain(|(start, end, text)| start != end || !text.is_empty());
+        if replacements.is_empty() {
+            return false;
+        }
+        replacements.sort_unstable_by_key(|(start, end, _)| (*start, *end));
+        for pair in replacements.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return false;
+            }
+        }
+        let old_len = self.text_len_chars();
+        if replacements
+            .iter()
+            .any(|(start, end, _)| start > end || *end > old_len)
+        {
+            return false;
+        }
+        let before_cursor = self.cursor;
+        let before_anchor = self.anchor;
+        let before_extra = self.extra_cursors.clone();
+        let map_offset = |offset: usize| -> usize {
+            let mut delta = 0isize;
+            for (start, end, text) in &replacements {
+                let inserted = text.chars().count();
+                if offset < *start {
+                    break;
+                }
+                if offset >= *end {
+                    delta += inserted as isize - (*end - *start) as isize;
+                } else {
+                    return start
+                        .saturating_add_signed(delta)
+                        .saturating_add((offset - start).min(inserted));
+                }
+            }
+            offset.saturating_add_signed(delta)
+        };
+        let cursor_offset = self.text_position_to_char(before_cursor).unwrap_or(0);
+        let anchor_offset = self
+            .text_position_to_char(before_anchor)
+            .unwrap_or(cursor_offset);
+        let extra_offsets: Vec<(usize, usize)> = before_extra
+            .iter()
+            .map(|cursor| {
+                (
+                    self.text_position_to_char(cursor.cursor).unwrap_or(0),
+                    self.text_position_to_char(cursor.anchor).unwrap_or(0),
+                )
+            })
+            .collect();
+        let removed_utf16: usize = replacements
+            .iter()
+            .map(|(start, end, _)| {
+                self.buffer
+                    .slice_chars(*start..*end)
+                    .map(|text| text.encode_utf16().count())
+                    .unwrap_or(0)
+            })
+            .sum();
+        let inserted_utf16 = replacements
+            .iter()
+            .map(|(_, _, text)| text.encode_utf16().count())
+            .sum();
+        let mut edits = Vec::with_capacity(replacements.len());
+        for (start, end, inserted) in replacements.iter().rev() {
+            let removed = self.buffer.slice_chars(*start..*end).unwrap_or_default();
+            if self.buffer.replace_range(*start..*end, inserted).is_err() {
+                continue;
+            }
+            edits.push(Edit {
+                start: *start,
+                removed,
+                inserted: inserted.clone(),
+            });
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        let after_cursor = self
+            .buffer
+            .char_to_position(map_offset(cursor_offset))
+            .unwrap_or(before_cursor);
+        let after_anchor = self
+            .buffer
+            .char_to_position(map_offset(anchor_offset))
+            .unwrap_or(before_anchor);
+        self.extra_cursors = extra_offsets
+            .into_iter()
+            .filter_map(|(cursor, anchor)| {
+                Some(Cursor {
+                    cursor: self.buffer.char_to_position(map_offset(cursor))?,
+                    anchor: self.buffer.char_to_position(map_offset(anchor))?,
+                })
+            })
+            .collect();
+        self.cursor = after_cursor;
+        self.anchor = after_anchor;
+        self.preferred_column = None;
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        self.redo.clear();
+        let first = replacements.first().cloned().unwrap();
+        let last = replacements.last().cloned().unwrap();
+        self.undo.push(Transaction {
+            edits,
+            before_cursor,
+            before_anchor,
+            after_cursor,
+            after_anchor,
+            before_extra,
+            after_extra: self.extra_cursors.clone(),
+            external: false,
+        });
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.last_change = Some(TextChange {
+            start: first.0,
+            old_end: last.1,
+            new_end: map_offset(last.1),
+            removed_utf16,
+            inserted_utf16,
+        });
+        true
+    }
+
+    pub fn selected_line_numbers(&self) -> Vec<usize> {
+        let mut lines = Vec::new();
+        if let Some(range) = self.selection_char_range() {
+            let start = self
+                .position_for_char_offset(range.start)
+                .unwrap_or_default();
+            let end = self.position_for_char_offset(range.end).unwrap_or(start);
+            lines.extend(start.line..=end.line);
+        } else {
+            lines.push(self.cursor.line);
+        }
+        for cursor in &self.extra_cursors {
+            let start = self
+                .position_for_char_offset(self.text_position_to_char(cursor.anchor).unwrap_or(0))
+                .unwrap_or(cursor.cursor);
+            let end = self
+                .position_for_char_offset(self.text_position_to_char(cursor.cursor).unwrap_or(0))
+                .unwrap_or(cursor.cursor);
+            let first = start.line.min(end.line);
+            let last = start.line.max(end.line);
+            lines.extend(first..=last);
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        lines.retain(|line| *line < self.line_count());
+        lines
+    }
+
+    fn line_full_range(&self, line: usize) -> Option<(usize, usize)> {
+        if line >= self.line_count() {
+            return None;
+        }
+        let start = self.text_position_to_char(Position::new(line, 0))?;
+        let end = if line + 1 < self.line_count() {
+            self.text_position_to_char(Position::new(line + 1, 0))
+                .unwrap_or(self.text_len_chars())
+        } else {
+            self.text_len_chars()
+        };
+        Some((start, end))
+    }
+
+    pub fn apply_line_replacements(&mut self, replacements: Vec<(usize, String)>) -> bool {
+        let edits = replacements
+            .into_iter()
+            .filter_map(|(line, text)| {
+                let (start, _) = self.line_full_range(line)?;
+                let content_len = self.text_line_text(line).chars().count();
+                Some((start, start + content_len, text))
+            })
+            .collect();
+        self.apply_multi_text(edits)
+    }
+
+    pub fn toggle_line_comments(&mut self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let lines = self.selected_line_numbers();
+        if lines.is_empty() {
+            return false;
+        }
+        let all_commented = lines.iter().all(|line| {
+            let text = self.text_line_text(*line);
+            let trimmed = text.trim_start();
+            !trimmed.is_empty() && trimmed.starts_with(token)
+        });
+        let mut replacements = Vec::with_capacity(lines.len());
+        for line in lines {
+            let text = self.text_line_text(line);
+            let indent = text.len() - text.trim_start_matches([' ', '\t']).len();
+            let mut chars: Vec<char> = text.chars().collect();
+            if all_commented {
+                let index = indent;
+                let token_chars: Vec<char> = token.chars().collect();
+                if chars
+                    .get(index..index + token_chars.len())
+                    .is_some_and(|slice| slice == token_chars.as_slice())
+                {
+                    let remove = token_chars.len()
+                        + usize::from(chars.get(index + token_chars.len()) == Some(&' '));
+                    chars.drain(index..index + remove);
+                }
+            } else {
+                let token: Vec<char> = format!("{token} ").chars().collect();
+                chars.splice(indent..indent, token);
+            }
+            replacements.push((line, chars.into_iter().collect::<String>()));
+        }
+        self.apply_line_replacements(replacements)
+    }
+
+    pub fn trim_trailing_whitespace(&mut self) -> bool {
+        let replacements = self
+            .selected_line_numbers()
+            .into_iter()
+            .map(|line| {
+                let text = self.text_line_text(line);
+                (line, text.trim_end_matches([' ', '\t']).to_string())
+            })
+            .collect();
+        self.apply_line_replacements(replacements)
+    }
+
+    pub fn transform_selection_case(&mut self, mode: CaseMode) -> bool {
+        let mut ranges = self.cursor_ranges();
+        if ranges.iter().all(|(start, end)| start == end) {
+            let line = self.cursor.line;
+            if let Some((start, end)) = self.line_full_range(line) {
+                ranges = vec![(start, end)];
+            }
+        }
+        let replacements = ranges
+            .into_iter()
+            .map(|(start, end)| {
+                let text = self.buffer.slice_chars(start..end).unwrap_or_default();
+                let replaced = match mode {
+                    CaseMode::Upper => text.to_uppercase(),
+                    CaseMode::Lower => text.to_lowercase(),
+                    CaseMode::Title => title_case(&text),
+                };
+                (start, end, replaced)
+            })
+            .collect();
+        self.apply_multi_text(replacements)
+    }
+
+    pub fn wrap_selection(&mut self, open: &str, close: &str) -> bool {
+        let ranges = self.cursor_ranges();
+        if ranges.iter().all(|(start, end)| start == end) {
+            return false;
+        }
+        let replacements = ranges
+            .into_iter()
+            .map(|(start, end)| {
+                let text = self.buffer.slice_chars(start..end).unwrap_or_default();
+                (start, end, format!("{open}{text}{close}"))
+            })
+            .collect();
+        self.apply_multi_text(replacements)
+    }
+
+    pub fn insert_pair(&mut self, open: &str, close: &str) -> Option<TextChange> {
+        let cursor = self.cursor_char();
+        let before_cursor = self.cursor;
+        let before_anchor = self.anchor;
+        let change = self
+            .apply_edit(cursor..cursor, &format!("{open}{close}"))
+            .ok()?;
+        self.cursor = self
+            .text_char_to_position(cursor + open.chars().count())
+            .unwrap_or(before_cursor);
+        self.anchor = self.cursor;
+        if let Some(last) = self.undo.last_mut() {
+            last.after_cursor = self.cursor;
+            last.after_anchor = self.anchor;
+        }
+        let _ = before_anchor;
+        Some(change)
+    }
+
+    pub fn split_selection_into_lines(&mut self) -> bool {
+        let ranges = self.cursor_ranges();
+        let mut lines = Vec::new();
+        for (start, end) in ranges {
+            let start = self.text_char_to_position(start).unwrap_or_default();
+            let end = self.text_char_to_position(end).unwrap_or(start);
+            lines.extend(start.line..=end.line);
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        if lines.is_empty() {
+            return false;
+        }
+        self.set_cursor(Position::new(lines[0], 0), false);
+        for line in lines.iter().skip(1) {
+            self.add_extra_cursor(Position::new(*line, 0));
+        }
+        true
+    }
+
+    pub fn current_word_prefix(&self) -> String {
+        let text = self.cursor_line_text();
+        let column = self.cursor.column.min(text.chars().count());
+        text.chars()
+            .take(column)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .take_while(|character| character.is_alphanumeric() || *character == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect()
+    }
+
+    pub fn replace_current_word_prefix(&mut self, replacement: &str) -> Option<TextChange> {
+        let prefix = self.current_word_prefix();
+        if prefix.is_empty() {
+            return None;
+        }
+        let cursor = self.cursor_char_offset();
+        let start = cursor.saturating_sub(prefix.chars().count());
+        self.apply_edit(start..cursor, replacement).ok()
+    }
+
+    pub fn selected_lines_text(&self) -> String {
+        let lines = self.selected_line_numbers();
+        let mut output = String::new();
+        for line in lines {
+            output.push_str(&self.text_line_text(line));
+            output.push('\n');
+        }
+        output
+    }
+
+    fn selected_line_block(&self) -> Option<(usize, usize, usize, usize)> {
+        let lines = self.selected_line_numbers();
+        let first = *lines.first()?;
+        let last = *lines.last()?;
+        let (start, _) = self.line_full_range(first)?;
+        let (_, end) = self.line_full_range(last)?;
+        Some((first, last, start, end))
+    }
+
+    pub fn delete_selected_lines(&mut self) -> bool {
+        let lines = self.selected_line_numbers();
+        if lines.is_empty() {
+            return false;
+        }
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        for line in lines {
+            match groups.last_mut() {
+                Some((_, last)) if line == *last + 1 => *last = line,
+                _ => groups.push((line, line)),
+            }
+        }
+        let text_len = self.text_len_chars();
+        let mut edits = Vec::with_capacity(groups.len());
+        for (first, last) in groups {
+            let Some((mut start, _)) = self.line_full_range(first) else {
+                continue;
+            };
+            let Some((_, end)) = self.line_full_range(last) else {
+                continue;
+            };
+            if end == text_len && end > start && start > 0 {
+                start -= 1;
+            }
+            if let Some((_, previous_end, _)) = edits.last() {
+                if start < *previous_end {
+                    start = *previous_end;
+                }
+            }
+            if start < end {
+                edits.push((start, end, String::new()));
+            }
+        }
+        self.apply_multi_text(edits)
+    }
+
+    pub fn sort_selected_lines(&mut self, descending: bool) -> bool {
+        let Some((_, _, start, end)) = self.selected_line_block() else {
+            return false;
+        };
+        let block = self.buffer.slice_chars(start..end).unwrap_or_default();
+        let trailing_newline = block.ends_with('\n');
+        let mut lines: Vec<&str> = block.split('\n').collect();
+        if trailing_newline {
+            lines.pop();
+        }
+        lines.sort_unstable();
+        if descending {
+            lines.reverse();
+        }
+        let mut replaced = lines.join("\n");
+        if trailing_newline {
+            replaced.push('\n');
+        }
+        self.apply_multi_text(vec![(start, end, replaced)])
+    }
+
+    pub fn deduplicate_selected_lines(&mut self) -> bool {
+        let Some((_, _, start, end)) = self.selected_line_block() else {
+            return false;
+        };
+        let block = self.buffer.slice_chars(start..end).unwrap_or_default();
+        let trailing_newline = block.ends_with('\n');
+        let mut source: Vec<&str> = block.split('\n').collect();
+        if trailing_newline {
+            source.pop();
+        }
+        let mut seen = HashSet::new();
+        let mut lines = Vec::new();
+        for line in source {
+            if seen.insert(line.to_string()) {
+                lines.push(line);
+            }
+        }
+        let mut replaced = lines.join("\n");
+        if trailing_newline {
+            replaced.push('\n');
+        }
+        self.apply_multi_text(vec![(start, end, replaced)])
+    }
+
+    pub fn join_selected_lines(&mut self) -> bool {
+        let Some((_, _, start, end)) = self.selected_line_block() else {
+            return false;
+        };
+        let block = self.buffer.slice_chars(start..end).unwrap_or_default();
+        let trailing_newline = block.ends_with('\n');
+        let mut source: Vec<&str> = block.split('\n').collect();
+        if trailing_newline {
+            source.pop();
+        }
+        let joined = source
+            .into_iter()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let replaced = if trailing_newline {
+            format!("{joined}\n")
+        } else {
+            joined
+        };
+        self.apply_multi_text(vec![(start, end, replaced)])
+    }
+
+    pub fn move_selected_lines(&mut self, up: bool) -> bool {
+        let Some((first, last, start, end)) = self.selected_line_block() else {
+            return false;
+        };
+        if up {
+            if first == 0 {
+                return false;
+            }
+            let previous_start = self
+                .line_full_range(first - 1)
+                .map(|(start, _)| start)
+                .unwrap_or(0);
+            let previous = self
+                .buffer
+                .slice_chars(previous_start..start)
+                .unwrap_or_default();
+            let block = self.buffer.slice_chars(start..end).unwrap_or_default();
+            let tail_newline = end < self.text_len_chars();
+            let block = block.strip_suffix('\n').unwrap_or(&block);
+            let previous = previous.strip_suffix('\n').unwrap_or(&previous);
+            let mut replaced = format!("{}\n{}", block, previous);
+            if tail_newline {
+                replaced.push('\n');
+            }
+            self.apply_multi_text(vec![(previous_start, end, replaced)])
+        } else {
+            if last + 1 >= self.line_count() {
+                return false;
+            }
+            let next_end = self
+                .line_full_range(last + 1)
+                .map(|(_, end)| end)
+                .unwrap_or(end);
+            let block = self.buffer.slice_chars(start..end).unwrap_or_default();
+            let next = self.buffer.slice_chars(end..next_end).unwrap_or_default();
+            let tail_newline = next_end < self.text_len_chars();
+            let block = block.strip_suffix('\n').unwrap_or(&block);
+            let next = next.strip_suffix('\n').unwrap_or(&next);
+            let mut replaced = format!("{}\n{}", next, block);
+            if tail_newline {
+                replaced.push('\n');
+            }
+            self.apply_multi_text(vec![(start, next_end, replaced)])
+        }
+    }
+
+    pub fn toggle_block_comments(&mut self, open: &str, close: &str) -> bool {
+        if open.is_empty() || close.is_empty() {
+            return false;
+        }
+        let (start, end) = self
+            .selection_char_range()
+            .map(|range| (range.start, range.end))
+            .or_else(|| {
+                let line = self.cursor.line;
+                self.line_full_range(line)
+            })
+            .unwrap_or((0, 0));
+        if start == end {
+            return false;
+        }
+        let text = self.buffer.slice_chars(start..end).unwrap_or_default();
+        let trimmed_start = text.len() - text.trim_start().len();
+        let trimmed_end = text.trim_end().len();
+        let trimmed = &text[trimmed_start..trimmed_end];
+        if trimmed.starts_with(open)
+            && trimmed.ends_with(close)
+            && trimmed.len() >= open.len() + close.len()
+        {
+            let inner = &trimmed[open.len()..trimmed.len().saturating_sub(close.len())];
+            let replacement = format!(
+                "{}{}{}",
+                &text[..trimmed_start],
+                inner,
+                &text[trimmed_end..]
+            );
+            self.apply_multi_text(vec![(start, end, replacement)])
+        } else {
+            let replacement = format!(
+                "{}{}{}{}{}",
+                &text[..trimmed_start],
+                open,
+                trimmed,
+                close,
+                &text[trimmed_end..]
+            );
+            self.apply_multi_text(vec![(start, end, replacement)])
+        }
     }
 
     pub fn goto_line(&mut self, line: usize) {
@@ -1367,7 +2317,7 @@ impl Document {
         self.line_text(self.cursor.line)
     }
 
-    pub fn insert_newline_auto(&mut self) -> Option<TextChange> {
+    pub fn insert_newline_auto(&mut self, width: usize, use_spaces: bool) -> Option<TextChange> {
         let line = self.line_text(self.cursor.line);
         let column = self.cursor.column.min(line.chars().count());
         let before: String = line.chars().take(column).collect();
@@ -1383,12 +2333,16 @@ impl Document {
             .next_back()
             .is_some_and(|character| matches!(character, '{' | '[' | '('))
         {
-            inserted.push_str("    ");
+            inserted.push_str(&" ".repeat(width.max(1)));
+            if !use_spaces {
+                inserted.truncate(inserted.len() - width.max(1));
+                inserted.push('\t');
+            }
         }
         self.insert(&inserted)
     }
 
-    pub fn dedent_line(&mut self) -> Option<TextChange> {
+    pub fn dedent_line(&mut self, width: usize) -> Option<TextChange> {
         let line = self.cursor.line;
         let text = self.line_text(line);
         let remove = if text.starts_with('\t') {
@@ -1397,7 +2351,7 @@ impl Document {
             text.chars()
                 .take_while(|character| *character == ' ')
                 .count()
-                .min(4)
+                .min(width.max(1))
         };
         if remove == 0 {
             return None;
@@ -1462,6 +2416,15 @@ impl Document {
         self.cursor_char()
     }
 
+    pub fn text_char_after_cursor(&self) -> Option<char> {
+        let cursor = self.cursor_char_offset();
+        if cursor >= self.text_len_chars() {
+            None
+        } else {
+            self.text_char_at(cursor)
+        }
+    }
+
     pub fn position_for_char_offset(&self, offset: usize) -> Option<Position> {
         if let Some(large) = &self.large {
             large.char_to_position(offset)
@@ -1480,6 +2443,10 @@ impl Document {
     /// Monotonic text revision used to invalidate background syntax results.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    pub fn last_change(&self) -> Option<TextChange> {
+        self.last_change
     }
 
     pub fn position_for_utf16_offset(&self, offset: usize) -> Option<Position> {
@@ -1554,6 +2521,7 @@ impl Document {
             self.buffer.replace_range(start..end, inserted).ok()?;
             self.dirty = true;
             self.revision = self.revision.wrapping_add(1);
+            self.last_change = None;
         }
         let after_cursor = self
             .text_char_to_position(cursor.min(self.text_len_chars()))
@@ -1720,13 +2688,15 @@ impl Document {
         if self.undo.len() > MAX_UNDO_STEPS {
             self.undo.remove(0);
         }
-        Ok(TextChange {
+        let change = TextChange {
             start: range.start,
             old_end: range.end,
             new_end: new_offset,
             removed_utf16,
             inserted_utf16,
-        })
+        };
+        self.last_change = Some(change);
+        Ok(change)
     }
 }
 
@@ -1773,44 +2743,52 @@ fn normalize_newlines(text: &str) -> String {
 }
 
 fn normalize_line_endings(text: &str) -> (LineEnding, String) {
-    let crlf = text.matches("\r\n").count();
-    let lf_total = text.matches('\n').count();
-    let lf = lf_total.saturating_sub(crlf);
-    let line_ending = if crlf >= lf {
-        LineEnding::CrLf
-    } else {
-        LineEnding::Lf
-    };
+    let (line_ending, _) = detect_line_ending(text, None);
     (line_ending, normalize_newlines(text))
 }
 
-fn detect_line_ending(text: &str) -> (LineEnding, bool) {
+fn detect_line_ending(text: &str, preferred: Option<LineEnding>) -> (LineEnding, bool) {
     let mut crlf = 0usize;
     let mut lf = 0usize;
+    let mut cr = 0usize;
     let mut has_carriage_return = false;
     let mut previous_cr = false;
-    for byte in text.bytes() {
+    for (index, byte) in text.bytes().enumerate() {
         match byte {
             b'\r' => {
                 has_carriage_return = true;
+                if !previous_cr {
+                    cr += 1;
+                }
                 previous_cr = true;
             }
             b'\n' => {
                 if previous_cr {
                     crlf += 1;
+                    cr = cr.saturating_sub(1);
                 } else {
                     lf += 1;
                 }
                 previous_cr = false;
             }
-            _ => previous_cr = false,
+            _ => {
+                previous_cr = false;
+                if byte == 0 && index < 8 * 1024 {
+                    continue;
+                }
+            }
         }
     }
-    let line_ending = if crlf >= lf {
-        LineEnding::CrLf
-    } else {
-        LineEnding::Lf
-    };
+    let line_ending =
+        if matches!(preferred, Some(LineEnding::Cr)) && cr > 0 && cr >= crlf && cr >= lf {
+            LineEnding::Cr
+        } else if crlf >= lf && crlf >= cr {
+            LineEnding::CrLf
+        } else if lf >= cr {
+            LineEnding::Lf
+        } else {
+            LineEnding::Cr
+        };
     (line_ending, has_carriage_return)
 }
 
@@ -1822,21 +2800,112 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
     })
 }
 
-fn decode(bytes: Vec<u8>) -> Result<(Encoding, String), String> {
+fn strip_bom(bytes: &[u8]) -> (Encoding, usize) {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        let mut content = bytes;
-        content.drain(..3);
-        let text = String::from_utf8(content).map_err(|_| "UTF-8 BOM 文件解码失败".to_string())?;
-        return Ok((Encoding::Utf8Bom, text));
+        (Encoding::Utf8Bom, 3)
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        (Encoding::Utf16Le, 2)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (Encoding::Utf16Be, 2)
+    } else {
+        (Encoding::Utf8, 0)
     }
-    if bytes.starts_with(&[0xFF, 0xFE]) {
-        return decode_utf16(&bytes[2..], true).map(|text| (Encoding::Utf16Le, text));
+}
+
+fn decode_detected(bytes: Vec<u8>) -> Result<(EncodingDetection, String), String> {
+    let (bom_encoding, bom_len) = strip_bom(&bytes);
+    if bom_len > 0 {
+        let text = decode_forced(&bytes[bom_len..], bom_encoding)?;
+        let (line_ending, _) = detect_line_ending(&text, None);
+        let (_, mixed) = count_line_endings(&text);
+        return Ok((
+            EncodingDetection {
+                encoding: bom_encoding,
+                line_ending,
+                had_bom: true,
+                mixed_line_endings: mixed,
+            },
+            text,
+        ));
     }
-    if bytes.starts_with(&[0xFE, 0xFF]) {
-        return decode_utf16(&bytes[2..], false).map(|text| (Encoding::Utf16Be, text));
+
+    if let Ok(text) = std::str::from_utf8(&bytes) {
+        let text = text.to_string();
+        let (line_ending, _) = detect_line_ending(&text, None);
+        let (_, mixed) = count_line_endings(&text);
+        return Ok((
+            EncodingDetection {
+                encoding: Encoding::Utf8,
+                line_ending,
+                had_bom: false,
+                mixed_line_endings: mixed,
+            },
+            text,
+        ));
     }
-    let text = String::from_utf8(bytes).map_err(|_| "暂不支持非 UTF-8/UTF-16 编码".to_string())?;
-    Ok((Encoding::Utf8, text))
+
+    let ansi = decode_code_page(&bytes, CP_ACP);
+    if let Some(text) = ansi {
+        if !looks_like_binary_text(&text) && !looks_like_lossy_ansi(&text, &bytes) {
+            let (line_ending, _) = detect_line_ending(&text, None);
+            let (_, mixed) = count_line_endings(&text);
+            return Ok((
+                EncodingDetection {
+                    encoding: Encoding::WindowsAnsi,
+                    line_ending,
+                    had_bom: false,
+                    mixed_line_endings: mixed,
+                },
+                text,
+            ));
+        }
+    }
+
+    let gb = decode_code_page(&bytes, 54936);
+    if let Some(text) = gb {
+        if !looks_like_binary_text(&text) {
+            let (line_ending, _) = detect_line_ending(&text, None);
+            let (_, mixed) = count_line_endings(&text);
+            return Ok((
+                EncodingDetection {
+                    encoding: Encoding::Gb18030,
+                    line_ending,
+                    had_bom: false,
+                    mixed_line_endings: mixed,
+                },
+                text,
+            ));
+        }
+    }
+    Err("无法可靠识别文本编码；请使用“以编码重新打开”指定编码".to_string())
+}
+
+fn decode_forced(bytes: &[u8], encoding: Encoding) -> Result<String, String> {
+    let bom_len = match encoding {
+        Encoding::Utf16Le if bytes.starts_with(&[0xFF, 0xFE]) => 2,
+        Encoding::Utf16Be if bytes.starts_with(&[0xFE, 0xFF]) => 2,
+        Encoding::Utf16Le | Encoding::Utf16Be => 0,
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::WindowsAnsi | Encoding::Gb18030
+            if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) =>
+        {
+            3
+        }
+        _ => 0,
+    };
+    let content = &bytes[bom_len..];
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom => std::str::from_utf8(content)
+            .map(str::to_string)
+            .map_err(|_| "UTF-8 文本包含无效字节".to_string()),
+        Encoding::Utf16Le => decode_utf16(content, true),
+        Encoding::Utf16Be => decode_utf16(content, false),
+        Encoding::WindowsAnsi => {
+            decode_code_page(content, CP_ACP).ok_or_else(|| "Windows ACP 解码失败".to_string())
+        }
+        Encoding::Gb18030 => {
+            decode_code_page(content, 54936).ok_or_else(|| "GB18030 解码失败".to_string())
+        }
+    }
 }
 
 fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
@@ -1858,28 +2927,267 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
     String::from_utf16(&units).map_err(|_| "UTF-16 文本包含无效代理项".to_string())
 }
 
-fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
+struct EncodeReport {
+    bytes: Vec<u8>,
+    lossy_chars: usize,
+}
+
+fn encode_report(
+    text: &str,
+    encoding: Encoding,
+    allow_lossy: bool,
+) -> Result<EncodeReport, String> {
     match encoding {
-        Encoding::Utf8 => text.as_bytes().to_vec(),
+        Encoding::Utf8 => Ok(EncodeReport {
+            bytes: text.as_bytes().to_vec(),
+            lossy_chars: 0,
+        }),
         Encoding::Utf8Bom => {
             let mut bytes = vec![0xEF, 0xBB, 0xBF];
             bytes.extend_from_slice(text.as_bytes());
-            bytes
+            Ok(EncodeReport {
+                bytes,
+                lossy_chars: 0,
+            })
         }
         Encoding::Utf16Le => {
             let mut bytes = vec![0xFF, 0xFE];
             for unit in text.encode_utf16() {
                 bytes.extend_from_slice(&unit.to_le_bytes());
             }
-            bytes
+            Ok(EncodeReport {
+                bytes,
+                lossy_chars: 0,
+            })
         }
         Encoding::Utf16Be => {
             let mut bytes = vec![0xFE, 0xFF];
             for unit in text.encode_utf16() {
                 bytes.extend_from_slice(&unit.to_be_bytes());
             }
-            bytes
+            Ok(EncodeReport {
+                bytes,
+                lossy_chars: 0,
+            })
         }
+        Encoding::Gb18030 => {
+            let (bytes, _, had_errors) = encoding_rs::GB18030.encode(text);
+            if had_errors && !allow_lossy {
+                return Err("目标编码 GB18030 无法表示文档中的部分字符".to_string());
+            }
+            Ok(EncodeReport {
+                bytes: bytes.into_owned(),
+                lossy_chars: usize::from(had_errors),
+            })
+        }
+        Encoding::WindowsAnsi => {
+            let code_page = unsafe { GetACP() };
+            let report = encode_code_page(text, code_page)?;
+            if report.lossy_chars > 0 && !allow_lossy {
+                return Err("目标编码 Windows ACP 无法表示文档中的部分字符".to_string());
+            }
+            Ok(report)
+        }
+    }
+}
+
+fn count_line_endings(text: &str) -> (LineEnding, bool) {
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
+    let mut cr = 0usize;
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
+                crlf += 1;
+                index += 1;
+            }
+            b'\r' => cr += 1,
+            b'\n' => lf += 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    let kinds = usize::from(crlf > 0) + usize::from(lf > 0) + usize::from(cr > 0);
+    let line_ending = if crlf >= lf && crlf >= cr {
+        LineEnding::CrLf
+    } else if lf >= cr {
+        LineEnding::Lf
+    } else {
+        LineEnding::Cr
+    };
+    (line_ending, kinds > 1)
+}
+
+fn looks_like_binary_text(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut suspicious = 0usize;
+    for character in text.chars() {
+        total += 1;
+        if character == '\0'
+            || (character.is_control() && !matches!(character, '\r' | '\n' | '\t' | '\u{000C}'))
+        {
+            suspicious += 1;
+        }
+    }
+    suspicious > 0 && suspicious * 100 > total
+}
+
+fn looks_like_lossy_ansi(text: &str, bytes: &[u8]) -> bool {
+    if text.contains('\u{FFFD}') {
+        return true;
+    }
+    let decoded_questions = text.bytes().filter(|byte| *byte == b'?').count();
+    let source_questions = bytes.iter().filter(|byte| **byte == b'?').count();
+    decoded_questions > source_questions
+}
+
+fn decode_code_page(bytes: &[u8], code_page: u32) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if code_page == 54936 {
+        let (text, _, had_errors) = encoding_rs::GB18030.decode(bytes);
+        return (!had_errors).then(|| text.into_owned());
+    }
+    let mut units = convert_bytes(bytes, code_page, MB_ERR_INVALID_CHARS)
+        .or_else(|| convert_bytes(bytes, code_page, Default::default()))?;
+    if units.last() == Some(&0) {
+        units.pop();
+    }
+    String::from_utf16(&units).ok()
+}
+
+fn convert_bytes(
+    bytes: &[u8],
+    code_page: u32,
+    flags: windows::Win32::Globalization::MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+) -> Option<Vec<u16>> {
+    let length = unsafe { MultiByteToWideChar(code_page, flags, bytes, None) };
+    if length <= 0 {
+        return None;
+    }
+    let mut units = vec![0u16; length as usize];
+    let written =
+        unsafe { MultiByteToWideChar(code_page, flags, bytes, Some(units.as_mut_slice())) };
+    (written > 0).then_some(units)
+}
+
+fn encode_code_page(text: &str, code_page: u32) -> Result<EncodeReport, String> {
+    if code_page == 65001 {
+        return Ok(EncodeReport {
+            bytes: text.as_bytes().to_vec(),
+            lossy_chars: 0,
+        });
+    }
+    if code_page == 54936 {
+        let (bytes, _, had_errors) = encoding_rs::GB18030.encode(text);
+        return Ok(EncodeReport {
+            bytes: bytes.into_owned(),
+            lossy_chars: usize::from(had_errors),
+        });
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.is_empty() {
+        return Ok(EncodeReport {
+            bytes: Vec::new(),
+            lossy_chars: 0,
+        });
+    }
+    let length = wide_char_length(code_page, &units);
+    if length <= 0 {
+        return Err(format!("代码页 {code_page} 编码预检失败"));
+    }
+    let mut bytes = vec![0u8; length as usize];
+    let mut used_default = windows::core::BOOL(0);
+    let written = wide_char_convert(
+        code_page,
+        &units,
+        bytes.as_mut_slice(),
+        Some(&mut used_default),
+    );
+    if written <= 0 {
+        return Err(format!("代码页 {code_page} 编码失败"));
+    }
+    bytes.truncate(written as usize);
+    let lossy_chars = if used_default.as_bool() {
+        text.chars()
+            .filter(|character| convert_single(*character, code_page).is_none())
+            .count()
+            .max(1)
+    } else {
+        0
+    };
+    Ok(EncodeReport { bytes, lossy_chars })
+}
+
+fn convert_single(character: char, code_page: u32) -> Option<()> {
+    let mut unit = [0u16; 2];
+    let units = character.encode_utf16(&mut unit);
+    let mut output = [0u8; 8];
+    let mut used_default = windows::core::BOOL(0);
+    let written = wide_char_convert(code_page, units, &mut output, Some(&mut used_default));
+    (written > 0 && !used_default.as_bool()).then_some(())
+}
+
+fn wide_char_length(code_page: u32, units: &[u16]) -> i32 {
+    let strict = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            units,
+            None,
+            windows::core::PCSTR::null(),
+            None,
+        )
+    };
+    if strict > 0 {
+        return strict;
+    }
+    unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            units,
+            None,
+            windows::core::PCSTR::null(),
+            None,
+        )
+    }
+}
+
+fn wide_char_convert(
+    code_page: u32,
+    units: &[u16],
+    output: &mut [u8],
+    used_default: Option<*mut windows::core::BOOL>,
+) -> i32 {
+    let strict = unsafe {
+        WideCharToMultiByte(
+            code_page,
+            WC_NO_BEST_FIT_CHARS,
+            units,
+            Some(output),
+            windows::core::PCSTR::null(),
+            used_default,
+        )
+    };
+    if strict > 0 {
+        return strict;
+    }
+    unsafe {
+        WideCharToMultiByte(
+            code_page,
+            0,
+            units,
+            Some(output),
+            windows::core::PCSTR::null(),
+            used_default,
+        )
     }
 }
 
@@ -1898,6 +3206,126 @@ mod tests {
         assert_eq!(document.line_text(0), "one");
         document.redo();
         assert_eq!(document.line_text(0), "one!");
+    }
+
+    #[test]
+    fn line_comment_toggle_is_a_single_undo_step() {
+        let mut document = Document::from_text("alpha\nbeta\ngamma\n");
+        document.set_cursor(Position::new(0, 0), false);
+        document.add_extra_cursor(Position::new(2, 0));
+        assert!(document.toggle_line_comments("//"));
+        assert_eq!(document.text(), "// alpha\nbeta\n// gamma\n");
+        document.undo();
+        assert_eq!(document.text(), "alpha\nbeta\ngamma\n");
+        document.redo();
+        assert_eq!(document.text(), "// alpha\nbeta\n// gamma\n");
+    }
+
+    #[test]
+    fn line_transforms_preserve_newlines() {
+        let mut document = Document::from_text("  one  \n two \n");
+        document.set_cursor(Position::new(0, 0), false);
+        document.set_cursor(Position::new(1, 0), true);
+        assert!(document.trim_trailing_whitespace());
+        assert_eq!(document.text(), "  one\n two\n");
+        document.set_cursor(Position::new(0, 0), false);
+        assert!(document.transform_selection_case(CaseMode::Title));
+        assert_eq!(document.line_text(0), "  One");
+    }
+
+    #[test]
+    fn sorting_and_deduplicating_lines_round_trip() {
+        let mut document = Document::from_text("b\na\nb\n");
+        document.set_cursor(Position::new(0, 0), false);
+        document.set_cursor(Position::new(2, 0), true);
+        assert!(document.sort_selected_lines(false));
+        assert_eq!(document.text(), "a\nb\nb\n");
+        document.undo();
+        assert!(document.deduplicate_selected_lines());
+        assert_eq!(document.text(), "b\na\n");
+    }
+
+    #[test]
+    fn split_selection_creates_one_cursor_per_selected_line() {
+        let mut document = Document::from_text("one\ntwo\nthree");
+        document.set_cursor(Position::new(0, 0), false);
+        document.set_cursor(Position::new(2, 2), true);
+        assert!(document.split_selection_into_lines());
+        let cursors: Vec<_> = document
+            .extra_cursors()
+            .iter()
+            .map(|cursor| cursor.cursor)
+            .collect();
+        assert_eq!(document.cursor(), Position::new(0, 0));
+        assert_eq!(cursors, vec![Position::new(1, 0), Position::new(2, 0)]);
+    }
+
+    #[test]
+    fn block_comment_toggle_handles_short_and_equal_delimiters() {
+        let mut document = Document::from_text("/*/");
+        document.select_all();
+        assert!(document.toggle_block_comments("/*", "*/"));
+
+        let mut equal = Document::from_text("**");
+        equal.select_all();
+        assert!(equal.toggle_block_comments("**", "**"));
+    }
+
+    #[test]
+    fn line_transforms_keep_empty_middle_lines() {
+        let mut document = Document::from_text("a\n\n\nb");
+        document.select_all();
+        assert!(document.deduplicate_selected_lines());
+        assert_eq!(document.text(), "a\n\nb");
+
+        let mut joined = Document::from_text("a\n\nb");
+        joined.select_all();
+        assert!(joined.join_selected_lines());
+        assert_eq!(joined.text(), "a  b");
+    }
+
+    #[test]
+    fn moving_selected_lines_preserves_a_trailing_blank_line() {
+        let mut document = Document::from_text("a\nb\n\nc");
+        document.set_cursor(Position::new(0, 0), false);
+        document.set_cursor(Position::new(2, 0), true);
+        assert!(document.move_selected_lines(false));
+        assert_eq!(document.text(), "c\na\nb\n");
+    }
+
+    #[test]
+    fn sparse_multi_cursor_delete_removes_only_selected_lines() {
+        let mut document = Document::from_text("a\nb\nc\nd");
+        document.set_cursor(Position::new(0, 0), false);
+        document.add_extra_cursor(Position::new(2, 0));
+        assert!(document.delete_selected_lines());
+        assert_eq!(document.text(), "b\nd");
+    }
+
+    #[test]
+    fn multi_cursor_edits_round_trip_as_one_transaction() {
+        let mut document = Document::from_text("aa\nbb\ncc\n");
+        document.set_cursor(Position::new(0, 0), false);
+        document.add_extra_cursor(Position::new(2, 0));
+        assert!(document.apply_multi_text(vec![(0, 1, "X".to_string()), (6, 7, "Y".to_string()),]));
+        assert_eq!(document.text(), "Xa\nbb\nYc\n");
+        document.undo();
+        assert_eq!(document.text(), "aa\nbb\ncc\n");
+        document.redo();
+        assert_eq!(document.text(), "Xa\nbb\nYc\n");
+    }
+
+    #[test]
+    fn wrapping_selection_and_word_prefix() {
+        let mut document = Document::from_text("hello world");
+        document.set_cursor(Position::new(0, 0), false);
+        document.set_cursor(Position::new(0, 5), true);
+        assert!(document.wrap_selection("(", ")"));
+        assert_eq!(document.text(), "(hello) world");
+        document.set_cursor(Position::new(0, 10), false);
+        assert_eq!(document.current_word_prefix(), "wo");
+        assert!(document.replace_current_word_prefix("wonderful").is_some());
+        assert_eq!(document.text(), "(hello) wonderfulrld");
     }
 
     #[test]
@@ -2030,9 +3458,9 @@ mod tests {
     fn auto_indent_copies_prefix_and_opens_a_level() {
         let mut document = Document::from_text("    fn main() {");
         document.set_cursor(Position::new(0, 15), false);
-        document.insert_newline_auto().unwrap();
+        document.insert_newline_auto(4, true).unwrap();
         assert_eq!(document.text(), "    fn main() {\n        ");
-        document.dedent_line().unwrap();
+        document.dedent_line(4).unwrap();
         assert_eq!(document.text(), "    fn main() {\n    ");
     }
 
@@ -2138,5 +3566,221 @@ mod tests {
 
         drop(large);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_text_invalid_utf8_columns_map_to_real_byte_offsets() {
+        let path = std::env::temp_dir().join(format!(
+            "nib-large-invalid-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, [b'a', 0xFF, b'b', b'\n', b'c']).unwrap();
+        let len = fs::metadata(&path).unwrap().len() as usize;
+        let large = LargeText::open(File::open(&path).unwrap(), len, 0).unwrap();
+
+        assert_eq!(large.char_to_byte(0), Some(0));
+        assert_eq!(large.char_to_byte(1), Some(1));
+        assert_eq!(large.char_to_byte(2), Some(2));
+        assert_eq!(large.char_to_byte(3), Some(3));
+        assert_eq!(large.slice_chars(1, 2).as_deref(), Some("\u{FFFD}"));
+        assert_eq!(large.slice_chars(1, 3).as_deref(), Some("\u{FFFD}b"));
+
+        drop(large);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_text_search_normalizes_crlf_without_drifting_offsets() {
+        let normalized = normalize_large_search_text("a\r\nb\rc");
+        assert_eq!(normalized, "a\nb\nc");
+        let result =
+            nib_core::search::find_all(&normalized, "c", SearchOptions::default(), 10).unwrap();
+        assert_eq!(result.matches.len(), 1);
+        assert_eq!(result.matches[0].start, 4);
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nib-encoding-{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn detects_and_round_trips_chinese_utf8_and_bom() {
+        let root = test_dir("utf8");
+        let plain = root.join("plain.txt");
+        fs::write(&plain, "你好\r\n世界\n").unwrap();
+        let document = Document::open(&plain).unwrap();
+        assert_eq!(document.encoding(), Encoding::Utf8);
+        assert_eq!(document.line_ending(), LineEnding::CrLf);
+        assert!(document.encoding_detection().mixed_line_endings);
+        assert_eq!(document.text(), "你好\n世界\n");
+
+        let bom = root.join("bom.txt");
+        fs::write(&bom, b"\xEF\xBB\xBF\xE4\xBD\xA0\xE5\xA5\xBD").unwrap();
+        let mut document = Document::open(&bom).unwrap();
+        assert_eq!(document.encoding(), Encoding::Utf8Bom);
+        assert!(document.encoding_detection().had_bom);
+        assert_eq!(document.text(), "你好");
+        document
+            .convert_and_save(Encoding::Utf8, LineEnding::Lf, false)
+            .unwrap();
+        assert!(!fs::read(&bom).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn round_trips_utf16_le_and_be_with_bom() {
+        let root = test_dir("utf16");
+        for (name, little_endian) in [("le.txt", true), ("be.txt", false)] {
+            let path = root.join(name);
+            let mut bytes = if little_endian {
+                vec![0xFF, 0xFE]
+            } else {
+                vec![0xFE, 0xFF]
+            };
+            for unit in "你好\r\n世界".encode_utf16() {
+                let pair = if little_endian {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                };
+                bytes.extend_from_slice(&pair);
+            }
+            fs::write(&path, bytes).unwrap();
+            let mut document = Document::open(&path).unwrap();
+            assert_eq!(
+                document.encoding(),
+                if little_endian {
+                    Encoding::Utf16Le
+                } else {
+                    Encoding::Utf16Be
+                }
+            );
+            assert_eq!(document.line_ending(), LineEnding::CrLf);
+            document
+                .convert_and_save(document.encoding(), LineEnding::Lf, false)
+                .unwrap();
+            assert_eq!(Document::open(&path).unwrap().text(), "你好\n世界");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn detects_windows_acp_and_gb18030_text() {
+        let root = test_dir("acp");
+        let acp = unsafe { GetACP() };
+        let gbk = encode_code_page("中文 GBK", 936).unwrap().bytes;
+        let gbk_path = root.join("gbk.txt");
+        fs::write(&gbk_path, gbk).unwrap();
+        let document = Document::open(&gbk_path).unwrap();
+        assert_eq!(document.text(), "中文 GBK");
+        if acp == 936 {
+            assert_eq!(document.encoding(), Encoding::WindowsAnsi);
+        }
+
+        let gb18030 = encoding_rs::GB18030.encode("中文😀").0.into_owned();
+        let gb_path = root.join("gb18030.txt");
+        fs::write(&gb_path, gb18030).unwrap();
+        let document = Document::open(&gb_path).unwrap();
+        assert_eq!(document.text(), "中文😀");
+        assert_eq!(document.encoding(), Encoding::Gb18030);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn utf8_and_gb18030_code_pages_encode_without_loss() {
+        let text = "中文 😀";
+        let utf8 = encode_code_page(text, 65001).unwrap();
+        assert_eq!(utf8.bytes, text.as_bytes());
+        assert_eq!(utf8.lossy_chars, 0);
+
+        let gb = encode_code_page(text, 54936).unwrap();
+        assert_eq!(gb.bytes, encoding_rs::GB18030.encode(text).0.into_owned());
+        assert_eq!(gb.lossy_chars, 0);
+    }
+
+    #[test]
+    fn detects_lone_cr_and_converts_eol_atomically() {
+        let root = test_dir("eol");
+        let path = root.join("cr.txt");
+        fs::write(&path, b"one\rtwo\rthree").unwrap();
+        let mut document = Document::open(&path).unwrap();
+        assert_eq!(document.line_ending(), LineEnding::Cr);
+        assert_eq!(document.text(), "one\ntwo\nthree");
+        document
+            .convert_and_save(Encoding::Utf8, LineEnding::CrLf, false)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"one\r\ntwo\r\nthree");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_falls_back_and_lossy_conversion_requires_opt_in() {
+        let root = test_dir("lossy");
+        let path = root.join("invalid-utf8.txt");
+        fs::write(&path, [0xC4, 0xE3, 0xBA, 0xC3]).unwrap();
+        let document = Document::open(&path).unwrap();
+        assert_eq!(document.text(), "你好");
+        assert_ne!(document.encoding(), Encoding::Utf8);
+
+        if unsafe { GetACP() } == 936 {
+            let path = root.join("lossy.txt");
+            fs::write(&path, "emoji 😀").unwrap();
+            let mut document_on_disk = Document::open(&path).unwrap();
+            assert!(document_on_disk
+                .convert_and_save(Encoding::WindowsAnsi, LineEnding::Lf, false)
+                .is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "emoji 😀");
+            assert!(
+                document_on_disk
+                    .conversion_loss(Encoding::WindowsAnsi, LineEnding::Lf)
+                    .unwrap()
+                    > 0
+            );
+            document_on_disk
+                .convert_and_save(Encoding::WindowsAnsi, LineEnding::Lf, true)
+                .unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn view_snapshot_restores_selection_without_touching_undo_or_text() {
+        let mut document = Document::from_text("alpha\nbeta\ngamma");
+        document.set_cursor(Position::new(2, 5), false);
+        document.add_extra_cursor(Position::new(0, 2));
+        let snapshot = document.view_snapshot();
+        let revision = document.revision();
+
+        document.set_cursor(Position::new(0, 0), false);
+        document.clear_extra_cursors();
+        document.restore_view(&snapshot);
+
+        assert_eq!(document.cursor(), Position::new(2, 5));
+        assert_eq!(document.extra_cursors().len(), 1);
+        assert_eq!(document.extra_cursors()[0].cursor, Position::new(0, 2));
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.text(), "alpha\nbeta\ngamma");
+
+        let stale = ViewSnapshot {
+            cursor: Position::new(usize::MAX, usize::MAX),
+            anchor: Position::new(usize::MAX, usize::MAX),
+            preferred_column: Some(usize::MAX),
+            extra_cursors: Vec::new(),
+        };
+        document.restore_view(&stale);
+        assert_eq!(document.cursor(), Position::new(2, 5));
     }
 }

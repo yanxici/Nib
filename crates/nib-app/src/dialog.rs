@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+
+use crate::document::{Encoding, LineEnding};
 use crate::updater::PreparedUpdate;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -24,6 +27,7 @@ pub enum Response {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UnsavedNext {
     CloseTab(usize),
+    CloseBatch { keep: Option<usize> },
     CloseWindow,
     InstallUpdate(PreparedUpdate),
 }
@@ -34,6 +38,19 @@ pub enum Intent {
     ReloadExternal(usize),
     InstallUpdate(PreparedUpdate),
     Unsaved(UnsavedNext),
+    Encoding(EncodingAction),
+    ReplaceInFiles { generation: u64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EncodingAction {
+    Reopen(Encoding),
+    Save {
+        path: Option<PathBuf>,
+        encoding: Encoding,
+        line_ending: LineEnding,
+        allow_lossy: bool,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

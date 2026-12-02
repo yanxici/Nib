@@ -6,20 +6,21 @@
 当前运行时为 **Win32 + Direct2D 软件 DC + DirectWrite + TSF**。
 Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行时。
 
-以下缺口按 2026-12-01 的最终 release、便携包和安装包实测记录。
-未验证的项目不按通过处理。
+以下缺口按 2026-12-02 的当前源码 release 与 P0/P1 验收记录更新；
+完整清单见 [`p0-p1-report.md`](p0-p1-report.md)。未验证的项目不按通过处理。
 
 ## 发布门禁
 
-- 冷启动到首帧 20 次：p50 314.061 ms、p95 389.897 ms、最快 242.289 ms、
-  最慢 442.637 ms，仍未达到 p50 ≤200 ms。阶段中位数：`pre_main`
-  111.239 ms、`window_created` 67.915 ms、`render_target` 156.447 ms、
-  应用内首帧 197.209 ms。已做 Settings 单次加载、冷启动并行预取、
-  token 编译期生成和 `/DELAYLOAD`，剩余成本主要在 Windows 加载、
-  窗口创建和 D2D/DWrite 初始化。
-- 100k 行连续输入已从 M3 的 key p95 52.502 ms 降到 8.713–13.167 ms，
-  input render p95 为 5.341–7.830 ms；连续 3 次均在 ≤16 ms / ≤8 ms 内。
-  100k 滚动 render p95 为 9.178–9.464 ms，key p95 为 8.959–10.222 ms。
+- 冷启动到首帧 20 次（2026-12-02 最终轮）：p50 275.526 ms、
+  p95 312.422 ms、最快 258.457 ms、最慢 566.089 ms，仍未达到
+  p50 ≤200 ms；前一轮 p50/p95 为 268.220/278.785 ms。阶段中位数：
+  `pre_main` 120.928 ms、`window_created` 50.992 ms、
+  `render_target` 121.455 ms。已做 Settings
+  单次加载、冷启动并行预取、token 编译期生成和 `/DELAYLOAD`，剩余成本
+  主要在 Windows 加载、窗口创建和 D2D/DWrite 初始化。
+- 100k 行连续输入（`measure_m3.ps1`，110,001 行）：key p95 10.767 ms、
+  input render p95 7.541 ms，均在 ≤16 ms / ≤8 ms 内。滚动单独测量
+  （`-SkipTyping`）render p95 9.077 ms，仍低于 16 ms。
 - benchmark 门禁仍未通过。`-Affinity 1 -Aggregate median -CooldownSeconds 30`
   的第二次复测有 5 项超过 10%：`find regex` +17.38%、`line_text`
   +16.43%、`position_to_char` +18.58%、`replace regex capture` +11.20%、
@@ -30,13 +31,14 @@ Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行�
   不能在干净基准机复跑前关闭。原始值：`docs/metrics/m4-bench-a.log`、
   `m4-bench-b.log`、`m4-bench-c.log` 与
   `m4-bench-samples-affinity1-{a,b,c}.json`。
-- 100 MB 文件空闲 Private 20.70–20.81 MB，已从 146.18 MB 降到预算内；
-  Working Set 约 65.6 MB。`Document::open` 为 6.867–10.167 ms。
-- 100 MB 从进程启动到首帧三次为 217.404 / 344.664 / 256.737 ms，
-  只有 1/3 次达到 ≤300 ms，不能宣称整体启动稳定达标。打开完成到首帧
-  为 25–38 ms。
-- 100 MB 受控滚动 render p95 为 9.658–10.285 ms，但帧间隔 p95 为
-  18.642–30.350 ms，仍未达到 16.7 ms；不能宣称“滚动不掉帧”。
+- 100 MB 文件空闲 Private 19.14–19.43 MB，已从 146.18 MB 降到预算内；
+  `Document::open` 为 5.774–7.490 ms。
+- 100 MB 进程到首帧本轮为 239.238 ms（受控滚动）和 374.114 ms
+  （翻页），此前多次出现 318–334 ms，不能宣称稳定达标。打开完成到
+  首帧为 33.1–42.6 ms。
+- 100 MB 受控滚动（`-ScrollOnly -ScrollSteps 300`）：render p95
+  10.215 ms，帧间隔 p95 11.298 ms，已达到 16.7 ms。默认翻页模式
+  `frame_p95=79.432 ms` 是整页跳转口径，不作为滚动门禁。
 
 ## 大文件
 
@@ -50,16 +52,24 @@ Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行�
   等同为 Private。
 - 稀疏索引前 2,000 行在主线程同步建立，其余行后台补齐；跳到文件尾会
   等待索引完成。尚未做超大文件（>1 GB）压力测试。
-- 长行支持水平滚动；没有软换行或省略号。
+- 长行支持水平滚动和按标签独立的软换行；软换行开启时隐藏水平滚动条。
+  >50 MB 只读文档禁用软换行。
 - 滚动条支持悬停加粗、拖动和点击轨道跳转；滚动入口还包括鼠标滚轮、
   PageUp/PageDown 和光标移动。
 
 ## 编辑器
 
-- 标签栏使用 `+N` 提示溢出，没有横向滚动或溢出菜单。
+- 标签栏已支持横向滚动与拖拽排序；溢出时以横向滚动为主，没有独立
+  下拉菜单，但已不再只有 `+N` 提示。
 - 侧栏宽度可拖拽调整，范围 160–420 px，默认 248 px，松手后写入
   `settings.toml`；没有实现折叠。
 - 侧栏文件树已接入真实目录，支持单级懒加载、过滤和当前文件高亮。
+- 已支持同进程多窗口：窗口共享设置、主题、快捷键和最近文件，各自持有
+  独立文档/标签。未实现窗口之间的标签拖拽或会话合并。
+- 已支持水平/垂直双 pane 分屏：共享 Document、撤销栈、语法解析和折叠，
+  每个 pane 独立滚动/选择/wrap。最多两个 pane，没有 divider 拖动。
+- 设置页的快捷键列表没有独立滚动；48 个动作可用方向键选中并重绑，
+  但超出面板高度的行不能靠鼠标滚动查看。
 - 查找/替换在超过 32 MB 的文档上只允许查找，不允许替换；高亮最多
   10,000 条。100 MB 查找延迟尚未作为门禁测量。
 - 多光标换行使用普通换行；自动缩进只在单光标路径完整生效。
@@ -100,8 +110,10 @@ Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行�
 
 ## 打包与安全
 
-- 最终 release：`target/release/nib-app.exe` 11,411,968 B，
-  SHA-256 `F7A45437BF2D64AE49C58B951AB083CA37331F1AFE714960C9598709E77A2603`。
+- 当前源码 release：`target/release/nib-app.exe` 23,176,704 B，
+  SHA-256 `588909DFD1FC4EF8CF1D61737738A620DDD356708BA8A9887528EE1EB9F0F520`。
+  历史 v0.1.3 release 为 11,411,968 B；增量主要来自 C#/PHP/Bash 等
+  tree-sitter grammar。SQL 已改用内置 344 KB grammar。
 - 便携包：`dist/Nib-0.1.0-portable.zip` 1,944,256 B，
   SHA-256 `9FEE2C68928B41F0AC444D97627F4B59D3EDA8EFEC947397FBB0806C2CED631E`。
 - 安装包：`dist/Nib-Setup-0.1.0.exe` 3,330,476 B，
@@ -138,4 +150,4 @@ Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行�
 
 - 插件系统、在线语法包、账号、同步。
 - 遥测、崩溃上报 SDK。
-- 多窗口、拆分编辑、完整无障碍树。
+- 完整无障碍树、屏幕阅读器桥和高对比度适配。

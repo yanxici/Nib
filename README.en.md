@@ -22,7 +22,7 @@
 
 Nib is a native Windows text editor written from scratch in Rust. No Electron, no WebView: the window, text, caret, and overlays are drawn directly with Win32 / Direct2D / DirectWrite, while text input goes through TSF. It is not trying to be an IDE. It just tries to make opening, editing, and saving files feel fast and quiet.
 
-v0.1.3 ships as a **1.9 MB** portable zip or a **3.2 MB** installer. It includes tabs, a file tree, regex search and replace, multi-cursor editing, a command palette, light/dark themes, and in-app updates. Documents up to 50 MB stay editable with IME support; larger files open read-only.
+v0.1.4 ships as a **3.3 MB** portable zip or a **4.0 MB** installer. It includes tabs, a file tree, regex and cross-file search/replace, soft wrap, code folding, 20 built-in languages, split panes, multi-window support, multi-cursor editing, a command palette, light/dark themes, and in-app updates. Documents up to 50 MB stay editable with IME support; larger files open read-only.
 
 <p align="center">
   <a href="#why-nib">Why Nib</a> ·
@@ -39,7 +39,7 @@ v0.1.3 ships as a **1.9 MB** portable zip or a **3.2 MB** installer. It includes
 ## Why Nib
 
 - **Native, not a wrapper.** The shipping runtime is Win32 + Direct2D + DirectWrite + TSF. The early Slint and winit spikes are retained only as M0 design evidence. Colors, type sizes, spacing, and radii live in `ui/tokens.slint` and are compiled for the native renderer.
-- **Small but complete.** The 1.9 MB portable build runs from a single `Nib.exe` and still includes tabs, a file tree, regex find/replace, multi-cursor, column selection, a command palette, settings, light/dark themes, and self-updates.
+- **Small but complete.** The 3.3 MB portable build runs from a single `Nib.exe` and still includes 20 built-in tree-sitter grammars, tabs, a file tree, cross-file regex find/replace, soft wrap, code folding, split panes, multi-window support, multi-cursor, column selection, a command palette, settings, light/dark themes, and self-updates.
 - **Friendly to Chinese input.** Documents up to 50 MB keep Microsoft Pinyin and other IMEs working through a cursor-local TSF window. Inline composition, candidates, commit, backspace, and commit-on-blur are covered by real-window tests.
 - **Serious about large files.** Files above 50 MB open read-only; the UTF-8 path uses `CreateFileMappingW` plus a sparse line index. A 100 MB file idles at roughly 19–21 MB private memory and loads in about 7–10 ms.
 
@@ -47,12 +47,14 @@ v0.1.3 ships as a **1.9 MB** portable zip or a **3.2 MB** installer. It includes
 
 | Area | What you get |
 | --- | --- |
-| **Files and encoding** | Open, save, save as; UTF-8, UTF-8 BOM, UTF-16 LE/BE; CRLF/LF preservation; drag and drop; external-change detection; recent files and session restore |
-| **Editing** | Undo/redo (up to 10,000 steps), clipboard, line numbers, current-line highlight, bracket matching, auto-indent, 4-space tabs, go to line, horizontal scrolling |
-| **Search and replace** | Literal or regex search/replace, case sensitivity, whole word, `$1` capture groups, up to 10,000 highlighted matches |
+| **Files and encoding** | Open, save, save as; UTF-8, UTF-8 BOM, UTF-16 LE/BE, Windows ACP/GBK, GB18030; LF/CRLF/CR detection and conversion; BOM toggle; reopen with encoding; atomic save; drag and drop; external-change detection; recent files and session restore |
+| **Editing** | Undo/redo (up to 10,000 steps), clipboard, line numbers, current-line highlight, bracket matching, auto-indent, go to line, horizontal scrolling, soft wrap, code folding |
+| **Editing commands** | Toggle line/block comments, duplicate/delete/move lines, sort/dedupe/trim trailing whitespace, case conversion, join/split lines, auto-pair, document word completion, configurable tab width and spaces/tabs |
+| **Search and replace** | Literal or regex search/replace, case sensitivity, whole word, `$1` capture groups, up to 10,000 highlighted matches; find/replace in files with globs, streaming results, dry-run, and conflict checks |
 | **Multi-cursor** | `Alt+Click` to add or remove cursors, `Alt+Drag` for column selection; insert, delete, move, and undo as a single transaction |
-| **Workspace** | Tabs, dirty markers, tab overflow hint, resizable sidebar (160–420 px), file tree with lazy loading, filtering, and current-file highlight |
-| **Syntax and themes** | Rust, JavaScript, TypeScript, TSX, Python, JSON, TOML, Markdown, C, C++; tree-sitter parsing on a worker thread; light/dark themes; 10/11/12/13/15 px font sizes; 60/80/100/120/160-column guides |
+| **Workspace** | Open folder, drag-to-reorder tabs, horizontal tab scroll, save/close all, close others, reopen closed tab; same-process multi-window (shared settings/theme/keybindings/recents); horizontal/vertical split panes (shared document/undo/syntax/folding, independent scroll & selection); resizable sidebar (160–420 px), file tree with lazy loading, filtering, and current-file highlight |
+| **Backup and recovery** | Auto-backup for dirty documents, crash recovery, external modification conflict prompts, cleanup on save/close, up to 3 snapshots or 7 days per path |
+| **Syntax and themes** | Rust, JavaScript, TypeScript, TSX, Python, JSON, TOML, Markdown, C, C++, HTML, CSS, XML, YAML, Shell, Java, C#, Go, SQL, PHP; background tree-sitter parsing and folding; custom UDL languages; light/dark themes; 10/11/12/13/15 px font sizes; 60/80/100/120/160-column guides |
 | **Large files** | Up to 50 MB editable with TSF/IME; above 50 MB read-only, UTF-8 via mmap and a sparse line index; 100 MB tested |
 | **UI and updates** | Native title bar, unified in-app dialogs, command palette, rebindable shortcuts; in-app check/download/SHA-256 verify/install |
 | **Distribution** | Portable zip, Inno Setup installer, `SHA256SUMS.txt`; self-updates for both installed and portable builds |
@@ -72,12 +74,12 @@ v0.1.3 ships as a **1.9 MB** portable zip or a **3.2 MB** installer. It includes
 
 ## Download
 
-[**Download the latest v0.1.3 →**](https://github.com/yanxici/Nib/releases/latest)
+[**Download the latest v0.1.4 →**](https://github.com/yanxici/Nib/releases/latest)
 
 | Option | File | Notes |
 | --- | --- | --- |
-| Portable | `Nib-0.1.3-portable.zip` | Unzip and run. Settings, session, and data live in `NibData\` next to the executable |
-| Installer | `Nib-Setup-0.1.3.exe` | Installs to `%LOCALAPPDATA%\Programs\Nib`; settings live in `%APPDATA%\Nib` |
+| Portable | `Nib-0.1.4-portable.zip` | Unzip and run. Settings, session, and data live in `NibData\` next to the executable |
+| Installer | `Nib-Setup-0.1.4.exe` | Installs to `%LOCALAPPDATA%\Programs\Nib`; settings live in `%APPDATA%\Nib` |
 | Checksums | `SHA256SUMS.txt` | Verify with `Get-FileHash -Algorithm SHA256` |
 
 > [!WARNING]
@@ -130,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke_install.ps1
 ```
 
-`scripts\package.ps1` produces `dist\Nib-0.1.3-portable.zip`, `dist\Nib-Setup-0.1.3.exe`, and `dist\SHA256SUMS.txt`, then runs the portable smoke test. Building the installer requires Inno Setup 6; if `ISCC.exe` is missing, the script only builds the portable zip and prints a warning.
+`scripts\package.ps1` produces `dist\Nib-0.1.4-portable.zip`, `dist\Nib-Setup-0.1.4.exe`, and `dist\SHA256SUMS.txt`, then runs the portable smoke test. Building the installer requires Inno Setup 6; if `ISCC.exe` is missing, the script only builds the portable zip and prints a warning.
 
 ### Checks
 
@@ -146,7 +148,7 @@ You can also run `scripts\ci.ps1 -SkipBench` for formatting, Clippy, and tests i
 
 | Scenario | Measured | Notes |
 | --- | ---: | --- |
-| Portable zip / installer | 1.9 MB / 3.2 MB | v0.1.3 release |
+| Portable zip / installer | 3.3 MB / 4.0 MB | v0.1.4 release (with 20 built-in grammars) |
 | 100 MB read-only document load | 6.9–10.2 ms | mmap plus sparse line index; excludes first frame |
 | 100 MB read-only idle private | 19.2–20.8 MB | In-app sampling |
 | 100k-line continuous typing | render p95 5.3–7.8 ms; key p95 8.7–13.2 ms | Range across three reruns |

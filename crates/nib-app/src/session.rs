@@ -9,6 +9,7 @@ pub struct Session {
     pub files: Vec<PathBuf>,
     pub recent: Vec<PathBuf>,
     pub active: usize,
+    pub workspace: Option<PathBuf>,
 }
 
 impl Session {
@@ -60,6 +61,12 @@ impl Session {
                         .map(PathBuf::from)
                         .collect()
                 }
+                "workspace" => {
+                    session.workspace = parse_string_array(value)
+                        .into_iter()
+                        .next()
+                        .map(PathBuf::from)
+                }
                 _ => {}
             }
         }
@@ -72,10 +79,11 @@ impl Session {
 
     fn to_toml(&self) -> String {
         format!(
-            "version = {SESSION_VERSION}\nactive = {}\nfiles = {}\nrecent = {}\n",
+            "version = {SESSION_VERSION}\nactive = {}\nfiles = {}\nrecent = {}\nworkspace = {}\n",
             self.active,
             format_string_array(&self.files),
-            format_string_array(&self.recent)
+            format_string_array(&self.recent),
+            format_string_array(&self.workspace.iter().cloned().collect::<Vec<PathBuf>>())
         )
     }
 }
@@ -170,12 +178,14 @@ mod tests {
             ],
             recent: vec![PathBuf::from(r"D:\work\nib\a.txt")],
             active: 1,
+            workspace: Some(PathBuf::from(r"D:\work\nib")),
         };
         let text = session.to_toml();
         let parsed = Session::from_toml(&text);
         assert_eq!(parsed.files, session.files);
         assert_eq!(parsed.recent, session.recent);
         assert_eq!(parsed.active, 1);
+        assert_eq!(parsed.workspace, session.workspace);
     }
 
     #[test]

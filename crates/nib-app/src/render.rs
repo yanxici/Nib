@@ -97,10 +97,15 @@ fn resolve_fonts(dwrite: &IDWriteFactory) -> (String, String) {
     (sans, mono)
 }
 
+#[derive(Clone)]
 pub struct DocumentView {
     pub title: String,
     pub lines: Vec<String>,
     pub total_lines: usize,
+    pub total_rows: usize,
+    pub logical_lines: Vec<usize>,
+    pub segment_starts: Vec<usize>,
+    pub segment_last: Vec<bool>,
     pub welcome: bool,
     pub cursor: (usize, usize),
     pub selection: Option<((usize, usize), (usize, usize))>,
@@ -118,6 +123,63 @@ pub struct DocumentView {
     pub find_replace_focus: bool,
     pub extra_cursors: Vec<(usize, usize)>,
     pub syntax: Vec<Vec<StyleSpan>>,
+    pub fold_markers: HashMap<usize, bool>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SplitAxis {
+    Columns,
+    Rows,
+}
+
+pub struct SplitPaneView {
+    pub document: DocumentView,
+    pub top_line: usize,
+    pub scroll_x: f32,
+    pub max_scroll_x: f32,
+    pub bracket_match: Option<((usize, usize), (usize, usize))>,
+    pub column_selection: Option<((usize, usize), (usize, usize))>,
+    pub composition: Option<(usize, usize)>,
+    pub preedit: String,
+    pub mode: Mode,
+    pub active_line: Option<usize>,
+    pub active_text: String,
+    pub font_size: f32,
+    pub line_width: usize,
+    pub scrollbar_hover: bool,
+    pub hscrollbar_hover: bool,
+}
+
+pub struct SplitView {
+    pub axis: SplitAxis,
+    pub active: usize,
+    pub panes: [SplitPaneView; 2],
+}
+
+struct EditorPaneView<'a> {
+    document: Option<&'a DocumentView>,
+    top_line: usize,
+    scroll_x: f32,
+    max_scroll_x: f32,
+    bracket_match: Option<((usize, usize), (usize, usize))>,
+    column_selection: Option<((usize, usize), (usize, usize))>,
+    composition: Option<(usize, usize)>,
+    preedit: &'a str,
+    mode: Mode,
+    active_line: Option<usize>,
+    active_text: &'a str,
+    font_size: f32,
+    line_width: usize,
+    scrollbar_hover: bool,
+    hscrollbar_hover: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct EditorRect {
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
 }
 
 pub struct TreeEntryView {
@@ -128,6 +190,36 @@ pub struct TreeEntryView {
     pub active: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectSearchFocus {
+    Query,
+    Replace,
+    Include,
+    Exclude,
+}
+
+pub struct ProjectSearchRowView {
+    pub index: usize,
+    pub path: String,
+    pub location: String,
+    pub preview: String,
+}
+
+pub struct ProjectSearchView {
+    pub query: String,
+    pub replacement: String,
+    pub include: String,
+    pub exclude: String,
+    pub replace_mode: bool,
+    pub focus: ProjectSearchFocus,
+    pub selected: usize,
+    pub rows: Vec<ProjectSearchRowView>,
+    pub status: String,
+    pub running: bool,
+    pub error: Option<String>,
+    pub can_replace: bool,
+}
+
 pub struct TabView {
     pub title: String,
     pub dirty: bool,
@@ -136,7 +228,6 @@ pub struct TabView {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TitleAction {
-    Settings,
     Theme,
     Search,
     Minimize,
@@ -182,6 +273,16 @@ pub struct CommandPaletteView {
     pub selected: usize,
 }
 
+pub struct CompletionView {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub row_height: f32,
+    pub items: Vec<String>,
+    pub selected: usize,
+}
+
 pub struct SettingsRowView {
     pub label: String,
     pub value: String,
@@ -224,6 +325,7 @@ pub struct Model {
     pub tabs: Vec<TabView>,
     pub hover_tab: Option<usize>,
     pub hover_tab_close: bool,
+    pub tab_scroll: f32,
     pub title_hover: Option<TitleAction>,
     pub title_pressed: Option<TitleAction>,
     pub status_hover: Option<StatusTarget>,
@@ -231,6 +333,7 @@ pub struct Model {
     pub ui_pressed: Option<UiButton>,
     pub settings_hover: Option<SettingsTarget>,
     pub settings_pressed: Option<SettingsTarget>,
+    pub settings_scroll: f32,
     pub update_badge: Option<String>,
     pub recent_files: Vec<String>,
     pub bracket_match: Option<((usize, usize), (usize, usize))>,
@@ -242,12 +345,15 @@ pub struct Model {
     pub tree_entries: Vec<TreeEntryView>,
     pub tree_filter: String,
     pub tree_filter_focus: bool,
+    pub project_search: Option<ProjectSearchView>,
     pub scrollbar_hover: bool,
     pub hscrollbar_hover: bool,
     pub maximized: bool,
     pub command_palette: Option<CommandPaletteView>,
+    pub completion: Option<CompletionView>,
     pub settings_page: Option<SettingsView>,
     pub dialog: Option<DialogView>,
+    pub split: Option<SplitView>,
 }
 
 pub fn title_action_rect(
@@ -256,7 +362,6 @@ pub fn title_action_rect(
     title_height: f32,
 ) -> (f32, f32, f32, f32) {
     let (left, button_width) = match action {
-        TitleAction::Settings => (width - 220.0, 32.0),
         TitleAction::Theme => (width - 184.0, 32.0),
         TitleAction::Search => (width - 148.0, 32.0),
         TitleAction::Minimize => (width - 108.0, 36.0),
@@ -271,7 +376,6 @@ pub fn title_action_at(width: f32, title_height: f32, x: f32, y: f32) -> Option<
         return None;
     }
     [
-        TitleAction::Settings,
         TitleAction::Theme,
         TitleAction::Search,
         TitleAction::Minimize,
@@ -312,6 +416,7 @@ pub struct SettingsLayout {
     pub line_top: f32,
     pub shortcut_top: f32,
     pub shortcut_row_height: f32,
+    pub shortcut_scroll: f32,
     pub column_width: f32,
     pub update_top: f32,
 }
@@ -381,7 +486,8 @@ impl SettingsLayout {
             }
         }
         if y >= self.shortcut_top && y < self.update_top - 26.0 {
-            let line = ((y - self.shortcut_top) / self.shortcut_row_height) as usize;
+            let scrolled_y = y - self.shortcut_top + self.shortcut_scroll.max(0.0);
+            let line = (scrolled_y.max(0.0) / self.shortcut_row_height) as usize;
             let space_3 = 12.0;
             for column in 0..2 {
                 let col_x = self.x + space_3 + column as f32 * (self.column_width + space_3);
@@ -413,7 +519,6 @@ pub fn ui_button_at(
             item_y + item / 2.0,
             item_y + item + 18.0,
             item_y + 2.0 * item + 20.0,
-            item_y + 3.0 * item + 22.0,
             status_top - 40.0 + 16.0,
         ];
         for (index, cy) in centers.into_iter().enumerate() {
@@ -852,6 +957,7 @@ impl Renderer {
                 + self.tokens.px("settings-row-height") * 2.0
                 + 32.0,
             shortcut_row_height: 28.0,
+            shortcut_scroll: 0.0,
             column_width: (overlay_width - self.tokens.px("space-3") * 3.0) / 2.0,
             update_top: (height - overlay_height) / 2.0 + overlay_height - 74.0,
         }
@@ -1132,6 +1238,613 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_editor_region(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        view: &EditorPaneView<'_>,
+        rect: EditorRect,
+        damage_rows: Option<(usize, usize)>,
+        full_frame: bool,
+        welcome_model: Option<&Model>,
+        dark: bool,
+    ) -> windows::core::Result<()> {
+        let editor_x = rect.left;
+        let editor_top = rect.top;
+        let editor_right = rect.right;
+        let status_top = rect.bottom;
+        let gutter_w = self.tokens.px("gutter-width");
+        let line_h = editor_metrics(view.font_size).0;
+        let hair = {
+            let mut dpi_x = 96.0;
+            let mut _dpi_y = 96.0;
+            unsafe { target.GetDpi(&mut dpi_x, &mut _dpi_y) };
+            1.0 / (dpi_x / 96.0)
+        };
+        let app = self.tokens.color("app", dark);
+        let select = self.tokens.color("select", dark);
+        let edge_soft = self.tokens.color("edge-soft", dark);
+        let ink = self.tokens.color("ink", dark);
+        let ink_3 = self.tokens.color("ink-3", dark);
+        let selection = self.tokens.color("selection", dark);
+        let brand = self.tokens.color("brand", dark);
+        let syntax_comment = self.tokens.color("syntax-comment", dark);
+        let syntax_keyword = self.tokens.color("syntax-keyword", dark);
+        let syntax_string = self.tokens.color("syntax-string", dark);
+        let syntax_number = self.tokens.color("syntax-number", dark);
+        let syntax_type = self.tokens.color("syntax-type", dark);
+        let syntax_function = self.tokens.color("syntax-function", dark);
+        let syntax_property = self.tokens.color("syntax-property", dark);
+        let syntax_constant = self.tokens.color("syntax-constant", dark);
+
+        let welcome = view.document.is_some_and(|document| document.welcome);
+        let visible_rows = if welcome {
+            0
+        } else {
+            ((status_top - editor_top) / line_h).ceil() as usize + 1
+        };
+        if let Some((first, last)) = damage_rows {
+            let first_row = first.saturating_sub(view.top_line).min(visible_rows);
+            let last_row = (last.saturating_sub(view.top_line) + 1).min(visible_rows);
+            let band_top = editor_top + first_row as f32 * line_h;
+            let band_bottom = (editor_top + last_row as f32 * line_h).min(status_top);
+            fill_rect(
+                target,
+                brush,
+                editor_x,
+                band_top,
+                editor_right - editor_x,
+                (band_bottom - band_top).max(0.0),
+                app,
+            )?;
+            if !welcome {
+                hairline_v(
+                    target,
+                    brush,
+                    editor_x + gutter_w,
+                    band_top,
+                    (band_bottom - band_top).max(0.0),
+                    hair,
+                    edge_soft,
+                )?;
+            }
+        } else {
+            fill_rect(
+                target,
+                brush,
+                editor_x,
+                editor_top,
+                editor_right - editor_x,
+                status_top - editor_top,
+                app,
+            )?;
+            if !welcome {
+                hairline_v(
+                    target,
+                    brush,
+                    editor_x + gutter_w,
+                    editor_top,
+                    status_top - editor_top,
+                    hair,
+                    edge_soft,
+                )?;
+            }
+        }
+        let font_size = view.font_size;
+        let advance = match font_size.round() as i32 {
+            10 => self.tokens.px("editor-advance-10"),
+            11 => self.tokens.px("editor-advance-11"),
+            12 => self.tokens.px("editor-advance-12"),
+            15 => self.tokens.px("editor-advance-15"),
+            _ => self.tokens.px("editor-mono-advance"),
+        };
+        let guide_offset = if view.line_width > 0 {
+            view.line_width as f32 * advance
+        } else {
+            0.0
+        };
+        let code_left = editor_x + gutter_w + 8.0;
+        let code_w = (editor_right - code_left - 16.0).max(1.0);
+        let scroll_x = view.scroll_x.max(0.0);
+        let origin_x = code_left - scroll_x;
+        let guide_x = origin_x + guide_offset;
+        if !welcome
+            && view.line_width > 0
+            && guide_x > editor_x + gutter_w
+            && guide_x < editor_right - 8.0
+        {
+            let (guide_top, guide_bottom) = if let Some((first, last)) = damage_rows {
+                let first_row = first.saturating_sub(view.top_line).min(visible_rows);
+                let last_row = (last.saturating_sub(view.top_line) + 1).min(visible_rows);
+                (
+                    editor_top + first_row as f32 * line_h,
+                    (editor_top + last_row as f32 * line_h).min(status_top),
+                )
+            } else {
+                (editor_top, status_top)
+            };
+            unsafe {
+                target.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: editor_x + gutter_w,
+                        top: guide_top,
+                        right: editor_right,
+                        bottom: guide_bottom,
+                    },
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
+            let mut guide_y = guide_top;
+            while guide_y < guide_bottom {
+                let segment = (guide_bottom - guide_y).min(5.0);
+                fill_rect(target, brush, guide_x, guide_y, hair, segment, edge_soft)?;
+                guide_y += 9.0;
+            }
+            unsafe { target.PopAxisAlignedClip() };
+        }
+        for row in 0..visible_rows {
+            let index = view.top_line + row;
+            let logical_line = view
+                .document
+                .map(|document| {
+                    document
+                        .logical_lines
+                        .get(row)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                })
+                .unwrap_or(index);
+            let segment_start = view
+                .document
+                .and_then(|document| document.segment_starts.get(row).copied())
+                .unwrap_or(0);
+            let empty_row = view.document.is_some() && logical_line == usize::MAX;
+            let segment_last = view
+                .document
+                .and_then(|document| document.segment_last.get(row).copied())
+                .unwrap_or(true);
+            if let Some((first, last)) = damage_rows {
+                if index < first || index > last {
+                    continue;
+                }
+            }
+            let y = editor_top + row as f32 * line_h;
+            if y >= status_top {
+                break;
+            }
+            let document_line = view
+                .document
+                .and_then(|document| document.lines.get(row))
+                .cloned();
+            let line = document_line.unwrap_or_else(|| {
+                if view.active_line == Some(index) {
+                    view.active_text.to_string()
+                } else {
+                    line_text(view.mode, index)
+                }
+            });
+            let line_chars = line.chars().count();
+            let active = !empty_row
+                && view
+                    .document
+                    .map(|document| document.cursor.0 == logical_line)
+                    .unwrap_or(view.active_line == Some(logical_line));
+            if active {
+                fill_rect(
+                    target,
+                    brush,
+                    editor_x,
+                    y,
+                    editor_right - editor_x,
+                    line_h,
+                    select,
+                )?;
+            }
+            if segment_start == 0 && !empty_row {
+                self.text_weight(
+                    target,
+                    brush,
+                    &format!("{}", logical_line + 1),
+                    editor_x,
+                    y,
+                    gutter_w - 22.0,
+                    line_h,
+                    self.tokens.px("line-number-size"),
+                    if active { ink } else { ink_3 },
+                    true,
+                    TextAlign::Trailing,
+                    if active { 500 } else { 400 },
+                )?;
+                if let Some(collapsed) = view
+                    .document
+                    .and_then(|document| document.fold_markers.get(&logical_line))
+                    .copied()
+                {
+                    self.icon(
+                        target,
+                        brush,
+                        if collapsed {
+                            Icon::ChevronRight
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        editor_x + gutter_w - 10.0,
+                        y + line_h / 2.0,
+                        8.0,
+                        if active { ink } else { ink_3 },
+                        tokens_stroke(&self.tokens),
+                    )?;
+                }
+            }
+            unsafe {
+                target.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: editor_x + gutter_w,
+                        top: editor_top,
+                        right: code_left + code_w,
+                        bottom: status_top,
+                    },
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
+            if let Some(document) = view.document {
+                if let Some(((start_line, start_col), (end_line, end_col))) = document.selection {
+                    if !empty_row && logical_line >= start_line && logical_line <= end_line {
+                        let segment_end = segment_start + line_chars;
+                        let start = if logical_line == start_line {
+                            start_col
+                        } else {
+                            0
+                        };
+                        let end = if logical_line == end_line {
+                            end_col
+                        } else {
+                            usize::MAX
+                        };
+                        let local_start = start.max(segment_start) - segment_start;
+                        let local_end = end
+                            .min(segment_end)
+                            .saturating_sub(segment_start)
+                            .min(line_chars);
+                        if local_start < local_end {
+                            let prefix = char_prefix(&line, local_start);
+                            let selected = char_slice(&line, local_start, local_end);
+                            let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
+                            let selected_w =
+                                self.mono_text_advance(&selected, font_size, advance)?;
+                            fill_rect(
+                                target,
+                                brush,
+                                origin_x + prefix_w,
+                                y,
+                                selected_w.max(hair),
+                                line_h,
+                                selection,
+                            )?;
+                        }
+                    }
+                }
+            }
+            if let Some(((start_line, start_col), (end_line, end_col))) = view.column_selection {
+                let first_line = start_line.min(end_line);
+                let last_line = start_line.max(end_line);
+                if !empty_row && logical_line >= first_line && logical_line <= last_line {
+                    let segment_end = segment_start + line_chars;
+                    let start = start_col.min(end_col).max(segment_start);
+                    let end = start_col.max(end_col).min(segment_end);
+                    let local_start = start.saturating_sub(segment_start).min(line_chars);
+                    let local_end = end.saturating_sub(segment_start).min(line_chars);
+                    if local_start < local_end {
+                        let prefix = char_prefix(&line, local_start);
+                        let selected = char_slice(&line, local_start, local_end);
+                        let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
+                        let selected_w = self.mono_text_advance(&selected, font_size, advance)?;
+                        fill_rect(
+                            target,
+                            brush,
+                            origin_x + prefix_w,
+                            y,
+                            selected_w.max(hair),
+                            line_h,
+                            selection,
+                        )?;
+                    }
+                }
+            }
+            let indent_columns = if segment_start == 0 {
+                line.chars()
+                    .take_while(|character| *character == ' ')
+                    .count()
+            } else {
+                0
+            };
+            if indent_columns >= 4 {
+                for column in (4..=indent_columns).step_by(4) {
+                    if column >= view.line_width.max(1) {
+                        break;
+                    }
+                    fill_rect(
+                        target,
+                        brush,
+                        origin_x + (column as f32 - 0.5) * advance,
+                        y,
+                        hair,
+                        line_h,
+                        edge_soft,
+                    )?;
+                }
+            }
+            let syntax = view
+                .document
+                .and_then(|document| document.syntax.get(row))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let adjusted_syntax;
+            let syntax = if segment_start == 0 && segment_last {
+                syntax
+            } else {
+                let segment_end = segment_start + line_chars;
+                adjusted_syntax = syntax
+                    .iter()
+                    .filter_map(|span| {
+                        let start = span.start.max(segment_start);
+                        let end = span.end.min(segment_end);
+                        (start < end).then_some(StyleSpan {
+                            start: start - segment_start,
+                            end: end - segment_start,
+                            style: span.style,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                adjusted_syntax.as_slice()
+            };
+            let layout_w = (code_w + scroll_x + 4096.0).max(code_w);
+            self.code_line(
+                target,
+                brush,
+                &line,
+                syntax,
+                origin_x,
+                y,
+                layout_w,
+                line_h,
+                font_size,
+                advance,
+                ink,
+                [
+                    syntax_comment,
+                    syntax_keyword,
+                    syntax_string,
+                    syntax_number,
+                    syntax_type,
+                    syntax_function,
+                    syntax_property,
+                    syntax_constant,
+                ],
+            )?;
+            if let Some(((start_line, start_column), (end_line, end_column))) =
+                view.bracket_match.filter(|_| !empty_row)
+            {
+                for (column, line_index) in [(start_column, start_line), (end_column, end_line)] {
+                    if line_index != logical_line || column < segment_start {
+                        continue;
+                    }
+                    let local_column = column - segment_start;
+                    if local_column > line_chars {
+                        continue;
+                    }
+                    let prefix = char_prefix(&line, local_column);
+                    let bracket = char_slice(&line, local_column, local_column.saturating_add(1));
+                    let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
+                    let bracket_w = self.mono_text_advance(&bracket, font_size, advance)?;
+                    fill_round_rect(
+                        target,
+                        brush,
+                        origin_x + prefix_w - 1.0,
+                        y + 3.0,
+                        bracket_w.max(hair) + 2.0,
+                        line_h - 6.0,
+                        4.0,
+                        select,
+                    )?;
+                    set_color(brush, brand)?;
+                    fill_rect(
+                        target,
+                        brush,
+                        origin_x + prefix_w,
+                        y + line_h - 3.0,
+                        bracket_w.max(hair),
+                        hair,
+                        brand,
+                    )?;
+                }
+            }
+            let cursor_column = view
+                .document
+                .map(|document| document.cursor.1)
+                .unwrap_or_else(|| segment_start + line_chars);
+            let caret_here = !empty_row
+                && active
+                && cursor_column >= segment_start
+                && (cursor_column < segment_start + line_chars
+                    || (cursor_column == segment_start + line_chars && segment_last));
+            if caret_here {
+                let caret_column = cursor_column.saturating_sub(segment_start);
+                let prefix = char_prefix(&line, caret_column);
+                let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
+                let mut caret_x = origin_x + prefix_w;
+                let composition = view
+                    .document
+                    .and_then(|document| document.composition)
+                    .or_else(|| {
+                        view.composition.map(|(start, end)| {
+                            let utf16: Vec<u16> = line.encode_utf16().collect();
+                            let start = start.min(utf16.len());
+                            let end = end.clamp(start, utf16.len());
+                            let prefix = String::from_utf16_lossy(&utf16[..start]);
+                            let marked = String::from_utf16_lossy(&utf16[start..end]);
+                            (
+                                prefix.chars().count(),
+                                prefix.chars().count() + marked.chars().count(),
+                            )
+                        })
+                    });
+                if let Some((start, end)) = composition.filter(|(start, end)| {
+                    *start >= segment_start && *end <= segment_start + line_chars
+                }) {
+                    let start = start - segment_start;
+                    let end = end - segment_start;
+                    let start = start.min(line_chars);
+                    let end = end.clamp(start, line_chars);
+                    let prefix = char_prefix(&line, start);
+                    let marked = char_slice(&line, start, end);
+                    let prefix_w = self.measure(&prefix, font_size, true)?;
+                    let marked_w = self.measure(&marked, font_size, true)?;
+                    set_color(brush, brand)?;
+                    fill_rect(
+                        target,
+                        brush,
+                        origin_x + prefix_w,
+                        y + line_h - 3.0,
+                        marked_w.max(hair),
+                        hair,
+                        brand,
+                    )?;
+                }
+                if !view.preedit.is_empty() {
+                    self.text(
+                        target,
+                        brush,
+                        view.preedit,
+                        caret_x,
+                        y,
+                        (layout_w - prefix_w).max(1.0),
+                        line_h,
+                        font_size,
+                        brand,
+                        true,
+                        TextAlign::Leading,
+                    )?;
+                    let preedit_w = self.measure(view.preedit, font_size, true)?;
+                    set_color(brush, brand)?;
+                    fill_rect(
+                        target,
+                        brush,
+                        caret_x,
+                        y + line_h - 3.0,
+                        preedit_w,
+                        hair,
+                        brand,
+                    )?;
+                    caret_x += preedit_w;
+                }
+                set_color(brush, brand)?;
+                fill_rect(
+                    target,
+                    brush,
+                    caret_x,
+                    y + 3.0,
+                    self.tokens.px("caret-width"),
+                    line_h - 6.0,
+                    brand,
+                )?;
+            }
+            if let Some(document) = view.document {
+                for (extra_line, extra_column) in &document.extra_cursors {
+                    if *extra_line != logical_line
+                        || *extra_column < segment_start
+                        || *extra_column > segment_start + line_chars
+                        || (*extra_column == segment_start + line_chars && !segment_last)
+                    {
+                        continue;
+                    }
+                    let prefix = char_prefix(&line, *extra_column - segment_start);
+                    let prefix_w = self.measure(&prefix, font_size, true)?;
+                    set_color(brush, brand)?;
+                    fill_rect(
+                        target,
+                        brush,
+                        origin_x + prefix_w,
+                        y + 3.0,
+                        self.tokens.px("caret-width"),
+                        line_h - 6.0,
+                        brand,
+                    )?;
+                }
+            }
+            unsafe { target.PopAxisAlignedClip() };
+        }
+
+        if full_frame {
+            if let Some(document) = view.document {
+                if document.welcome {
+                    if let Some(model) = welcome_model {
+                        self.draw_welcome(
+                            target,
+                            brush,
+                            editor_x,
+                            editor_top,
+                            editor_right,
+                            status_top,
+                            model,
+                        )?;
+                    }
+                }
+                let total = document.total_rows.max(document.total_lines.min(1));
+                if !welcome && total > visible_rows {
+                    let track_top = editor_top + 6.0;
+                    let track_height = (status_top - 14.0 - track_top).max(1.0);
+                    let thumb_height = (track_height * visible_rows as f32 / total as f32)
+                        .max(self.tokens.px("scrollbar-min-thumb"))
+                        .min(track_height);
+                    let max_scroll = total.saturating_sub(visible_rows) as f32;
+                    let fraction = (view.top_line.min(max_scroll as usize) as f32
+                        / max_scroll.max(1.0))
+                    .clamp(0.0, 1.0);
+                    let thumb_top = track_top + (track_height - thumb_height) * fraction;
+                    let thumb_width = if view.scrollbar_hover { 6.0 } else { 4.0 };
+                    let thumb_x = editor_right - thumb_width - 4.0;
+                    let thumb_color = self.tokens.color("scrollbar-thumb", dark);
+                    fill_round_rect(
+                        target,
+                        brush,
+                        thumb_x,
+                        thumb_top,
+                        thumb_width,
+                        thumb_height,
+                        thumb_width / 2.0,
+                        thumb_color,
+                    )?;
+                }
+                if !welcome && view.max_scroll_x > 0.5 {
+                    let track_left = editor_x + gutter_w + 6.0;
+                    let track_width = (editor_right - 14.0 - track_left).max(1.0);
+                    let content_width = code_w + view.max_scroll_x;
+                    let thumb_width = (track_width * (code_w / content_width))
+                        .max(self.tokens.px("scrollbar-min-thumb"))
+                        .min(track_width);
+                    let fraction = (scroll_x / view.max_scroll_x).clamp(0.0, 1.0);
+                    let thumb_left = track_left + (track_width - thumb_width) * fraction;
+                    let thumb_height = if view.hscrollbar_hover { 6.0 } else { 4.0 };
+                    let thumb_y = status_top - thumb_height - 4.0;
+                    let thumb_color = self.tokens.color("scrollbar-thumb", dark);
+                    fill_round_rect(
+                        target,
+                        brush,
+                        thumb_left,
+                        thumb_y,
+                        thumb_width,
+                        thumb_height,
+                        thumb_height / 2.0,
+                        thumb_color,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn draw_inner(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -1184,7 +1897,7 @@ impl Renderer {
         let tabbar_h = self.tokens.px("tabbar-height");
         let status_h = self.tokens.px("status-height");
         let gutter_w = self.tokens.px("gutter-width");
-        let line_h = self.tokens.px("editor-line-height");
+        let line_h = editor_metrics(model.font_size).0;
         let status_top = height - status_h;
         let editor_top = title_h + tabbar_h;
         let editor_x = activity_w + sidebar_w;
@@ -1242,7 +1955,6 @@ impl Renderer {
             let title_hover = model.title_hover;
             let title_pressed = model.title_pressed;
             for (action, icon) in [
-                (TitleAction::Settings, Icon::Settings),
                 (
                     TitleAction::Theme,
                     if model.dark { Icon::Sun } else { Icon::Moon },
@@ -1367,9 +2079,8 @@ impl Renderer {
             let item_y = title_h + 8.0;
             let activity_items = [
                 (0usize, item_y + item / 2.0, Icon::Explorer),
-                (1usize, item_y + item + 18.0, Icon::Search),
-                (2usize, item_y + 2.0 * item + 20.0, Icon::Command),
-                (3usize, item_y + 3.0 * item + 22.0, Icon::Panel),
+                (1usize, item_y + item + 18.0, Icon::Command),
+                (2usize, item_y + 2.0 * item + 20.0, Icon::Panel),
             ];
             for (idx, cy, icon) in activity_items {
                 let is_active = idx == 0 && model.sidebar_visible;
@@ -1416,8 +2127,8 @@ impl Renderer {
                 hair,
                 edge_soft,
             )?;
-            let settings_hovered = model.ui_hover == Some(UiButton::Activity(4));
-            let settings_pressed = model.ui_pressed == Some(UiButton::Activity(4));
+            let settings_hovered = model.ui_hover == Some(UiButton::Activity(3));
+            let settings_pressed = model.ui_pressed == Some(UiButton::Activity(3));
             if settings_hovered || settings_pressed {
                 fill_round_rect(
                     target,
@@ -1465,230 +2176,236 @@ impl Renderer {
                     status_top - title_h,
                     panel,
                 )?;
-                self.text_weight(
-                    target,
-                    &brush,
-                    "资源管理器",
-                    sidebar_x + 12.0,
-                    title_h,
-                    130.0,
-                    32.0,
-                    11.0,
-                    ink_2,
-                    false,
-                    TextAlign::Leading,
-                    600,
-                )?;
-                for (idx, cx, icon, size) in [
-                    (0usize, sidebar_x + sidebar_w - 86.0, Icon::NewFile, 13.0),
-                    (1usize, sidebar_x + sidebar_w - 60.0, Icon::Refresh, 12.0),
-                    (2usize, sidebar_x + sidebar_w - 34.0, Icon::Panel, 13.0),
-                ] {
-                    let hovered = model.ui_hover == Some(UiButton::SidebarAction(idx));
-                    let pressed = model.ui_pressed == Some(UiButton::SidebarAction(idx));
-                    if hovered || pressed {
-                        fill_round_rect(
-                            target,
-                            &brush,
-                            cx - 12.0,
-                            title_h + 4.0,
-                            24.0,
-                            24.0,
-                            5.0,
-                            if pressed { select } else { hover },
-                        )?;
-                    }
-                    self.icon(
-                        target,
-                        &brush,
-                        icon,
-                        cx,
-                        title_h + 16.0 + if pressed { 1.0 } else { 0.0 },
-                        size,
-                        if hovered || pressed { ink } else { ink_3 },
-                        tokens_stroke(&self.tokens),
+                if let Some(search) = &model.project_search {
+                    self.draw_project_search(
+                        target, &brush, model, search, sidebar_x, sidebar_w, title_h, status_top,
                     )?;
-                }
-
-                let filter_x = sidebar_x + 8.0;
-                let filter_y = SIDEBAR_FILTER_Y;
-                let filter_w = sidebar_w - 16.0;
-                let filter_h = SIDEBAR_FILTER_H;
-                let filter_border = if model.tree_filter_focus { brand } else { edge };
-                fill_round_rect(
-                    target,
-                    &brush,
-                    filter_x,
-                    filter_y,
-                    filter_w,
-                    filter_h,
-                    6.0,
-                    filter_border,
-                )?;
-                fill_round_rect(
-                    target,
-                    &brush,
-                    filter_x + hair,
-                    filter_y + hair,
-                    filter_w - hair * 2.0,
-                    filter_h - hair * 2.0,
-                    5.0,
-                    app,
-                )?;
-                self.icon(
-                    target,
-                    &brush,
-                    Icon::Filter,
-                    filter_x + 14.0,
-                    filter_y + 14.0,
-                    12.0,
-                    ink_3,
-                    tokens_stroke(&self.tokens),
-                )?;
-                let filter_text = if model.tree_filter.is_empty() {
-                    "筛选文件…"
                 } else {
-                    model.tree_filter.as_str()
-                };
-                self.text(
-                    target,
-                    &brush,
-                    filter_text,
-                    filter_x + 27.0,
-                    filter_y,
-                    filter_w - 52.0,
-                    filter_h,
-                    11.5,
-                    if model.tree_filter.is_empty() {
-                        ink_3
-                    } else {
-                        ink
-                    },
-                    false,
-                    TextAlign::Leading,
-                )?;
-                if !model.tree_filter.is_empty() {
-                    self.icon(
+                    self.text_weight(
                         target,
                         &brush,
-                        Icon::Close,
-                        filter_x + filter_w - 15.0,
-                        filter_y + 14.0,
-                        9.0,
-                        ink_3,
-                        tokens_stroke(&self.tokens),
-                    )?;
-                }
-
-                unsafe {
-                    target.PushAxisAlignedClip(
-                        &D2D_RECT_F {
-                            left: sidebar_x + 4.0,
-                            top: SIDEBAR_TREE_Y,
-                            right: sidebar_x + sidebar_w - 4.0,
-                            bottom: status_top,
-                        },
-                        D2D1_ANTIALIAS_MODE_ALIASED,
-                    );
-                }
-                if model.tree_entries.is_empty() {
-                    self.text(
-                        target,
-                        &brush,
-                        if model.tree_filter.is_empty() {
-                            "目录为空"
-                        } else {
-                            "没有匹配的文件"
-                        },
-                        sidebar_x + 16.0,
-                        SIDEBAR_TREE_Y + 6.0,
-                        sidebar_w - 32.0,
-                        22.0,
+                        "资源管理器",
+                        sidebar_x + 12.0,
+                        title_h,
+                        130.0,
+                        32.0,
                         11.0,
-                        ink_3,
+                        ink_2,
                         false,
                         TextAlign::Leading,
+                        600,
                     )?;
-                }
-                for (index, entry) in model.tree_entries.iter().enumerate() {
-                    let row_y = SIDEBAR_TREE_Y + index as f32 * SIDEBAR_ROW_H;
-                    if row_y + SIDEBAR_ROW_H > status_top {
-                        break;
-                    }
-                    let x = sidebar_x + 12.0 + entry.depth as f32 * 14.0;
-                    if entry.directory {
+                    for (idx, cx, icon, size) in [
+                        (0usize, sidebar_x + sidebar_w - 86.0, Icon::NewFile, 13.0),
+                        (1usize, sidebar_x + sidebar_w - 60.0, Icon::Refresh, 12.0),
+                        (2usize, sidebar_x + sidebar_w - 34.0, Icon::Panel, 13.0),
+                    ] {
+                        let hovered = model.ui_hover == Some(UiButton::SidebarAction(idx));
+                        let pressed = model.ui_pressed == Some(UiButton::SidebarAction(idx));
+                        if hovered || pressed {
+                            fill_round_rect(
+                                target,
+                                &brush,
+                                cx - 12.0,
+                                title_h + 4.0,
+                                24.0,
+                                24.0,
+                                5.0,
+                                if pressed { select } else { hover },
+                            )?;
+                        }
                         self.icon(
                             target,
                             &brush,
-                            if entry.expanded {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            x + 3.0,
-                            row_y + 12.0,
-                            8.0,
+                            icon,
+                            cx,
+                            title_h + 16.0 + if pressed { 1.0 } else { 0.0 },
+                            size,
+                            if hovered || pressed { ink } else { ink_3 },
+                            tokens_stroke(&self.tokens),
+                        )?;
+                    }
+
+                    let filter_x = sidebar_x + 8.0;
+                    let filter_y = SIDEBAR_FILTER_Y;
+                    let filter_w = sidebar_w - 16.0;
+                    let filter_h = SIDEBAR_FILTER_H;
+                    let filter_border = if model.tree_filter_focus { brand } else { edge };
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        filter_x,
+                        filter_y,
+                        filter_w,
+                        filter_h,
+                        6.0,
+                        filter_border,
+                    )?;
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        filter_x + hair,
+                        filter_y + hair,
+                        filter_w - hair * 2.0,
+                        filter_h - hair * 2.0,
+                        5.0,
+                        app,
+                    )?;
+                    self.icon(
+                        target,
+                        &brush,
+                        Icon::Filter,
+                        filter_x + 14.0,
+                        filter_y + 14.0,
+                        12.0,
+                        ink_3,
+                        tokens_stroke(&self.tokens),
+                    )?;
+                    let filter_text = if model.tree_filter.is_empty() {
+                        "筛选文件…"
+                    } else {
+                        model.tree_filter.as_str()
+                    };
+                    self.text(
+                        target,
+                        &brush,
+                        filter_text,
+                        filter_x + 27.0,
+                        filter_y,
+                        filter_w - 52.0,
+                        filter_h,
+                        11.5,
+                        if model.tree_filter.is_empty() {
+                            ink_3
+                        } else {
+                            ink
+                        },
+                        false,
+                        TextAlign::Leading,
+                    )?;
+                    if !model.tree_filter.is_empty() {
+                        self.icon(
+                            target,
+                            &brush,
+                            Icon::Close,
+                            filter_x + filter_w - 15.0,
+                            filter_y + 14.0,
+                            9.0,
                             ink_3,
                             tokens_stroke(&self.tokens),
                         )?;
                     }
-                    let icon_x = x + 14.0;
-                    let icon_color = if entry.directory {
-                        ink_3
-                    } else {
-                        file_icon_color(&self.tokens, &entry.name, model.dark)
-                    };
-                    if entry.active {
-                        fill_round_rect(
+
+                    unsafe {
+                        target.PushAxisAlignedClip(
+                            &D2D_RECT_F {
+                                left: sidebar_x + 4.0,
+                                top: SIDEBAR_TREE_Y,
+                                right: sidebar_x + sidebar_w - 4.0,
+                                bottom: status_top,
+                            },
+                            D2D1_ANTIALIAS_MODE_ALIASED,
+                        );
+                    }
+                    if model.tree_entries.is_empty() {
+                        self.text(
                             target,
                             &brush,
-                            sidebar_x + 4.0,
+                            if model.tree_filter.is_empty() {
+                                "目录为空"
+                            } else {
+                                "没有匹配的文件"
+                            },
+                            sidebar_x + 16.0,
+                            SIDEBAR_TREE_Y + 6.0,
+                            sidebar_w - 32.0,
+                            22.0,
+                            11.0,
+                            ink_3,
+                            false,
+                            TextAlign::Leading,
+                        )?;
+                    }
+                    for (index, entry) in model.tree_entries.iter().enumerate() {
+                        let row_y = SIDEBAR_TREE_Y + index as f32 * SIDEBAR_ROW_H;
+                        if row_y + SIDEBAR_ROW_H > status_top {
+                            break;
+                        }
+                        let x = sidebar_x + 12.0 + entry.depth as f32 * 14.0;
+                        if entry.directory {
+                            self.icon(
+                                target,
+                                &brush,
+                                if entry.expanded {
+                                    Icon::ChevronDown
+                                } else {
+                                    Icon::ChevronRight
+                                },
+                                x + 3.0,
+                                row_y + 12.0,
+                                8.0,
+                                ink_3,
+                                tokens_stroke(&self.tokens),
+                            )?;
+                        }
+                        let icon_x = x + 14.0;
+                        let icon_color = if entry.directory {
+                            ink_3
+                        } else {
+                            file_icon_color(&self.tokens, &entry.name, model.dark)
+                        };
+                        if entry.active {
+                            fill_round_rect(
+                                target,
+                                &brush,
+                                sidebar_x + 4.0,
+                                row_y,
+                                sidebar_w - 8.0,
+                                SIDEBAR_ROW_H,
+                                4.0,
+                                select,
+                            )?;
+                        }
+                        if entry.directory {
+                            self.icon(
+                                target,
+                                &brush,
+                                Icon::Folder,
+                                icon_x,
+                                row_y + 12.0,
+                                13.0,
+                                icon_color,
+                                tokens_stroke(&self.tokens),
+                            )?;
+                        } else {
+                            self.icon(
+                                target,
+                                &brush,
+                                Icon::File,
+                                icon_x,
+                                row_y + 12.0,
+                                12.0,
+                                icon_color,
+                                tokens_stroke(&self.tokens),
+                            )?;
+                        }
+                        self.text_weight(
+                            target,
+                            &brush,
+                            &entry.name,
+                            icon_x + 11.0,
                             row_y,
-                            sidebar_w - 8.0,
+                            sidebar_x + sidebar_w - icon_x - 18.0,
                             SIDEBAR_ROW_H,
-                            4.0,
-                            select,
+                            11.5,
+                            if entry.active { ink } else { ink_2 },
+                            false,
+                            TextAlign::Leading,
+                            if entry.active { 500 } else { 400 },
                         )?;
                     }
-                    if entry.directory {
-                        self.icon(
-                            target,
-                            &brush,
-                            Icon::Folder,
-                            icon_x,
-                            row_y + 12.0,
-                            13.0,
-                            icon_color,
-                            tokens_stroke(&self.tokens),
-                        )?;
-                    } else {
-                        self.icon(
-                            target,
-                            &brush,
-                            Icon::File,
-                            icon_x,
-                            row_y + 12.0,
-                            12.0,
-                            icon_color,
-                            tokens_stroke(&self.tokens),
-                        )?;
-                    }
-                    self.text_weight(
-                        target,
-                        &brush,
-                        &entry.name,
-                        icon_x + 11.0,
-                        row_y,
-                        sidebar_x + sidebar_w - icon_x - 18.0,
-                        SIDEBAR_ROW_H,
-                        11.5,
-                        if entry.active { ink } else { ink_2 },
-                        false,
-                        TextAlign::Leading,
-                        if entry.active { 500 } else { 400 },
-                    )?;
+                    unsafe { target.PopAxisAlignedClip() };
                 }
-                unsafe { target.PopAxisAlignedClip() };
                 hairline_v(
                     target,
                     &brush,
@@ -1712,8 +2429,6 @@ impl Renderer {
             )?;
             let tab_y = title_h + 4.0;
             let tab_h = 28.0;
-            let mut next_tab_x = editor_x + 4.0;
-            let mut hidden_tabs = 0usize;
             if model.tabs.is_empty() {
                 let tab_w = self.tokens.px("tab-width");
                 self.tab(
@@ -1736,14 +2451,27 @@ impl Renderer {
                     ink,
                     ink_3,
                 )?;
-                next_tab_x = editor_x + tab_w + 4.0;
             } else {
                 let tab_w = tab_width(width - editor_x - 44.0, model.tabs.len());
                 let gap = self.tokens.px("space-1");
-                let mut rendered = 0usize;
+                let clip_right = width - 44.0;
+                let clip = D2D_RECT_F {
+                    left: editor_x,
+                    top: title_h,
+                    right: clip_right,
+                    bottom: title_h + tabbar_h,
+                };
+                unsafe {
+                    target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+                }
+                let mut next_tab_x = editor_x + 4.0 - model.tab_scroll;
                 for (index, tab) in model.tabs.iter().enumerate() {
-                    if next_tab_x + tab_w > width - 104.0 {
+                    if next_tab_x > clip_right {
                         break;
+                    }
+                    if next_tab_x + tab_w < editor_x {
+                        next_tab_x += tab_w + gap;
+                        continue;
                     }
                     let hovered = model.hover_tab == Some(index);
                     let close_hover = hovered && model.hover_tab_close;
@@ -1768,41 +2496,12 @@ impl Renderer {
                         ink_3,
                     )?;
                     next_tab_x += tab_w + gap;
-                    rendered += 1;
                 }
-                hidden_tabs = model.tabs.len().saturating_sub(rendered);
-                if hidden_tabs > 0 {
-                    let overflow_x = width - 62.0;
-                    fill_round_rect(
-                        target,
-                        &brush,
-                        overflow_x,
-                        tab_y + 4.0,
-                        30.0,
-                        22.0,
-                        5.0,
-                        edge_soft,
-                    )?;
-                    self.text(
-                        target,
-                        &brush,
-                        &format!("+{hidden_tabs}"),
-                        overflow_x,
-                        tab_y + 4.0,
-                        30.0,
-                        22.0,
-                        9.5,
-                        ink_3,
-                        true,
-                        TextAlign::Center,
-                    )?;
+                unsafe {
+                    target.PopAxisAlignedClip();
                 }
             }
-            let plus_x = if hidden_tabs > 0 {
-                width - 96.0
-            } else {
-                next_tab_x + 12.0
-            };
+            let plus_x = width - 32.0;
             self.icon(
                 target,
                 &brush,
@@ -1824,191 +2523,280 @@ impl Renderer {
             )?;
         }
 
-        // Editor.
-        let welcome = model
-            .document
-            .as_ref()
-            .is_some_and(|document| document.welcome);
-        let visible_rows = if welcome {
-            0
-        } else {
-            ((status_top - editor_top) / line_h).ceil() as usize + 1
-        };
-        if let Some((first, last)) = self.damage_rows {
-            let first_row = first.saturating_sub(model.top_line).min(visible_rows);
-            let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
-            let band_top = editor_top + first_row as f32 * line_h;
-            let band_bottom = (editor_top + last_row as f32 * line_h).min(status_top);
-            fill_rect(
-                target,
-                &brush,
-                editor_x,
-                band_top,
-                width - editor_x,
-                (band_bottom - band_top).max(0.0),
-                app,
-            )?;
-            if !welcome {
-                hairline_v(
-                    target,
-                    &brush,
-                    editor_x + gutter_w,
-                    band_top,
-                    (band_bottom - band_top).max(0.0),
-                    hair,
-                    edge_soft,
-                )?;
-            }
-        } else {
-            fill_rect(
-                target,
-                &brush,
-                editor_x,
-                editor_top,
-                width - editor_x,
-                status_top - editor_top,
-                app,
-            )?;
-            if !welcome {
-                hairline_v(
-                    target,
-                    &brush,
-                    editor_x + gutter_w,
-                    editor_top,
-                    status_top - editor_top,
-                    hair,
-                    edge_soft,
-                )?;
-            }
-        }
-        let font_size = model.font_size;
-        let advance = match font_size.round() as i32 {
-            10 => self.tokens.px("editor-advance-10"),
-            11 => self.tokens.px("editor-advance-11"),
-            12 => self.tokens.px("editor-advance-12"),
-            15 => self.tokens.px("editor-advance-15"),
-            _ => self.tokens.px("editor-mono-advance"),
-        };
-        let guide_offset = if model.line_width > 0 {
-            model.line_width as f32 * advance
-        } else {
-            0.0
-        };
-        let code_left = editor_x + gutter_w + 8.0;
-        let code_w = (width - code_left - 16.0).max(1.0);
-        let scroll_x = model.scroll_x.max(0.0);
-        let origin_x = code_left - scroll_x;
-        let guide_x = origin_x + guide_offset;
-        if !welcome
-            && model.line_width > 0
-            && guide_x > editor_x + gutter_w
-            && guide_x < width - 8.0
-        {
-            let (guide_top, guide_bottom) = if let Some((first, last)) = self.damage_rows {
+        if model.split.is_none() {
+            // Editor.
+            let welcome = model
+                .document
+                .as_ref()
+                .is_some_and(|document| document.welcome);
+            let visible_rows = if welcome {
+                0
+            } else {
+                ((status_top - editor_top) / line_h).ceil() as usize + 1
+            };
+            if let Some((first, last)) = self.damage_rows {
                 let first_row = first.saturating_sub(model.top_line).min(visible_rows);
                 let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
-                (
-                    editor_top + first_row as f32 * line_h,
-                    (editor_top + last_row as f32 * line_h).min(status_top),
-                )
-            } else {
-                (editor_top, status_top)
-            };
-            unsafe {
-                target.PushAxisAlignedClip(
-                    &D2D_RECT_F {
-                        left: editor_x + gutter_w,
-                        top: guide_top,
-                        right: width,
-                        bottom: guide_bottom,
-                    },
-                    D2D1_ANTIALIAS_MODE_ALIASED,
-                );
-            }
-            let mut guide_y = guide_top;
-            while guide_y < guide_bottom {
-                let segment = (guide_bottom - guide_y).min(5.0);
-                fill_rect(target, &brush, guide_x, guide_y, hair, segment, edge_soft)?;
-                guide_y += 9.0;
-            }
-            unsafe { target.PopAxisAlignedClip() };
-        }
-        for row in 0..visible_rows {
-            let index = model.top_line + row;
-            if let Some((first, last)) = self.damage_rows {
-                if index < first || index > last {
-                    continue;
-                }
-            }
-            let y = editor_top + row as f32 * line_h;
-            if y >= status_top {
-                break;
-            }
-            let document_line = model
-                .document
-                .as_ref()
-                .and_then(|document| document.lines.get(row))
-                .cloned();
-            let line = document_line.unwrap_or_else(|| {
-                if model.active_line == Some(index) {
-                    model.active_text.clone()
-                } else {
-                    line_text(model.mode, index)
-                }
-            });
-            let active = model
-                .document
-                .as_ref()
-                .map(|document| document.cursor.0 == index)
-                .unwrap_or(model.active_line == Some(index));
-            if active {
+                let band_top = editor_top + first_row as f32 * line_h;
+                let band_bottom = (editor_top + last_row as f32 * line_h).min(status_top);
                 fill_rect(
                     target,
                     &brush,
                     editor_x,
-                    y,
+                    band_top,
                     width - editor_x,
-                    line_h,
-                    select,
+                    (band_bottom - band_top).max(0.0),
+                    app,
                 )?;
+                if !welcome {
+                    hairline_v(
+                        target,
+                        &brush,
+                        editor_x + gutter_w,
+                        band_top,
+                        (band_bottom - band_top).max(0.0),
+                        hair,
+                        edge_soft,
+                    )?;
+                }
+            } else {
+                fill_rect(
+                    target,
+                    &brush,
+                    editor_x,
+                    editor_top,
+                    width - editor_x,
+                    status_top - editor_top,
+                    app,
+                )?;
+                if !welcome {
+                    hairline_v(
+                        target,
+                        &brush,
+                        editor_x + gutter_w,
+                        editor_top,
+                        status_top - editor_top,
+                        hair,
+                        edge_soft,
+                    )?;
+                }
             }
-            self.text_weight(
-                target,
-                &brush,
-                &format!("{}", index + 1),
-                editor_x,
-                y,
-                gutter_w - 8.0,
-                line_h,
-                self.tokens.px("line-number-size"),
-                if active { ink } else { ink_3 },
-                true,
-                TextAlign::Trailing,
-                if active { 500 } else { 400 },
-            )?;
-            unsafe {
-                target.PushAxisAlignedClip(
-                    &D2D_RECT_F {
-                        left: editor_x + gutter_w,
-                        top: editor_top,
-                        right: code_left + code_w,
-                        bottom: status_top,
-                    },
-                    D2D1_ANTIALIAS_MODE_ALIASED,
-                );
+            let font_size = model.font_size;
+            let advance = match font_size.round() as i32 {
+                10 => self.tokens.px("editor-advance-10"),
+                11 => self.tokens.px("editor-advance-11"),
+                12 => self.tokens.px("editor-advance-12"),
+                15 => self.tokens.px("editor-advance-15"),
+                _ => self.tokens.px("editor-mono-advance"),
+            };
+            let guide_offset = if model.line_width > 0 {
+                model.line_width as f32 * advance
+            } else {
+                0.0
+            };
+            let code_left = editor_x + gutter_w + 8.0;
+            let code_w = (width - code_left - 16.0).max(1.0);
+            let scroll_x = model.scroll_x.max(0.0);
+            let origin_x = code_left - scroll_x;
+            let guide_x = origin_x + guide_offset;
+            if !welcome
+                && model.line_width > 0
+                && guide_x > editor_x + gutter_w
+                && guide_x < width - 8.0
+            {
+                let (guide_top, guide_bottom) = if let Some((first, last)) = self.damage_rows {
+                    let first_row = first.saturating_sub(model.top_line).min(visible_rows);
+                    let last_row = (last.saturating_sub(model.top_line) + 1).min(visible_rows);
+                    (
+                        editor_top + first_row as f32 * line_h,
+                        (editor_top + last_row as f32 * line_h).min(status_top),
+                    )
+                } else {
+                    (editor_top, status_top)
+                };
+                unsafe {
+                    target.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: editor_x + gutter_w,
+                            top: guide_top,
+                            right: width,
+                            bottom: guide_bottom,
+                        },
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                }
+                let mut guide_y = guide_top;
+                while guide_y < guide_bottom {
+                    let segment = (guide_bottom - guide_y).min(5.0);
+                    fill_rect(target, &brush, guide_x, guide_y, hair, segment, edge_soft)?;
+                    guide_y += 9.0;
+                }
+                unsafe { target.PopAxisAlignedClip() };
             }
-            if let Some(document) = &model.document {
-                if let Some(((start_line, start_col), (end_line, end_col))) = document.selection {
-                    if index >= start_line && index <= end_line {
-                        let start = if index == start_line { start_col } else { 0 };
-                        let end = if index == end_line {
-                            end_col
-                        } else {
-                            line.chars().count()
-                        };
-                        if start < end {
-                            let prefix = char_prefix(&line, start);
-                            let selected = char_slice(&line, start, end);
+            for row in 0..visible_rows {
+                let index = model.top_line + row;
+                let logical_line = model
+                    .document
+                    .as_ref()
+                    .map(|document| {
+                        document
+                            .logical_lines
+                            .get(row)
+                            .copied()
+                            .unwrap_or(usize::MAX)
+                    })
+                    .unwrap_or(index);
+                let segment_start = model
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.segment_starts.get(row).copied())
+                    .unwrap_or(0);
+                let empty_row = model.document.is_some() && logical_line == usize::MAX;
+                let segment_last = model
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.segment_last.get(row).copied())
+                    .unwrap_or(true);
+                if let Some((first, last)) = self.damage_rows {
+                    if index < first || index > last {
+                        continue;
+                    }
+                }
+                let y = editor_top + row as f32 * line_h;
+                if y >= status_top {
+                    break;
+                }
+                let document_line = model
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.lines.get(row))
+                    .cloned();
+                let line = document_line.unwrap_or_else(|| {
+                    if model.active_line == Some(index) {
+                        model.active_text.clone()
+                    } else {
+                        line_text(model.mode, index)
+                    }
+                });
+                let line_chars = line.chars().count();
+                let active = !empty_row
+                    && model
+                        .document
+                        .as_ref()
+                        .map(|document| document.cursor.0 == logical_line)
+                        .unwrap_or(model.active_line == Some(logical_line));
+                if active {
+                    fill_rect(
+                        target,
+                        &brush,
+                        editor_x,
+                        y,
+                        width - editor_x,
+                        line_h,
+                        select,
+                    )?;
+                }
+                if segment_start == 0 && !empty_row {
+                    self.text_weight(
+                        target,
+                        &brush,
+                        &format!("{}", logical_line + 1),
+                        editor_x,
+                        y,
+                        gutter_w - 22.0,
+                        line_h,
+                        self.tokens.px("line-number-size"),
+                        if active { ink } else { ink_3 },
+                        true,
+                        TextAlign::Trailing,
+                        if active { 500 } else { 400 },
+                    )?;
+                    if let Some(collapsed) = model
+                        .document
+                        .as_ref()
+                        .and_then(|document| document.fold_markers.get(&logical_line))
+                        .copied()
+                    {
+                        self.icon(
+                            target,
+                            &brush,
+                            if collapsed {
+                                Icon::ChevronRight
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            editor_x + gutter_w - 10.0,
+                            y + line_h / 2.0,
+                            8.0,
+                            if active { ink } else { ink_3 },
+                            tokens_stroke(&self.tokens),
+                        )?;
+                    }
+                }
+                unsafe {
+                    target.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left: editor_x + gutter_w,
+                            top: editor_top,
+                            right: code_left + code_w,
+                            bottom: status_top,
+                        },
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                }
+                if let Some(document) = &model.document {
+                    if let Some(((start_line, start_col), (end_line, end_col))) = document.selection
+                    {
+                        if !empty_row && logical_line >= start_line && logical_line <= end_line {
+                            let segment_end = segment_start + line_chars;
+                            let start = if logical_line == start_line {
+                                start_col
+                            } else {
+                                0
+                            };
+                            let end = if logical_line == end_line {
+                                end_col
+                            } else {
+                                usize::MAX
+                            };
+                            let local_start = start.max(segment_start) - segment_start;
+                            let local_end = end
+                                .min(segment_end)
+                                .saturating_sub(segment_start)
+                                .min(line_chars);
+                            if local_start < local_end {
+                                let prefix = char_prefix(&line, local_start);
+                                let selected = char_slice(&line, local_start, local_end);
+                                let prefix_w =
+                                    self.mono_text_advance(&prefix, font_size, advance)?;
+                                let selected_w =
+                                    self.mono_text_advance(&selected, font_size, advance)?;
+                                fill_rect(
+                                    target,
+                                    &brush,
+                                    origin_x + prefix_w,
+                                    y,
+                                    selected_w.max(hair),
+                                    line_h,
+                                    selection,
+                                )?;
+                            }
+                        }
+                    }
+                }
+                if let Some(((start_line, start_col), (end_line, end_col))) = model.column_selection
+                {
+                    let first_line = start_line.min(end_line);
+                    let last_line = start_line.max(end_line);
+                    if !empty_row && logical_line >= first_line && logical_line <= last_line {
+                        let segment_end = segment_start + line_chars;
+                        let start = start_col.min(end_col).max(segment_start);
+                        let end = start_col.max(end_col).min(segment_end);
+                        let local_start = start.saturating_sub(segment_start).min(line_chars);
+                        let local_end = end.saturating_sub(segment_start).min(line_chars);
+                        if local_start < local_end {
+                            let prefix = char_prefix(&line, local_start);
+                            let selected = char_slice(&line, local_start, local_end);
                             let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
                             let selected_w =
                                 self.mono_text_advance(&selected, font_size, advance)?;
@@ -2024,274 +2812,402 @@ impl Renderer {
                         }
                     }
                 }
-            }
-            if let Some(((start_line, start_col), (end_line, end_col))) = model.column_selection {
-                let first_line = start_line.min(end_line);
-                let last_line = start_line.max(end_line);
-                if index >= first_line && index <= last_line {
-                    let length = line.chars().count();
-                    let start = start_col.min(end_col).min(length);
-                    let end = start_col.max(end_col).min(length);
-                    if start < end {
-                        let prefix = char_prefix(&line, start);
-                        let selected = char_slice(&line, start, end);
+                let indent_columns = if segment_start == 0 {
+                    line.chars()
+                        .take_while(|character| *character == ' ')
+                        .count()
+                } else {
+                    0
+                };
+                if indent_columns >= 4 {
+                    for column in (4..=indent_columns).step_by(4) {
+                        if column >= model.line_width.max(1) {
+                            break;
+                        }
+                        fill_rect(
+                            target,
+                            &brush,
+                            origin_x + (column as f32 - 0.5) * advance,
+                            y,
+                            hair,
+                            line_h,
+                            edge_soft,
+                        )?;
+                    }
+                }
+                let syntax = model
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.syntax.get(row))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let adjusted_syntax;
+                let syntax = if segment_start == 0 && segment_last {
+                    syntax
+                } else {
+                    let segment_end = segment_start + line_chars;
+                    adjusted_syntax = syntax
+                        .iter()
+                        .filter_map(|span| {
+                            let start = span.start.max(segment_start);
+                            let end = span.end.min(segment_end);
+                            (start < end).then_some(StyleSpan {
+                                start: start - segment_start,
+                                end: end - segment_start,
+                                style: span.style,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    adjusted_syntax.as_slice()
+                };
+                let layout_w = (code_w + scroll_x + 4096.0).max(code_w);
+                self.code_line(
+                    target,
+                    &brush,
+                    &line,
+                    syntax,
+                    origin_x,
+                    y,
+                    layout_w,
+                    line_h,
+                    font_size,
+                    advance,
+                    ink,
+                    [
+                        syntax_comment,
+                        syntax_keyword,
+                        syntax_string,
+                        syntax_number,
+                        syntax_type,
+                        syntax_function,
+                        syntax_property,
+                        syntax_constant,
+                    ],
+                )?;
+                if let Some(((start_line, start_column), (end_line, end_column))) =
+                    model.bracket_match.filter(|_| !empty_row)
+                {
+                    for (column, line_index) in [(start_column, start_line), (end_column, end_line)]
+                    {
+                        if line_index != logical_line || column < segment_start {
+                            continue;
+                        }
+                        let local_column = column - segment_start;
+                        if local_column > line_chars {
+                            continue;
+                        }
+                        let prefix = char_prefix(&line, local_column);
+                        let bracket =
+                            char_slice(&line, local_column, local_column.saturating_add(1));
                         let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
-                        let selected_w = self.mono_text_advance(&selected, font_size, advance)?;
+                        let bracket_w = self.mono_text_advance(&bracket, font_size, advance)?;
+                        fill_round_rect(
+                            target,
+                            &brush,
+                            origin_x + prefix_w - 1.0,
+                            y + 3.0,
+                            bracket_w.max(hair) + 2.0,
+                            line_h - 6.0,
+                            4.0,
+                            select,
+                        )?;
+                        set_color(&brush, brand)?;
                         fill_rect(
                             target,
                             &brush,
                             origin_x + prefix_w,
-                            y,
-                            selected_w.max(hair),
-                            line_h,
-                            selection,
+                            y + line_h - 3.0,
+                            bracket_w.max(hair),
+                            hair,
+                            brand,
                         )?;
                     }
                 }
-            }
-            let indent_columns = line
-                .chars()
-                .take_while(|character| *character == ' ')
-                .count();
-            if indent_columns >= 4 {
-                for column in (4..=indent_columns).step_by(4) {
-                    if column >= model.line_width.max(1) {
-                        break;
-                    }
-                    fill_rect(
-                        target,
-                        &brush,
-                        origin_x + (column as f32 - 0.5) * advance,
-                        y,
-                        hair,
-                        line_h,
-                        edge_soft,
-                    )?;
-                }
-            }
-            let syntax = model
-                .document
-                .as_ref()
-                .and_then(|document| document.syntax.get(row))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let layout_w = (code_w + scroll_x + 4096.0).max(code_w);
-            self.code_line(
-                target,
-                &brush,
-                &line,
-                syntax,
-                origin_x,
-                y,
-                layout_w,
-                line_h,
-                font_size,
-                advance,
-                ink,
-                [
-                    syntax_comment,
-                    syntax_keyword,
-                    syntax_string,
-                    syntax_number,
-                    syntax_type,
-                    syntax_function,
-                    syntax_property,
-                    syntax_constant,
-                ],
-            )?;
-            if let Some(((start_line, start_column), (end_line, end_column))) = model.bracket_match
-            {
-                for (column, line_index) in [(start_column, start_line), (end_column, end_line)] {
-                    if line_index != index {
-                        continue;
-                    }
-                    let prefix = char_prefix(&line, column);
-                    let bracket = char_slice(&line, column, column.saturating_add(1));
-                    let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
-                    let bracket_w = self.mono_text_advance(&bracket, font_size, advance)?;
-                    fill_round_rect(
-                        target,
-                        &brush,
-                        origin_x + prefix_w - 1.0,
-                        y + 3.0,
-                        bracket_w.max(hair) + 2.0,
-                        line_h - 6.0,
-                        4.0,
-                        select,
-                    )?;
-                    set_color(&brush, brand)?;
-                    fill_rect(
-                        target,
-                        &brush,
-                        origin_x + prefix_w,
-                        y + line_h - 3.0,
-                        bracket_w.max(hair),
-                        hair,
-                        brand,
-                    )?;
-                }
-            }
-            if active {
-                let caret_column = model
+                let cursor_column = model
                     .document
                     .as_ref()
                     .map(|document| document.cursor.1)
-                    .unwrap_or_else(|| line.chars().count());
-                let prefix = char_prefix(&line, caret_column);
-                let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
-                let mut caret_x = origin_x + prefix_w;
-                let composition = model
-                    .document
-                    .as_ref()
-                    .and_then(|document| document.composition)
-                    .or_else(|| {
-                        model.composition.map(|(start, end)| {
-                            let utf16: Vec<u16> = line.encode_utf16().collect();
-                            let start = start.min(utf16.len());
-                            let end = end.clamp(start, utf16.len());
-                            let prefix = String::from_utf16_lossy(&utf16[..start]);
-                            let marked = String::from_utf16_lossy(&utf16[start..end]);
-                            (
-                                prefix.chars().count(),
-                                prefix.chars().count() + marked.chars().count(),
-                            )
-                        })
-                    });
-                if let Some((start, end)) = composition {
-                    let start = start.min(line.chars().count());
-                    let end = end.clamp(start, line.chars().count());
-                    let prefix = char_prefix(&line, start);
-                    let marked = char_slice(&line, start, end);
-                    let prefix_w = self.measure(&prefix, font_size, true)?;
-                    let marked_w = self.measure(&marked, font_size, true)?;
-                    set_color(&brush, brand)?;
-                    fill_rect(
-                        target,
-                        &brush,
-                        origin_x + prefix_w,
-                        y + line_h - 3.0,
-                        marked_w.max(hair),
-                        hair,
-                        brand,
-                    )?;
-                }
-                if !model.preedit.is_empty() {
-                    self.text(
-                        target,
-                        &brush,
-                        &model.preedit,
-                        caret_x,
-                        y,
-                        (layout_w - prefix_w).max(1.0),
-                        line_h,
-                        font_size,
-                        brand,
-                        true,
-                        TextAlign::Leading,
-                    )?;
-                    let preedit_w = self.measure(&model.preedit, font_size, true)?;
-                    set_color(&brush, brand)?;
-                    fill_rect(
-                        target,
-                        &brush,
-                        caret_x,
-                        y + line_h - 3.0,
-                        preedit_w,
-                        hair,
-                        brand,
-                    )?;
-                    caret_x += preedit_w;
-                }
-                set_color(&brush, brand)?;
-                fill_rect(
-                    target,
-                    &brush,
-                    caret_x,
-                    y + 3.0,
-                    self.tokens.px("caret-width"),
-                    line_h - 6.0,
-                    brand,
-                )?;
-            }
-            if let Some(document) = &model.document {
-                for (extra_line, extra_column) in &document.extra_cursors {
-                    if *extra_line != index {
-                        continue;
+                    .unwrap_or_else(|| segment_start + line_chars);
+                let caret_here = !empty_row
+                    && active
+                    && cursor_column >= segment_start
+                    && (cursor_column < segment_start + line_chars
+                        || (cursor_column == segment_start + line_chars && segment_last));
+                if caret_here {
+                    let caret_column = cursor_column.saturating_sub(segment_start);
+                    let prefix = char_prefix(&line, caret_column);
+                    let prefix_w = self.mono_text_advance(&prefix, font_size, advance)?;
+                    let mut caret_x = origin_x + prefix_w;
+                    let composition = model
+                        .document
+                        .as_ref()
+                        .and_then(|document| document.composition)
+                        .or_else(|| {
+                            model.composition.map(|(start, end)| {
+                                let utf16: Vec<u16> = line.encode_utf16().collect();
+                                let start = start.min(utf16.len());
+                                let end = end.clamp(start, utf16.len());
+                                let prefix = String::from_utf16_lossy(&utf16[..start]);
+                                let marked = String::from_utf16_lossy(&utf16[start..end]);
+                                (
+                                    prefix.chars().count(),
+                                    prefix.chars().count() + marked.chars().count(),
+                                )
+                            })
+                        });
+                    if let Some((start, end)) = composition.filter(|(start, end)| {
+                        *start >= segment_start && *end <= segment_start + line_chars
+                    }) {
+                        let start = start - segment_start;
+                        let end = end - segment_start;
+                        let start = start.min(line_chars);
+                        let end = end.clamp(start, line_chars);
+                        let prefix = char_prefix(&line, start);
+                        let marked = char_slice(&line, start, end);
+                        let prefix_w = self.measure(&prefix, font_size, true)?;
+                        let marked_w = self.measure(&marked, font_size, true)?;
+                        set_color(&brush, brand)?;
+                        fill_rect(
+                            target,
+                            &brush,
+                            origin_x + prefix_w,
+                            y + line_h - 3.0,
+                            marked_w.max(hair),
+                            hair,
+                            brand,
+                        )?;
                     }
-                    let prefix = char_prefix(&line, *extra_column);
-                    let prefix_w = self.measure(&prefix, font_size, true)?;
+                    if !model.preedit.is_empty() {
+                        self.text(
+                            target,
+                            &brush,
+                            &model.preedit,
+                            caret_x,
+                            y,
+                            (layout_w - prefix_w).max(1.0),
+                            line_h,
+                            font_size,
+                            brand,
+                            true,
+                            TextAlign::Leading,
+                        )?;
+                        let preedit_w = self.measure(&model.preedit, font_size, true)?;
+                        set_color(&brush, brand)?;
+                        fill_rect(
+                            target,
+                            &brush,
+                            caret_x,
+                            y + line_h - 3.0,
+                            preedit_w,
+                            hair,
+                            brand,
+                        )?;
+                        caret_x += preedit_w;
+                    }
                     set_color(&brush, brand)?;
                     fill_rect(
                         target,
                         &brush,
-                        origin_x + prefix_w,
+                        caret_x,
                         y + 3.0,
                         self.tokens.px("caret-width"),
                         line_h - 6.0,
                         brand,
                     )?;
                 }
+                if let Some(document) = &model.document {
+                    for (extra_line, extra_column) in &document.extra_cursors {
+                        if *extra_line != logical_line
+                            || *extra_column < segment_start
+                            || *extra_column > segment_start + line_chars
+                            || (*extra_column == segment_start + line_chars && !segment_last)
+                        {
+                            continue;
+                        }
+                        let prefix = char_prefix(&line, *extra_column - segment_start);
+                        let prefix_w = self.measure(&prefix, font_size, true)?;
+                        set_color(&brush, brand)?;
+                        fill_rect(
+                            target,
+                            &brush,
+                            origin_x + prefix_w,
+                            y + 3.0,
+                            self.tokens.px("caret-width"),
+                            line_h - 6.0,
+                            brand,
+                        )?;
+                    }
+                }
+                unsafe { target.PopAxisAlignedClip() };
             }
-            unsafe { target.PopAxisAlignedClip() };
-        }
 
-        if full_frame {
-            if let Some(document) = &model.document {
-                if document.welcome {
-                    self.draw_welcome(
-                        target, &brush, editor_x, editor_top, width, status_top, model,
-                    )?;
-                }
-                let total = document.total_lines;
-                if !welcome && total > visible_rows {
-                    let track_top = editor_top + 6.0;
-                    let track_height = (status_top - 14.0 - track_top).max(1.0);
-                    let thumb_height = (track_height * visible_rows as f32 / total as f32)
-                        .max(self.tokens.px("scrollbar-min-thumb"))
-                        .min(track_height);
-                    let max_scroll = total.saturating_sub(visible_rows) as f32;
-                    let fraction = (model.top_line.min(max_scroll as usize) as f32
-                        / max_scroll.max(1.0))
-                    .clamp(0.0, 1.0);
-                    let thumb_top = track_top + (track_height - thumb_height) * fraction;
-                    let thumb_width = if model.scrollbar_hover { 6.0 } else { 4.0 };
-                    let thumb_x = width - thumb_width - 4.0;
-                    let thumb_color = self.tokens.color("scrollbar-thumb", model.dark);
-                    fill_round_rect(
-                        target,
-                        &brush,
-                        thumb_x,
-                        thumb_top,
-                        thumb_width,
-                        thumb_height,
-                        thumb_width / 2.0,
-                        thumb_color,
-                    )?;
-                }
-                if !welcome && model.max_scroll_x > 0.5 {
-                    let track_left = editor_x + gutter_w + 6.0;
-                    let track_width = (width - 14.0 - track_left).max(1.0);
-                    let content_width = code_w + model.max_scroll_x;
-                    let thumb_width = (track_width * (code_w / content_width))
-                        .max(self.tokens.px("scrollbar-min-thumb"))
-                        .min(track_width);
-                    let fraction = (scroll_x / model.max_scroll_x).clamp(0.0, 1.0);
-                    let thumb_left = track_left + (track_width - thumb_width) * fraction;
-                    let thumb_height = if model.hscrollbar_hover { 6.0 } else { 4.0 };
-                    let thumb_y = status_top - thumb_height - 4.0;
-                    let thumb_color = self.tokens.color("scrollbar-thumb", model.dark);
-                    fill_round_rect(
-                        target,
-                        &brush,
-                        thumb_left,
-                        thumb_y,
-                        thumb_width,
-                        thumb_height,
-                        thumb_height / 2.0,
-                        thumb_color,
-                    )?;
+            if full_frame {
+                if let Some(document) = &model.document {
+                    if document.welcome {
+                        self.draw_welcome(
+                            target, &brush, editor_x, editor_top, width, status_top, model,
+                        )?;
+                    }
+                    let total = document.total_rows.max(document.total_lines.min(1));
+                    if !welcome && total > visible_rows {
+                        let track_top = editor_top + 6.0;
+                        let track_height = (status_top - 14.0 - track_top).max(1.0);
+                        let thumb_height = (track_height * visible_rows as f32 / total as f32)
+                            .max(self.tokens.px("scrollbar-min-thumb"))
+                            .min(track_height);
+                        let max_scroll = total.saturating_sub(visible_rows) as f32;
+                        let fraction = (model.top_line.min(max_scroll as usize) as f32
+                            / max_scroll.max(1.0))
+                        .clamp(0.0, 1.0);
+                        let thumb_top = track_top + (track_height - thumb_height) * fraction;
+                        let thumb_width = if model.scrollbar_hover { 6.0 } else { 4.0 };
+                        let thumb_x = width - thumb_width - 4.0;
+                        let thumb_color = self.tokens.color("scrollbar-thumb", model.dark);
+                        fill_round_rect(
+                            target,
+                            &brush,
+                            thumb_x,
+                            thumb_top,
+                            thumb_width,
+                            thumb_height,
+                            thumb_width / 2.0,
+                            thumb_color,
+                        )?;
+                    }
+                    if !welcome && model.max_scroll_x > 0.5 {
+                        let track_left = editor_x + gutter_w + 6.0;
+                        let track_width = (width - 14.0 - track_left).max(1.0);
+                        let content_width = code_w + model.max_scroll_x;
+                        let thumb_width = (track_width * (code_w / content_width))
+                            .max(self.tokens.px("scrollbar-min-thumb"))
+                            .min(track_width);
+                        let fraction = (scroll_x / model.max_scroll_x).clamp(0.0, 1.0);
+                        let thumb_left = track_left + (track_width - thumb_width) * fraction;
+                        let thumb_height = if model.hscrollbar_hover { 6.0 } else { 4.0 };
+                        let thumb_y = status_top - thumb_height - 4.0;
+                        let thumb_color = self.tokens.color("scrollbar-thumb", model.dark);
+                        fill_round_rect(
+                            target,
+                            &brush,
+                            thumb_left,
+                            thumb_y,
+                            thumb_width,
+                            thumb_height,
+                            thumb_height / 2.0,
+                            thumb_color,
+                        )?;
+                    }
                 }
             }
+        } else if let Some(split) = &model.split {
+            let (left, right) = match split.axis {
+                SplitAxis::Columns => {
+                    let divider = 1.0 / scale;
+                    let middle = (editor_x + width) / 2.0;
+                    (
+                        [
+                            EditorRect {
+                                left: editor_x,
+                                top: editor_top,
+                                right: middle - divider,
+                                bottom: status_top,
+                            },
+                            EditorRect {
+                                left: middle + divider,
+                                top: editor_top,
+                                right: width,
+                                bottom: status_top,
+                            },
+                        ],
+                        (middle, true),
+                    )
+                }
+                SplitAxis::Rows => {
+                    let divider = 1.0 / scale;
+                    let middle = (editor_top + status_top) / 2.0;
+                    (
+                        [
+                            EditorRect {
+                                left: editor_x,
+                                top: editor_top,
+                                right: width,
+                                bottom: middle - divider,
+                            },
+                            EditorRect {
+                                left: editor_x,
+                                top: middle + divider,
+                                right: width,
+                                bottom: status_top,
+                            },
+                        ],
+                        (middle, false),
+                    )
+                }
+            };
+            for (index, pane) in split.panes.iter().enumerate() {
+                let view = EditorPaneView {
+                    document: Some(&pane.document),
+                    top_line: pane.top_line,
+                    scroll_x: pane.scroll_x,
+                    max_scroll_x: pane.max_scroll_x,
+                    bracket_match: pane.bracket_match,
+                    column_selection: pane.column_selection,
+                    composition: pane.composition,
+                    preedit: &pane.preedit,
+                    mode: pane.mode,
+                    active_line: pane.active_line,
+                    active_text: &pane.active_text,
+                    font_size: pane.font_size,
+                    line_width: pane.line_width,
+                    scrollbar_hover: pane.scrollbar_hover,
+                    hscrollbar_hover: pane.hscrollbar_hover,
+                };
+                self.draw_editor_region(
+                    target,
+                    &brush,
+                    &view,
+                    left[index],
+                    None,
+                    true,
+                    (index == split.active).then_some(model),
+                    model.dark,
+                )?;
+            }
+            let (position, vertical) = right;
+            set_color(&brush, edge)?;
+            if vertical {
+                fill_rect(
+                    target,
+                    &brush,
+                    position,
+                    editor_top,
+                    1.0 / scale,
+                    status_top - editor_top,
+                    edge,
+                )?;
+            } else {
+                fill_rect(
+                    target,
+                    &brush,
+                    editor_x,
+                    position,
+                    width - editor_x,
+                    1.0 / scale,
+                    edge,
+                )?;
+            }
+            let active_rect = left[split.active];
+            set_color(&brush, brand)?;
+            let inset = 2.0 / scale;
+            fill_rect(
+                target,
+                &brush,
+                active_rect.left + inset,
+                active_rect.top + inset,
+                active_rect.right - active_rect.left - inset * 2.0,
+                inset,
+                brand,
+            )?;
         }
 
         if full_frame && model.find_open {
@@ -2833,6 +3749,393 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_project_search(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        model: &Model,
+        search: &ProjectSearchView,
+        sidebar_x: f32,
+        sidebar_w: f32,
+        title_h: f32,
+        status_top: f32,
+    ) -> windows::core::Result<()> {
+        let app = self.tokens.color("app", model.dark);
+        let edge = self.tokens.color("edge", model.dark);
+        let edge_soft = self.tokens.color("edge-soft", model.dark);
+        let ink = self.tokens.color("ink", model.dark);
+        let ink_2 = self.tokens.color("ink-2", model.dark);
+        let ink_3 = self.tokens.color("ink-3", model.dark);
+        let brand = self.tokens.color("brand", model.dark);
+        let select = self.tokens.color("select", model.dark);
+        let on_brand = self.tokens.color("on-danger", model.dark);
+        let danger = self.tokens.color("danger", model.dark);
+        let find_case = model
+            .document
+            .as_ref()
+            .is_some_and(|document| document.find_case);
+        let find_word = model
+            .document
+            .as_ref()
+            .is_some_and(|document| document.find_word);
+        let find_regex = model
+            .document
+            .as_ref()
+            .is_some_and(|document| document.find_regex);
+        let layout = project_search_layout(
+            sidebar_x,
+            sidebar_w,
+            title_h,
+            status_top,
+            search.replace_mode,
+        );
+        let hair = 1.0 / (self.tokens.px("base-font") / 13.0).max(1.0);
+
+        self.text_weight(
+            target,
+            brush,
+            "在文件中查找",
+            sidebar_x + 12.0,
+            title_h,
+            sidebar_w - 44.0,
+            32.0,
+            11.0,
+            ink_2,
+            false,
+            TextAlign::Leading,
+            600,
+        )?;
+        self.icon(
+            target,
+            brush,
+            Icon::Close,
+            layout.close.0 + 12.0,
+            layout.close.1 + 12.0,
+            9.0,
+            ink_3,
+            tokens_stroke(&self.tokens),
+        )?;
+        self.icon(
+            target,
+            brush,
+            if search.replace_mode {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            layout.toggle_replace.0 + 12.0,
+            layout.toggle_replace.1 + 12.0,
+            9.0,
+            ink_3,
+            tokens_stroke(&self.tokens),
+        )?;
+
+        let query_text = if search.query.is_empty() {
+            "搜索内容…"
+        } else {
+            search.query.as_str()
+        };
+        let include_text = if search.include.is_empty() {
+            "包含: *.rs; *.toml"
+        } else {
+            search.include.as_str()
+        };
+        let exclude_text = if search.exclude.is_empty() {
+            "排除: target/**; .git/**"
+        } else {
+            search.exclude.as_str()
+        };
+        let mut fields = vec![
+            (
+                layout.query,
+                query_text,
+                search.query.is_empty(),
+                search.focus == ProjectSearchFocus::Query,
+            ),
+            (
+                layout.include,
+                include_text,
+                search.include.is_empty(),
+                search.focus == ProjectSearchFocus::Include,
+            ),
+            (
+                layout.exclude,
+                exclude_text,
+                search.exclude.is_empty(),
+                search.focus == ProjectSearchFocus::Exclude,
+            ),
+        ];
+        if let Some(rect) = layout.replace {
+            fields.push((
+                rect,
+                if search.replacement.is_empty() {
+                    "替换为…"
+                } else {
+                    search.replacement.as_str()
+                },
+                search.replacement.is_empty(),
+                search.focus == ProjectSearchFocus::Replace,
+            ));
+        }
+        for (rect, text, placeholder, focused) in fields {
+            fill_round_rect(
+                target,
+                brush,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                5.0,
+                if focused { brand } else { edge },
+            )?;
+            fill_round_rect(
+                target,
+                brush,
+                rect.0 + hair,
+                rect.1 + hair,
+                rect.2 - hair * 2.0,
+                rect.3 - hair * 2.0,
+                4.0,
+                app,
+            )?;
+            self.text(
+                target,
+                brush,
+                text,
+                rect.0 + 8.0,
+                rect.1,
+                rect.2 - 16.0,
+                rect.3,
+                11.0,
+                if placeholder { ink_3 } else { ink },
+                false,
+                TextAlign::Leading,
+            )?;
+        }
+
+        fill_round_rect(
+            target,
+            brush,
+            layout.run.0,
+            layout.run.1,
+            layout.run.2,
+            layout.run.3,
+            5.0,
+            brand,
+        )?;
+        self.text(
+            target,
+            brush,
+            if search.running { "停止" } else { "搜索" },
+            layout.run.0,
+            layout.run.1,
+            layout.run.2,
+            layout.run.3,
+            10.0,
+            on_brand,
+            false,
+            TextAlign::Center,
+        )?;
+        for (rect, label, active, color) in [
+            (
+                layout.toggle_case,
+                "Aa",
+                find_case,
+                if find_case { brand } else { ink_3 },
+            ),
+            (
+                layout.toggle_word,
+                "W",
+                find_word,
+                if find_word { brand } else { ink_3 },
+            ),
+            (
+                layout.toggle_regex,
+                ".*",
+                find_regex,
+                if find_regex { brand } else { ink_3 },
+            ),
+        ] {
+            fill_round_rect(
+                target,
+                brush,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                5.0,
+                if active { select } else { app },
+            )?;
+            self.text(
+                target,
+                brush,
+                label,
+                rect.0,
+                rect.1,
+                rect.2,
+                rect.3,
+                9.5,
+                color,
+                true,
+                TextAlign::Center,
+            )?;
+        }
+        if search.replace_mode {
+            fill_round_rect(
+                target,
+                brush,
+                layout.replace_all.0,
+                layout.replace_all.1,
+                layout.replace_all.2,
+                layout.replace_all.3,
+                5.0,
+                edge_soft,
+            )?;
+            self.text(
+                target,
+                brush,
+                "替换全部",
+                layout.replace_all.0,
+                layout.replace_all.1,
+                layout.replace_all.2,
+                layout.replace_all.3,
+                10.0,
+                if search.can_replace { ink } else { ink_3 },
+                false,
+                TextAlign::Center,
+            )?;
+        }
+        let (status, status_color) = if let Some(error) = &search.error {
+            (error.as_str(), danger)
+        } else {
+            (search.status.as_str(), ink_3)
+        };
+        self.text(
+            target,
+            brush,
+            status,
+            sidebar_x + 8.0,
+            layout.status_y,
+            sidebar_w - 16.0,
+            16.0,
+            9.5,
+            status_color,
+            false,
+            TextAlign::Leading,
+        )?;
+
+        unsafe {
+            target.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: sidebar_x + 4.0,
+                    top: layout.results_top,
+                    right: sidebar_x + sidebar_w - 4.0,
+                    bottom: status_top,
+                },
+                D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+        if search.rows.is_empty() {
+            self.text(
+                target,
+                brush,
+                if search.running {
+                    "扫描中…"
+                } else if search.query.is_empty() {
+                    "输入关键词开始搜索"
+                } else {
+                    "没有匹配结果"
+                },
+                sidebar_x + 12.0,
+                layout.results_top + 6.0,
+                sidebar_w - 24.0,
+                22.0,
+                10.5,
+                ink_3,
+                false,
+                TextAlign::Leading,
+            )?;
+        }
+        for (offset, row) in search.rows.iter().enumerate() {
+            let row_y = layout.results_top + offset as f32 * PROJECT_SEARCH_ROW_H;
+            if row.index == search.selected {
+                fill_round_rect(
+                    target,
+                    brush,
+                    sidebar_x + 4.0,
+                    row_y,
+                    sidebar_w - 8.0,
+                    PROJECT_SEARCH_ROW_H,
+                    4.0,
+                    select,
+                )?;
+                fill_rect(
+                    target,
+                    brush,
+                    sidebar_x + 4.0,
+                    row_y + 7.0,
+                    2.0,
+                    PROJECT_SEARCH_ROW_H - 14.0,
+                    brand,
+                )?;
+            }
+            self.text(
+                target,
+                brush,
+                &row.path,
+                sidebar_x + 12.0,
+                row_y + 3.0,
+                sidebar_w - 24.0,
+                18.0,
+                10.5,
+                ink,
+                false,
+                TextAlign::Leading,
+            )?;
+            self.text(
+                target,
+                brush,
+                &row.preview,
+                sidebar_x + 12.0,
+                row_y + 20.0,
+                sidebar_w - 24.0,
+                17.0,
+                9.5,
+                ink_3,
+                false,
+                TextAlign::Leading,
+            )?;
+            let location_width = (self.measure(&row.location, 9.0, false)? + 8.0).max(52.0);
+            let location_x = sidebar_x + sidebar_w - location_width - 10.0;
+            fill_round_rect(
+                target,
+                brush,
+                location_x,
+                row_y + 3.0,
+                location_width,
+                16.0,
+                4.0,
+                edge_soft,
+            )?;
+            self.text(
+                target,
+                brush,
+                &row.location,
+                location_x,
+                row_y + 3.0,
+                location_width,
+                16.0,
+                8.5,
+                ink_2,
+                true,
+                TextAlign::Center,
+            )?;
+        }
+        unsafe { target.PopAxisAlignedClip() };
+        Ok(())
+    }
+
     fn draw_overlays(
         &mut self,
         target: &ID2D1RenderTarget,
@@ -2855,6 +4158,76 @@ impl Renderer {
         let space_2 = self.tokens.px("space-2");
         let space_3 = self.tokens.px("space-3");
         let brush = self.brush(target)?;
+
+        if let Some(completion) = &model.completion {
+            if model.command_palette.is_none() && model.settings_page.is_none() {
+                let shadow = self.tokens.color("shadow-pop-color", model.dark);
+                fill_round_rect(
+                    target,
+                    &brush,
+                    completion.x + 2.0,
+                    completion.y + 4.0,
+                    completion.width,
+                    completion.height,
+                    8.0,
+                    shadow,
+                )?;
+                fill_round_rect(
+                    target,
+                    &brush,
+                    completion.x,
+                    completion.y,
+                    completion.width,
+                    completion.height,
+                    8.0,
+                    edge,
+                )?;
+                fill_round_rect(
+                    target,
+                    &brush,
+                    completion.x + hair,
+                    completion.y + hair,
+                    completion.width - hair * 2.0,
+                    completion.height - hair * 2.0,
+                    8.0,
+                    raised,
+                )?;
+                let first = completion.selected.saturating_sub(7);
+                for (offset, item) in completion.items.iter().skip(first).take(8).enumerate() {
+                    let index = first + offset;
+                    let row_y = completion.y + 4.0 + offset as f32 * completion.row_height;
+                    if index == completion.selected {
+                        fill_round_rect(
+                            target,
+                            &brush,
+                            completion.x + 4.0,
+                            row_y,
+                            completion.width - 8.0,
+                            completion.row_height,
+                            4.0,
+                            select,
+                        )?;
+                    }
+                    self.text(
+                        target,
+                        &brush,
+                        item,
+                        completion.x + 12.0,
+                        row_y,
+                        completion.width - 24.0,
+                        completion.row_height,
+                        12.0,
+                        if index == completion.selected {
+                            ink
+                        } else {
+                            ink_2
+                        },
+                        false,
+                        TextAlign::Leading,
+                    )?;
+                }
+            }
+        }
 
         if let Some(palette) = &model.command_palette {
             let scrim = self.tokens.color("scrim", model.dark);
@@ -3109,7 +4482,8 @@ impl Renderer {
         }
 
         if let Some(settings) = &model.settings_page {
-            let layout = self.settings_layout(width, height);
+            let mut layout = self.settings_layout(width, height);
+            layout.shortcut_scroll = model.settings_scroll.max(0.0);
             let scrim = self.tokens.color("scrim", model.dark);
             fill_rect(target, &brush, 0.0, 0.0, width, height, scrim)?;
             let shadow = self.tokens.color("shadow-pop-color", model.dark);
@@ -3432,13 +4806,29 @@ impl Renderer {
                 TextAlign::Leading,
                 600,
             )?;
+            let shortcut_bottom = layout.update_top - 26.0;
+            unsafe {
+                target.PushAxisAlignedClip(
+                    &D2D_RECT_F {
+                        left: layout.x + space_2,
+                        top: layout.shortcut_top,
+                        right: layout.x + layout.width - space_2,
+                        bottom: shortcut_bottom,
+                    },
+                    D2D1_ANTIALIAS_MODE_ALIASED,
+                );
+            }
             for (slot, row) in settings.rows.iter().enumerate().skip(3) {
                 let shortcut = slot - 3;
                 let column = shortcut % 2;
                 let line = shortcut / 2;
                 let x = layout.x + space_3 + column as f32 * (layout.column_width + space_3);
-                let y = layout.shortcut_top + line as f32 * layout.shortcut_row_height;
-                if y + layout.shortcut_row_height > layout.update_top - 26.0 {
+                let y = layout.shortcut_top + line as f32 * layout.shortcut_row_height
+                    - layout.shortcut_scroll;
+                if y + layout.shortcut_row_height <= layout.shortcut_top {
+                    continue;
+                }
+                if y >= shortcut_bottom {
                     break;
                 }
                 let row_hover = model.settings_hover == Some(SettingsTarget::Shortcut(shortcut));
@@ -3544,6 +4934,7 @@ impl Renderer {
                     TextAlign::Center,
                 )?;
             }
+            unsafe { target.PopAxisAlignedClip() };
             hairline_h(
                 target,
                 &brush,
@@ -3950,7 +5341,7 @@ impl Renderer {
         let mut cursor = 0usize;
         let mut draw_x = x;
         for span in syntax {
-            let start = span.start.min(length);
+            let start = span.start.max(cursor).min(length);
             let end = span.end.min(length);
             if start >= end || end <= cursor {
                 continue;
@@ -5031,10 +6422,154 @@ pub const SIDEBAR_FILTER_Y: f32 = 76.0;
 pub const SIDEBAR_FILTER_H: f32 = 28.0;
 pub const SIDEBAR_TREE_Y: f32 = 112.0;
 pub const SIDEBAR_ROW_H: f32 = 24.0;
+pub const PROJECT_SEARCH_ROW_H: f32 = 40.0;
+
+pub type UiRect = (f32, f32, f32, f32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProjectSearchTarget {
+    Close,
+    ToggleReplace,
+    Query,
+    Replace,
+    Include,
+    Exclude,
+    Run,
+    ReplaceAll,
+    ToggleCase,
+    ToggleWord,
+    ToggleRegex,
+    Result(usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectSearchLayout {
+    pub close: UiRect,
+    pub toggle_replace: UiRect,
+    pub query: UiRect,
+    pub replace: Option<UiRect>,
+    pub include: UiRect,
+    pub exclude: UiRect,
+    pub run: UiRect,
+    pub replace_all: UiRect,
+    pub toggle_case: UiRect,
+    pub toggle_word: UiRect,
+    pub toggle_regex: UiRect,
+    pub status_y: f32,
+    pub results_top: f32,
+    pub visible_rows: usize,
+}
+
+fn rect_contains(rect: UiRect, x: f32, y: f32) -> bool {
+    x >= rect.0 && x < rect.0 + rect.2 && y >= rect.1 && y < rect.1 + rect.3
+}
+
+pub fn project_search_layout(
+    sidebar_x: f32,
+    sidebar_w: f32,
+    title_h: f32,
+    status_top: f32,
+    replace_mode: bool,
+) -> ProjectSearchLayout {
+    let x = sidebar_x + 8.0;
+    let width = (sidebar_w - 16.0).max(80.0);
+    let field_h = 26.0;
+    let gap = 6.0;
+    let mut y = title_h + 38.0;
+    let query = (x, y, width, field_h);
+    y += field_h + gap;
+    let replace = if replace_mode {
+        let rect = (x, y, width, field_h);
+        y += field_h + gap;
+        Some(rect)
+    } else {
+        None
+    };
+    let include = (x, y, width, field_h);
+    y += field_h + gap;
+    let exclude = (x, y, width, field_h);
+    y += field_h + 8.0;
+    let run = (x, y, 62.0, 24.0);
+    let toggle_case = (x + 68.0, y, 28.0, 24.0);
+    let toggle_word = (x + 100.0, y, 28.0, 24.0);
+    let toggle_regex = (x + 132.0, y, 28.0, 24.0);
+    let replace_all = (x + (width - 92.0).max(164.0), y, 92.0, 24.0);
+    y += 28.0;
+    let status_y = y;
+    y += 18.0;
+    let results_top = y;
+    let visible_rows =
+        (((status_top - results_top - 4.0) / PROJECT_SEARCH_ROW_H).floor()).max(0.0) as usize;
+    ProjectSearchLayout {
+        close: (sidebar_x + sidebar_w - 32.0, title_h + 4.0, 24.0, 24.0),
+        toggle_replace: (sidebar_x + sidebar_w - 58.0, title_h + 4.0, 24.0, 24.0),
+        query,
+        replace,
+        include,
+        exclude,
+        run,
+        replace_all,
+        toggle_case,
+        toggle_word,
+        toggle_regex,
+        status_y,
+        results_top,
+        visible_rows,
+    }
+}
+
+impl ProjectSearchLayout {
+    pub fn target_at(&self, x: f32, y: f32, first: usize) -> Option<ProjectSearchTarget> {
+        if rect_contains(self.close, x, y) {
+            return Some(ProjectSearchTarget::Close);
+        }
+        if rect_contains(self.toggle_replace, x, y) {
+            return Some(ProjectSearchTarget::ToggleReplace);
+        }
+        if rect_contains(self.query, x, y) {
+            return Some(ProjectSearchTarget::Query);
+        }
+        if self.replace.is_some_and(|rect| rect_contains(rect, x, y)) {
+            return Some(ProjectSearchTarget::Replace);
+        }
+        if rect_contains(self.include, x, y) {
+            return Some(ProjectSearchTarget::Include);
+        }
+        if rect_contains(self.exclude, x, y) {
+            return Some(ProjectSearchTarget::Exclude);
+        }
+        if rect_contains(self.run, x, y) {
+            return Some(ProjectSearchTarget::Run);
+        }
+        if rect_contains(self.replace_all, x, y) {
+            return Some(ProjectSearchTarget::ReplaceAll);
+        }
+        if rect_contains(self.toggle_case, x, y) {
+            return Some(ProjectSearchTarget::ToggleCase);
+        }
+        if rect_contains(self.toggle_word, x, y) {
+            return Some(ProjectSearchTarget::ToggleWord);
+        }
+        if rect_contains(self.toggle_regex, x, y) {
+            return Some(ProjectSearchTarget::ToggleRegex);
+        }
+        if y >= self.results_top
+            && y < self.results_top + self.visible_rows as f32 * PROJECT_SEARCH_ROW_H
+        {
+            let row = ((y - self.results_top) / PROJECT_SEARCH_ROW_H) as usize;
+            if row < self.visible_rows {
+                return Some(ProjectSearchTarget::Result(first + row));
+            }
+        }
+        None
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{title_action_at, title_action_rect, Renderer, TitleAction};
+    use super::{
+        title_action_at, title_action_rect, ui_button_at, Renderer, TitleAction, UiButton,
+    };
 
     #[test]
     fn target_generation_invalidates_cached_brush() {
@@ -5054,7 +6589,6 @@ mod tests {
         let width = 1280.0;
         let title_height = 36.0;
         let actions = [
-            TitleAction::Settings,
             TitleAction::Theme,
             TitleAction::Search,
             TitleAction::Minimize,
@@ -5068,12 +6602,83 @@ mod tests {
                 Some(action)
             );
         }
+        assert_eq!(
+            title_action_at(width, title_height, width - 204.0, 18.0),
+            None
+        );
         let (close_x, _, close_width, _) =
             title_action_rect(TitleAction::Close, width, title_height);
         assert_eq!(close_x + close_width, width);
         assert_eq!(
             title_action_at(width, title_height, close_x - 1.0, 18.0),
             Some(TitleAction::Maximize)
+        );
+    }
+
+    #[test]
+    fn activity_rail_maps_explorer_command_panel_and_settings() {
+        let title_h = 36.0;
+        let activity_w = 44.0;
+        let status_top = 692.0;
+        assert_eq!(
+            ui_button_at(
+                22.0,
+                title_h + 24.0,
+                title_h,
+                activity_w,
+                false,
+                248.0,
+                status_top
+            ),
+            Some(UiButton::Activity(0))
+        );
+        assert_eq!(
+            ui_button_at(
+                22.0,
+                title_h + 58.0,
+                title_h,
+                activity_w,
+                false,
+                248.0,
+                status_top
+            ),
+            Some(UiButton::Activity(1))
+        );
+        assert_eq!(
+            ui_button_at(
+                22.0,
+                title_h + 92.0,
+                title_h,
+                activity_w,
+                false,
+                248.0,
+                status_top
+            ),
+            Some(UiButton::Activity(2))
+        );
+        assert_eq!(
+            ui_button_at(
+                22.0,
+                title_h + 126.0,
+                title_h,
+                activity_w,
+                false,
+                248.0,
+                status_top
+            ),
+            None
+        );
+        assert_eq!(
+            ui_button_at(
+                22.0,
+                status_top - 24.0,
+                title_h,
+                activity_w,
+                false,
+                248.0,
+                status_top
+            ),
+            Some(UiButton::Activity(3))
         );
     }
 }

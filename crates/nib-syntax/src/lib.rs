@@ -3,6 +3,7 @@
 //! The UI only receives style spans for visible lines. Parsing owns the tree
 //! and runs on a dedicated worker thread so keystrokes never wait for a parse.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -10,6 +11,16 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use tree_sitter::{InputEdit, Node, Parser, Point, Tree};
+
+mod sql_grammar {
+    use tree_sitter_language::LanguageFn;
+
+    extern "C" {
+        fn tree_sitter_sql() -> *const ();
+    }
+
+    pub const LANGUAGE: LanguageFn = unsafe { LanguageFn::from_raw(tree_sitter_sql) };
+}
 
 /// Supported syntax families. C and C++ share the C-family grammar group.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -24,6 +35,16 @@ pub enum LanguageId {
     Markdown,
     C,
     Cpp,
+    Html,
+    Css,
+    Xml,
+    Yaml,
+    Shell,
+    Java,
+    CSharp,
+    Go,
+    Sql,
+    Php,
 }
 
 impl LanguageId {
@@ -40,6 +61,16 @@ impl LanguageId {
             Self::Markdown => "Markdown",
             Self::C => "C",
             Self::Cpp => "C++",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Xml => "XML",
+            Self::Yaml => "YAML",
+            Self::Shell => "Shell",
+            Self::Java => "Java",
+            Self::CSharp => "C#",
+            Self::Go => "Go",
+            Self::Sql => "SQL",
+            Self::Php => "PHP",
         }
     }
 }
@@ -58,6 +89,16 @@ pub fn detect(path: &Path) -> Option<LanguageId> {
         "md" | "markdown" | "mdx" => Some(LanguageId::Markdown),
         "c" | "h" => Some(LanguageId::C),
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(LanguageId::Cpp),
+        "html" | "htm" | "xhtml" => Some(LanguageId::Html),
+        "css" => Some(LanguageId::Css),
+        "xml" | "xsd" | "xsl" | "xslt" | "svg" => Some(LanguageId::Xml),
+        "yaml" | "yml" => Some(LanguageId::Yaml),
+        "sh" | "bash" | "zsh" => Some(LanguageId::Shell),
+        "java" => Some(LanguageId::Java),
+        "cs" => Some(LanguageId::CSharp),
+        "go" => Some(LanguageId::Go),
+        "sql" => Some(LanguageId::Sql),
+        "php" | "phtml" => Some(LanguageId::Php),
         _ => None,
     }
 }
@@ -113,6 +154,42 @@ pub struct SyntaxResponse {
     pub reuse_tree: bool,
 }
 
+/// Foldable syntax range in logical line coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FoldRange {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub kind: FoldKind,
+    pub depth: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FoldKind {
+    Comment,
+    Imports,
+    Block,
+    Function,
+    Type,
+    Region,
+}
+
+/// Full-file parse request used only for folding.
+pub struct FoldRequest {
+    pub generation: u64,
+    pub revision: u64,
+    pub language: LanguageId,
+    pub text: Arc<str>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FoldResponse {
+    pub generation: u64,
+    pub revision: u64,
+    pub language: LanguageId,
+    pub ranges: Vec<FoldRange>,
+    pub parse_ms: f64,
+}
+
 /// Handle to the background highlighter. Dropping it stops the worker.
 pub struct SyntaxService {
     requests: Option<Sender<SyntaxRequest>>,
@@ -159,6 +236,55 @@ impl Drop for SyntaxService {
     fn drop(&mut self) {
         // Closing the only sender lets the worker leave `recv`; joining before
         // that would deadlock because the worker owns no shutdown signal.
+        self.requests.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Dedicated folding worker. Highlighting and folding never share the UI
+/// thread, and only one full-file parse can run at a time.
+pub struct FoldService {
+    requests: Option<Sender<FoldRequest>>,
+    responses: Receiver<FoldResponse>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl FoldService {
+    pub fn new() -> Self {
+        let (request_tx, request_rx) = mpsc::channel();
+        let (response_tx, response_rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("nib-fold".to_string())
+            .spawn(move || fold_worker_loop(request_rx, response_tx))
+            .ok();
+        Self {
+            requests: Some(request_tx),
+            responses: response_rx,
+            worker,
+        }
+    }
+
+    pub fn request(&self, request: FoldRequest) -> bool {
+        self.requests
+            .as_ref()
+            .is_some_and(|requests| requests.send(request).is_ok())
+    }
+
+    pub fn try_recv(&self) -> Option<FoldResponse> {
+        self.responses.try_recv().ok()
+    }
+}
+
+impl Default for FoldService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FoldService {
+    fn drop(&mut self) {
         self.requests.take();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -246,6 +372,198 @@ fn worker_loop(requests: Receiver<SyntaxRequest>, responses: Sender<SyntaxRespon
     }
 }
 
+fn fold_worker_loop(requests: Receiver<FoldRequest>, responses: Sender<FoldResponse>) {
+    const TREE_CACHE_LIMIT_BYTES: usize = 1024 * 1024;
+    let mut parser = Parser::new();
+    let mut language = None;
+    let mut tree: Option<Tree> = None;
+    let mut text: Option<Arc<str>> = None;
+
+    while let Ok(request) = requests.recv() {
+        if language != Some(request.language) {
+            if parser.set_language(&ts_language(request.language)).is_err() {
+                continue;
+            }
+            language = Some(request.language);
+            tree = None;
+            text = None;
+        }
+        if let (Some(previous), Some(old_tree)) = (&text, &mut tree) {
+            if !Arc::ptr_eq(previous, &request.text) {
+                if let Some(edit) = diff_edit(previous, &request.text) {
+                    old_tree.edit(&edit);
+                }
+            }
+        }
+        let started = Instant::now();
+        let Some(parsed) = parser.parse(request.text.as_ref(), tree.as_ref()) else {
+            continue;
+        };
+        let parse_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let ranges = fold_ranges(&parsed);
+        if request.text.len() <= TREE_CACHE_LIMIT_BYTES {
+            tree = Some(parsed);
+            text = Some(request.text);
+        } else {
+            tree = None;
+            text = None;
+        }
+        if responses
+            .send(FoldResponse {
+                generation: request.generation,
+                revision: request.revision,
+                language: request.language,
+                ranges,
+                parse_ms,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn fold_ranges(tree: &Tree) -> Vec<FoldRange> {
+    const LIMIT: usize = 100_000;
+    let mut ranges = Vec::new();
+    let mut seen = HashSet::new();
+    collect_fold_ranges(tree.root_node(), 0, &mut ranges, &mut seen, LIMIT);
+    ranges.sort_by(|left, right| {
+        (
+            left.start_line,
+            std::cmp::Reverse(left.end_line),
+            left.depth,
+        )
+            .cmp(&(
+                right.start_line,
+                std::cmp::Reverse(right.end_line),
+                right.depth,
+            ))
+    });
+    ranges
+}
+
+fn collect_fold_ranges(
+    node: Node<'_>,
+    depth: u16,
+    output: &mut Vec<FoldRange>,
+    seen: &mut HashSet<(usize, usize, FoldKind)>,
+    limit: usize,
+) {
+    if output.len() >= limit {
+        return;
+    }
+    let start_line = node.start_position().row;
+    let end_position = node.end_position();
+    let end_line = if end_position.column == 0 && end_position.row > start_line {
+        end_position.row - 1
+    } else {
+        end_position.row
+    };
+    if end_line > start_line {
+        if let Some(kind) = fold_kind(node.kind()) {
+            if seen.insert((start_line, end_line, kind)) {
+                output.push(FoldRange {
+                    start_line,
+                    end_line,
+                    kind,
+                    depth,
+                });
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        collect_fold_ranges(child, depth.saturating_add(1), output, seen, limit);
+        if output.len() >= limit {
+            break;
+        }
+    }
+}
+
+fn fold_kind(kind: &str) -> Option<FoldKind> {
+    if kind.contains("comment") {
+        return Some(FoldKind::Comment);
+    }
+    if kind.contains("import") || kind == "use_list" || kind == "mod_item" {
+        return Some(FoldKind::Imports);
+    }
+    if kind.contains("function")
+        || kind.contains("method")
+        || kind.contains("constructor")
+        || matches!(
+            kind,
+            "arrow_function" | "lambda" | "function_item" | "function_definition"
+        )
+    {
+        return Some(FoldKind::Function);
+    }
+    if kind.contains("class")
+        || kind.contains("struct")
+        || kind.contains("enum")
+        || kind.contains("interface")
+        || kind.contains("trait")
+        || kind.contains("impl")
+        || kind.contains("namespace")
+        || kind.contains("module")
+        || matches!(
+            kind,
+            "type_declaration"
+                | "type_spec"
+                | "record_declaration"
+                | "union_specifier"
+                | "type_alias_declaration"
+        )
+    {
+        return Some(FoldKind::Type);
+    }
+    if matches!(
+        kind,
+        "block"
+            | "statement_block"
+            | "compound_statement"
+            | "declaration_list"
+            | "field_declaration_list"
+            | "switch_body"
+            | "match_block"
+            | "if_expression"
+            | "if_statement"
+            | "for_expression"
+            | "for_statement"
+            | "while_expression"
+            | "while_statement"
+            | "loop_expression"
+            | "try_statement"
+            | "with_statement"
+            | "object"
+            | "array"
+            | "list"
+            | "dictionary"
+            | "argument_list"
+            | "composite_literal"
+            | "struct_type"
+            | "interface_type"
+            | "element"
+            | "script_element"
+            | "style_element"
+            | "block_mapping"
+            | "block_sequence"
+            | "case_statement"
+            | "keyframe_block"
+            | "media_statement"
+            | "rule_set"
+            | "fenced_code_block"
+            | "section"
+            | "array_table"
+    ) {
+        return Some(FoldKind::Block);
+    }
+    if kind.contains("table") || kind.contains("section") || kind.contains("region") {
+        return Some(FoldKind::Region);
+    }
+    None
+}
+
 fn ts_language(id: LanguageId) -> tree_sitter::Language {
     match id {
         LanguageId::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -258,6 +576,16 @@ fn ts_language(id: LanguageId) -> tree_sitter::Language {
         LanguageId::Markdown => tree_sitter_md::LANGUAGE.into(),
         LanguageId::C => tree_sitter_c::LANGUAGE.into(),
         LanguageId::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+        LanguageId::Html => tree_sitter_html::LANGUAGE.into(),
+        LanguageId::Css => tree_sitter_css::LANGUAGE.into(),
+        LanguageId::Xml => tree_sitter_xml::LANGUAGE_XML.into(),
+        LanguageId::Yaml => tree_sitter_yaml::LANGUAGE.into(),
+        LanguageId::Shell => tree_sitter_bash::LANGUAGE.into(),
+        LanguageId::Java => tree_sitter_java::LANGUAGE.into(),
+        LanguageId::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+        LanguageId::Go => tree_sitter_go::LANGUAGE.into(),
+        LanguageId::Sql => sql_grammar::LANGUAGE.into(),
+        LanguageId::Php => tree_sitter_php::LANGUAGE_PHP.into(),
     }
 }
 
@@ -373,9 +701,57 @@ fn highlight_range_with_starts(
                 }),
             }
         }
+        normalize_line_spans(&mut spans);
         lines.push(LineSpans { line, spans });
     }
     lines
+}
+
+fn normalize_line_spans(spans: &mut Vec<StyleSpan>) {
+    if spans.len() < 2 {
+        return;
+    }
+    let mut boundaries: Vec<usize> = spans
+        .iter()
+        .flat_map(|span| [span.start, span.end])
+        .collect();
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut normalized: Vec<StyleSpan> = Vec::with_capacity(spans.len());
+    for pair in boundaries.windows(2) {
+        let start = pair[0];
+        let end = pair[1];
+        if start >= end {
+            continue;
+        }
+        let mut winner: Option<&StyleSpan> = None;
+        for span in spans.iter() {
+            if span.start <= start && span.end >= end {
+                let better = winner.is_none_or(|current| {
+                    span.start > current.start
+                        || (span.start == current.start && span.end <= current.end)
+                });
+                if better {
+                    winner = Some(span);
+                }
+            }
+        }
+        let Some(winner) = winner else {
+            continue;
+        };
+        if let Some(previous) = normalized.last_mut() {
+            if previous.end == start && previous.style == winner.style {
+                previous.end = end;
+                continue;
+            }
+        }
+        normalized.push(StyleSpan {
+            start,
+            end,
+            style: winner.style,
+        });
+    }
+    *spans = normalized;
 }
 
 #[derive(Clone, Copy)]
@@ -408,13 +784,17 @@ fn collect(node: Node<'_>, range_start: usize, range_end: usize, output: &mut Ve
 
 fn style_for(node: Node<'_>) -> Style {
     let kind = node.kind();
-    if kind.contains("comment") {
+    if kind.contains("comment") || kind.eq_ignore_ascii_case("comment") {
         return Style::Comment;
     }
     if kind.contains("string")
         || kind == "char_literal"
         || kind == "template_string"
         || kind == "quoted_attribute_value"
+        || matches!(
+            kind,
+            "AttValue" | "PseudoAttValue" | "EntityValue" | "CharData"
+        )
     {
         return Style::String;
     }
@@ -439,13 +819,52 @@ fn style_for(node: Node<'_>) -> Style {
             | "builtin_type"
             | "type"
             | "constructor"
+            | "tag_name"
+            | "class_name"
+            | "id_name"
+            | "namespace_name"
+            | "type_parameter"
     ) {
         return Style::Type;
+    }
+    if matches!(
+        kind,
+        "attribute_name" | "property_name" | "Name" | "Attribute" | "variable_name"
+    ) {
+        return Style::Property;
+    }
+    if matches!(kind, "plain_scalar" | "flow_scalar" | "block_scalar") {
+        return Style::String;
     }
     if kind.starts_with("atx_h") || kind.starts_with("setext_h") || kind == "fenced_code_block" {
         return Style::Keyword;
     }
-    if node.child_count() == 0 && is_keyword(node.kind()) {
+    if node.child_count() == 0 && (is_keyword(node.kind()) || is_sql_keyword(node.kind())) {
+        return Style::Keyword;
+    }
+    if matches!(
+        kind,
+        "select"
+            | "from"
+            | "where"
+            | "insert"
+            | "update"
+            | "delete"
+            | "create"
+            | "alter"
+            | "drop"
+            | "join"
+            | "on"
+            | "group"
+            | "order"
+            | "having"
+            | "limit"
+            | "offset"
+            | "union"
+            | "table"
+            | "index"
+            | "view"
+    ) {
         return Style::Keyword;
     }
     if matches!(
@@ -580,6 +999,84 @@ fn is_keyword(kind: &str) -> bool {
             | "auto"
             | "sizeof"
             | "typedef"
+            | "package"
+            | "interface"
+            | "implements"
+            | "abstract"
+            | "final"
+            | "sealed"
+            | "record"
+            | "throws"
+            | "synchronized"
+            | "native"
+            | "transient"
+            | "volatile"
+            | "instanceof"
+            | "using"
+            | "readonly"
+            | "internal"
+            | "params"
+            | "base"
+            | "delegate"
+            | "event"
+            | "lock"
+            | "checked"
+            | "unchecked"
+            | "func"
+            | "defer"
+            | "go"
+            | "chan"
+            | "select"
+            | "range"
+            | "map"
+            | "fallthrough"
+            | "goto"
+            | "echo"
+            | "require"
+            | "include"
+            | "foreach"
+            | "elseif"
+            | "endif"
+            | "endwhile"
+            | "endfor"
+            | "endforeach"
+            | "dyn"
+    )
+}
+
+fn is_sql_keyword(kind: &str) -> bool {
+    matches!(
+        kind,
+        "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "INSERT"
+            | "INTO"
+            | "UPDATE"
+            | "DELETE"
+            | "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "JOIN"
+            | "ON"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "TABLE"
+            | "INDEX"
+            | "VIEW"
+            | "AS"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "NULL"
+            | "VALUES"
+            | "SET"
+            | "DISTINCT"
+            | "BY"
     )
 }
 
@@ -594,7 +1091,45 @@ mod tests {
         assert_eq!(detect(Path::new("a.toml")), Some(LanguageId::Toml));
         assert_eq!(detect(Path::new("a.md")), Some(LanguageId::Markdown));
         assert_eq!(detect(Path::new("a.cpp")), Some(LanguageId::Cpp));
+        assert_eq!(detect(Path::new("a.html")), Some(LanguageId::Html));
+        assert_eq!(detect(Path::new("a.css")), Some(LanguageId::Css));
+        assert_eq!(detect(Path::new("a.svg")), Some(LanguageId::Xml));
+        assert_eq!(detect(Path::new("a.yml")), Some(LanguageId::Yaml));
+        assert_eq!(detect(Path::new("a.sh")), Some(LanguageId::Shell));
+        assert_eq!(detect(Path::new("a.java")), Some(LanguageId::Java));
+        assert_eq!(detect(Path::new("a.cs")), Some(LanguageId::CSharp));
+        assert_eq!(detect(Path::new("a.go")), Some(LanguageId::Go));
+        assert_eq!(detect(Path::new("a.sql")), Some(LanguageId::Sql));
+        assert_eq!(detect(Path::new("a.php")), Some(LanguageId::Php));
         assert_eq!(detect(Path::new("a.txt")), None);
+    }
+
+    #[test]
+    fn overlapping_spans_are_flattened_with_inner_styles_winning() {
+        let mut spans = vec![
+            StyleSpan {
+                start: 0,
+                end: 10,
+                style: Style::Keyword,
+            },
+            StyleSpan {
+                start: 2,
+                end: 4,
+                style: Style::Type,
+            },
+        ];
+        normalize_line_spans(&mut spans);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (span.start, span.end, span.style))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, 2, Style::Keyword),
+                (2, 4, Style::Type),
+                (4, 10, Style::Keyword),
+            ]
+        );
     }
 
     #[test]
@@ -673,6 +1208,56 @@ mod tests {
                 "class App {\npublic:\n    int count = 42; // note\n};\n",
                 Style::Comment,
             ),
+            (
+                LanguageId::Html,
+                "<div class=\"nib\">Hello</div><!-- note -->\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::Css,
+                ".nib { color: red; /* note */ }\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::Xml,
+                "<?xml version=\"1.0\"?>\n<root name=\"nib\">text</root>\n",
+                Style::String,
+            ),
+            (
+                LanguageId::Yaml,
+                "name: nib\nitems:\n  - one\n# note\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::Shell,
+                "#!/bin/bash\nname=\"nib\" # note\necho \"$name\"\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::Java,
+                "class App {\n  int value = 42; // note\n}\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::CSharp,
+                "class App {\n  int value = 42; // note\n}\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::Go,
+                "package main\nfunc run() int {\n  return 42 // note\n}\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::Sql,
+                "SELECT id, name FROM users WHERE id = 1; -- note\n",
+                Style::Comment,
+            ),
+            (
+                LanguageId::Php,
+                "<?php\nfunction run() { return \"nib\"; } // note\n",
+                Style::Comment,
+            ),
         ];
 
         for (language, text, expected) in samples {
@@ -693,6 +1278,24 @@ mod tests {
     }
 
     #[test]
+    fn highlights_sql_keywords_and_comments() {
+        let text = "SELECT id FROM users WHERE id = 1; -- note\n";
+        let mut parser = Parser::new();
+        parser.set_language(&ts_language(LanguageId::Sql)).unwrap();
+        let tree = parser.parse(text, None).unwrap();
+        assert!(!tree.root_node().has_error());
+        let lines = highlight_range(&tree, text, 0..1);
+        assert!(lines[0]
+            .spans
+            .iter()
+            .any(|span| span.style == Style::Keyword && span.start == 0 && span.end == 6));
+        assert!(lines[0]
+            .spans
+            .iter()
+            .any(|span| span.style == Style::Comment));
+    }
+
+    #[test]
     fn service_drops_after_unconsumed_request() {
         let service = SyntaxService::new();
         assert!(service.request(SyntaxRequest {
@@ -702,6 +1305,72 @@ mod tests {
             text: Arc::from("fn main() {}\n"),
             visible: 0..1,
         }));
+        drop(service);
+    }
+
+    #[test]
+    fn folds_functions_blocks_and_comments_across_grammars() {
+        let samples = [
+            (
+                LanguageId::Rust,
+                "fn main() {\n    if true {\n        work();\n    }\n}\n",
+                0,
+                4,
+            ),
+            (
+                LanguageId::JavaScript,
+                "function run() {\n  if (ready) {\n    work();\n  }\n}\n",
+                0,
+                4,
+            ),
+            (
+                LanguageId::Python,
+                "def run():\n    if ready:\n        work()\n    return 1\n",
+                0,
+                3,
+            ),
+            (
+                LanguageId::Cpp,
+                "int main() {\n  if (ready) {\n    work();\n  }\n}\n",
+                0,
+                4,
+            ),
+        ];
+        for (language, text, start, end) in samples {
+            let mut parser = Parser::new();
+            parser.set_language(&ts_language(language)).unwrap();
+            let tree = parser.parse(text, None).unwrap();
+            let ranges = fold_ranges(&tree);
+            assert!(
+                ranges.iter().any(|range| range.kind == FoldKind::Function
+                    && range.start_line == start
+                    && range.end_line == end),
+                "{language:?} did not fold its top-level function: {ranges:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fold_service_scans_complete_file_not_a_viewport() {
+        let service = FoldService::new();
+        assert!(service.request(FoldRequest {
+            generation: 7,
+            revision: 3,
+            language: LanguageId::Rust,
+            text: Arc::from("fn outer() {\n    let x = 1;\n}\n"),
+        }));
+        let mut response = None;
+        for _ in 0..100 {
+            if let Some(value) = service.try_recv() {
+                response = Some(value);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let response = response.expect("fold response");
+        assert_eq!(response.generation, 7);
+        assert_eq!(response.revision, 3);
+        assert!(response.ranges.iter().any(|range| range.start_line == 0));
         drop(service);
     }
 }

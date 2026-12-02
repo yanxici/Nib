@@ -8,5 +8,5 @@ mod buffer;
 mod position;
 pub mod search;
 
-pub use buffer::Buffer;
+pub use buffer::{Buffer, BufferSnapshot};
 pub use position::Position;

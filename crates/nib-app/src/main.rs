@@ -1,14 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod atomic;
+mod backup;
 mod baseline;
+mod completion;
 mod dialog;
 mod document;
+mod file_search;
+mod fold;
+mod language;
 mod render;
 mod session;
 mod settings;
 mod tokens;
 mod tsf;
 mod updater;
+mod wrap;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -18,13 +25,23 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use document::{Document, FileStamp, MoveDirection, TextChange};
+use backup::{BackupEvent, BackupService, RecoveredBackup};
+use completion::CompletionService;
+use document::{
+    CaseMode, Document, Encoding, FileStamp, LineEnding, MoveDirection, TextChange, ViewSnapshot,
+};
+use file_search::{
+    FileMatch, FilePreview, ReplaceRequest, SearchEvent, SearchRequest, SearchService,
+};
+use language::{LanguageRegistry, UdlLanguage};
 use nib_core::search::{self, SearchMatch, SearchOptions};
-use nib_syntax::{LanguageId, Style, StyleSpan, SyntaxRequest, SyntaxService};
+use nib_syntax::{
+    FoldRequest, FoldService, LanguageId, Style, StyleSpan, SyntaxRequest, SyntaxService,
+};
 use render::{
     CommandItemView, CommandPaletteView, DocumentView, Mode, Model, Renderer, SettingsRowView,
     SettingsView, TabView, TreeEntryView, UpdateSettingsView,
@@ -51,7 +68,10 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -73,21 +93,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ActivateKeyboardLayout, GetKeyState, LoadKeyboardLayoutW, ReleaseCapture, SetCapture, SetFocus,
     KLF_ACTIVATE, KLF_SETFORPROCESS, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MSG, PM_REMOVE,
-    SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer,
+    LoadCursorW, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MSG,
+    PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
     WS_SYSMENU, WS_THICKFRAME,
 };
+use wrap::{WrapIndex, WrapRequest, WrapService};
 
 const VIRTUAL_TOTAL: usize = 1_000_000;
 const VIRTUAL_ROWS: usize = 64;
@@ -110,16 +134,47 @@ const TIMER_SNAPSHOT: usize = 4;
 const TIMER_DISK: usize = 5;
 const TIMER_SYNTAX: usize = 6;
 const TIMER_UPDATE_STARTUP: usize = 7;
+const TIMER_BACKUP: usize = 8;
+const TIMER_SEARCH: usize = 9;
+const TIMER_WRAP: usize = 10;
+const TIMER_FOLD: usize = 11;
+const TIMER_WORD_INDEX: usize = 12;
+const TIMER_WORD_POLL: usize = 13;
+const ALL_TIMERS: [usize; 13] = [
+    TIMER_SCROLL,
+    TIMER_DEADLINE,
+    TIMER_IME,
+    TIMER_SNAPSHOT,
+    TIMER_DISK,
+    TIMER_SYNTAX,
+    TIMER_UPDATE_STARTUP,
+    TIMER_BACKUP,
+    TIMER_SEARCH,
+    TIMER_WRAP,
+    TIMER_FOLD,
+    TIMER_WORD_INDEX,
+    TIMER_WORD_POLL,
+];
+const MAX_SAMPLES: usize = 10_000;
 const NIB_UPDATE_EVENT: u32 = WM_APP + 2;
+const NIB_SHARED_CHANGED: u32 = WM_APP + 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InsertOrigin {
+    Keyboard,
+    Programmatic,
+}
 const TSF_WINDOW_CONTEXT: usize = 2048;
 const TSF_WINDOW_SAFE: usize = 512;
 const SEARCH_TEXT_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 const SEARCH_MATCH_LIMIT: usize = 10_000;
+const PROJECT_SEARCH_LIMIT: usize = 10_000;
 const SYNTAX_TEXT_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const SYNTAX_IDLE_MS: u64 = 350;
 const SYNTAX_WINDOW_LINES: usize = 8192;
 const SYNTAX_WINDOW_MARGIN: usize = 2048;
 const SYNTAX_WINDOW_BUCKET: usize = 1024;
+const FOLD_TEXT_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const FONT_PRESETS: [f32; 5] = [10.0, 11.0, 12.0, 13.0, 15.0];
 const LINE_WIDTH_PRESETS: [usize; 5] = [60, 80, 100, 120, 160];
 const TREE_ENTRY_LIMIT: usize = 200;
@@ -232,6 +287,22 @@ impl Params {
         }
         params
     }
+
+    fn new_window(dark: bool) -> Self {
+        Self {
+            probe: Probe::Shell,
+            scene: CaptureScene::Code,
+            dark,
+            theme_explicit: true,
+            out: PathBuf::from("docs/spikes/win32-d2d/nib-light.png"),
+            seconds: None,
+            auto_scroll: false,
+            english: false,
+            render_software: true,
+            render_dc: true,
+            files: Vec::new(),
+        }
+    }
 }
 
 fn memory_snapshot() -> (f64, f64) {
@@ -262,6 +333,49 @@ fn format_file_size(bytes: usize) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn push_sample(samples: &mut Vec<f64>, value: f64) {
+    if samples.len() < MAX_SAMPLES {
+        samples.push(value);
+    }
+}
+
+fn replaced_cursor_offset(
+    found_start: usize,
+    found_end: usize,
+    old_chars: usize,
+    new_chars: usize,
+) -> usize {
+    let replacement_chars = new_chars
+        .saturating_add(found_end.saturating_sub(found_start))
+        .saturating_sub(old_chars);
+    found_start.saturating_add(replacement_chars)
+}
+
+fn welcome_recent_hit(
+    x: f32,
+    y: f32,
+    editor_left: f32,
+    editor_right: f32,
+    editor_top: f32,
+    status_top: f32,
+    count: usize,
+) -> Option<usize> {
+    let center_x = (editor_left + editor_right) / 2.0;
+    let center_y = (editor_top + status_top) / 2.0 - 58.0;
+    for index in 0..count.min(3) {
+        let rect = (
+            center_x - 128.0 + index as f32 * 118.0,
+            center_y + 146.0,
+            116.0,
+            20.0,
+        );
+        if x >= rect.0 && x < rect.0 + rect.2 && y >= rect.1 && y < rect.1 + rect.3 {
+            return Some(index);
+        }
+    }
+    None
 }
 
 fn process_age_ms() -> f64 {
@@ -445,13 +559,37 @@ impl Drop for DcSurface {
     }
 }
 
-struct TabSlot {
-    document: Option<Document>,
+struct PaneState {
     top_line: usize,
     scroll_x: f32,
     max_content_px: f32,
+    wrap: bool,
+    wrap_index: Option<WrapIndex>,
+    view: ViewSnapshot,
+}
+
+impl Default for PaneState {
+    fn default() -> Self {
+        Self {
+            top_line: 0,
+            scroll_x: 0.0,
+            max_content_px: 0.0,
+            wrap: false,
+            wrap_index: None,
+            view: ViewSnapshot::default(),
+        }
+    }
+}
+
+struct TabSlot {
+    document: Option<Document>,
+    backup_id: u64,
+    panes: [PaneState; 2],
+    active_pane: usize,
+    split: Option<render::SplitAxis>,
     external_ack: Option<FileStamp>,
     external_missing_ack: bool,
+    fold: fold::FoldState,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -466,6 +604,42 @@ enum FindField {
     Query,
     Replace,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommandMode {
+    Actions,
+    Encoding,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EncodingCommand {
+    Reopen(Encoding),
+    Convert(Encoding),
+    SaveAs(Encoding),
+    ToggleBom,
+    LineEnding(LineEnding),
+}
+
+impl EncodingCommand {
+    fn label(self) -> String {
+        match self {
+            Self::Reopen(encoding) => format!("以 {} 重新打开", encoding.label()),
+            Self::Convert(encoding) => format!("转换为 {} 并保存", encoding.label()),
+            Self::SaveAs(encoding) => format!("另存为 {}…", encoding.label()),
+            Self::ToggleBom => "切换 UTF-8 BOM".to_string(),
+            Self::LineEnding(line_ending) => format!("换行符改为 {}", line_ending.label()),
+        }
+    }
+}
+
+const ENCODINGS: [Encoding; 6] = [
+    Encoding::Utf8,
+    Encoding::Utf8Bom,
+    Encoding::Utf16Le,
+    Encoding::Utf16Be,
+    Encoding::WindowsAnsi,
+    Encoding::Gb18030,
+];
 
 enum FindHit {
     Query,
@@ -491,6 +665,65 @@ struct Prefetched {
     settings: Settings,
     factory: ID2D1Factory,
     renderer: Renderer,
+}
+
+struct SharedUi {
+    settings: Settings,
+    recent: Vec<PathBuf>,
+    epoch: u64,
+}
+
+type SharedUiRef = Rc<RefCell<SharedUi>>;
+
+fn app_registry() -> &'static Mutex<Vec<usize>> {
+    static REGISTRY: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn window_registry() -> &'static Mutex<Vec<isize>> {
+    static REGISTRY: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_pointer(pointer: *mut App) {
+    if let Ok(mut registry) = app_registry().lock() {
+        registry.push(pointer as usize);
+    }
+}
+
+fn register_window(hwnd: HWND) {
+    if let Ok(mut registry) = window_registry().lock() {
+        let raw = hwnd.0 as isize;
+        if !registry.contains(&raw) {
+            registry.push(raw);
+        }
+    }
+}
+
+fn unregister_window(hwnd: HWND) -> usize {
+    let Ok(mut registry) = window_registry().lock() else {
+        return 0;
+    };
+    registry.retain(|window| *window != hwnd.0 as isize);
+    registry.len()
+}
+
+fn broadcast_shared_change(sender: HWND) {
+    let Ok(registry) = window_registry().lock() else {
+        return;
+    };
+    for window in registry.iter().copied() {
+        if window != sender.0 as isize {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(window as *mut _)),
+                    NIB_SHARED_CHANGED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
 fn prefetch_startup() -> JoinHandle<Result<Prefetched, String>> {
@@ -546,6 +779,13 @@ fn edit_damage(
     }
 }
 
+fn line_segment_text(text: &str, start: usize, end: usize) -> String {
+    text.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect()
+}
+
 fn include_bracket_match(
     mut first: usize,
     mut last: usize,
@@ -574,6 +814,8 @@ struct TsfWindow {
     line_starts: Vec<usize>,
     line_ends: Vec<usize>,
     line_prefix_width: f32,
+    visual: Vec<tsf::VisualSegment>,
+    caret_visual_row: usize,
 }
 
 fn tsf_selection_utf16(document: &Document) -> (i32, i32) {
@@ -582,7 +824,7 @@ fn tsf_selection_utf16(document: &Document) -> (i32, i32) {
     (anchor as i32, cursor as i32)
 }
 
-fn build_tsf_window(document: &Document) -> TsfWindow {
+fn build_tsf_window(document: &Document, wrap_width: Option<usize>) -> TsfWindow {
     let cursor = document.cursor_char_offset();
     let (start, end, start_utf16) = tsf_window_bounds(document, cursor);
     let text = document.text_slice(start, end);
@@ -627,19 +869,60 @@ fn build_tsf_window(document: &Document) -> TsfWindow {
     if line_ends.is_empty() {
         line_ends.push(start_utf16);
     }
+    let cursor_utf16 = cursor_utf16.max(0) as usize;
+    let mut visual = Vec::with_capacity(line_starts.len());
+    let mut caret_visual_row = 0usize;
+    let mut row = 0usize;
+    for line in start_line..start_line + line_starts.len() {
+        let text = document.line_text(line);
+        let segments = match wrap_width {
+            Some(width) => wrap::segments_for_line(&text, width),
+            None => vec![wrap::WrapSegment {
+                start: 0,
+                end: text.chars().count(),
+            }],
+        };
+        let line_char_start = document.line_start_offset(line).unwrap_or(0);
+        let last_segment = segments.len().saturating_sub(1);
+        for (index, segment) in segments.into_iter().enumerate() {
+            let start_utf16 =
+                document.utf16_offset_for_char(line_char_start.saturating_add(segment.start));
+            let end_utf16 =
+                document.utf16_offset_for_char(line_char_start.saturating_add(segment.end));
+            let contains_caret = cursor_utf16 >= start_utf16
+                && (cursor_utf16 < end_utf16
+                    || (cursor_utf16 == end_utf16 && index == last_segment));
+            if contains_caret {
+                caret_visual_row = row;
+            }
+            visual.push(tsf::VisualSegment {
+                start: start_utf16,
+                end: end_utf16,
+                row,
+            });
+            row += 1;
+        }
+    }
     TsfWindow {
         start_utf16,
         units,
-        selection: (anchor_utf16.max(0) as usize, cursor_utf16.max(0) as usize),
+        selection: (anchor_utf16.max(0) as usize, cursor_utf16),
         line_first: start_line,
         line_starts,
         line_ends,
         line_prefix_width,
+        visual,
+        caret_visual_row,
     }
 }
 
-fn fill_tsf_window(document: &Document, state: &mut TextState, force: bool) -> Option<usize> {
-    let window = build_tsf_window(document);
+fn fill_tsf_window(
+    document: &Document,
+    state: &mut TextState,
+    force: bool,
+    wrap_width: Option<usize>,
+) -> Option<usize> {
+    let window = build_tsf_window(document, wrap_width);
     let same_bounds = state.window_start == window.start_utf16
         && state.text.len() == window.units.len()
         && state.line_first == window.line_first;
@@ -668,6 +951,8 @@ fn fill_tsf_window(document: &Document, state: &mut TextState, force: bool) -> O
             starts: window.line_starts,
             ends: window.line_ends,
             prefix_width: window.line_prefix_width,
+            visual: window.visual,
+            caret_visual_row: window.caret_visual_row,
         },
     );
     state.revision += 1;
@@ -676,6 +961,61 @@ fn fill_tsf_window(document: &Document, state: &mut TextState, force: bool) -> O
 
 fn ime_commit_required(composition: Option<(i32, i32)>) -> bool {
     composition.is_some()
+}
+
+fn matching_pair(character: char) -> Option<(char, char)> {
+    match character {
+        '(' => Some(('(', ')')),
+        '[' => Some(('[', ']')),
+        '{' => Some(('{', '}')),
+        '"' => Some(('"', '"')),
+        '\'' => Some(('\'', '\'')),
+        '`' => Some(('`', '`')),
+        _ => None,
+    }
+}
+
+fn auto_pair_should_skip(character: char, next: Option<char>) -> bool {
+    matches!(character, ')' | ']' | '}' | '"' | '\'' | '`') && next == Some(character)
+}
+
+fn auto_pair_is_suppressed(character: char, next: Option<char>) -> bool {
+    matches!(character, '"' | '\'' | '`')
+        && next.is_some_and(|next| next == character || next.is_alphanumeric() || next == '_')
+}
+
+fn line_comment_token(language: LanguageId) -> Option<&'static str> {
+    match language {
+        LanguageId::Rust
+        | LanguageId::JavaScript
+        | LanguageId::TypeScript
+        | LanguageId::Tsx
+        | LanguageId::C
+        | LanguageId::Cpp
+        | LanguageId::Java
+        | LanguageId::CSharp
+        | LanguageId::Go
+        | LanguageId::Php => Some("//"),
+        LanguageId::Python | LanguageId::Toml | LanguageId::Yaml | LanguageId::Shell => Some("#"),
+        LanguageId::Sql => Some("--"),
+        _ => None,
+    }
+}
+
+fn filter_completion_words(words: &[String], prefix: &str) -> Vec<String> {
+    let mut items: Vec<String> = words
+        .iter()
+        .filter(|word| {
+            word.len() > prefix.len()
+                && word
+                    .get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
+        .cloned()
+        .collect();
+    items.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+    items.truncate(20);
+    items
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -717,7 +1057,9 @@ fn read_tree_dir(path: &Path) -> Option<Vec<TreeFileEntry>> {
         .flatten()
         .take(TREE_ENTRY_LIMIT)
     {
-        let file_type = entry.file_type().ok()?;
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
@@ -780,6 +1122,10 @@ struct App {
     active_tab: usize,
     hover_tab: Option<usize>,
     hover_tab_close: bool,
+    tab_scroll: f32,
+    tab_drag: Option<(usize, f32, bool)>,
+    closed_tabs: Vec<PathBuf>,
+    workspace: Option<PathBuf>,
     title_hover: Option<render::TitleAction>,
     title_pressed: Option<render::TitleAction>,
     status_hover: Option<render::StatusTarget>,
@@ -792,6 +1138,8 @@ struct App {
     dialog_pressed: Option<usize>,
     dialog_tab: Option<usize>,
     recent: Vec<PathBuf>,
+    shared: SharedUiRef,
+    session_owner: bool,
     session_enabled: bool,
     state: Option<Rc<RefCell<TextState>>>,
     tsf: Option<Tsf>,
@@ -808,6 +1156,10 @@ struct App {
     frame_ms: Vec<f64>,
     render_ms: Vec<f64>,
     input_render_ms: Vec<f64>,
+    pre_ms: Vec<f64>,
+    sync_ms: Vec<f64>,
+    draw_ms: Vec<f64>,
+    tsf_ms: Vec<f64>,
     flush_ms: Vec<f64>,
     blit_ms: Vec<f64>,
     pending_key: Option<Instant>,
@@ -847,13 +1199,18 @@ struct App {
     syntax_text: Option<SyntaxTextCache>,
     syntax_requests: u64,
     syntax_text_copies: u64,
+    languages: LanguageRegistry,
+    udl_language: Option<UdlLanguage>,
+    udl_path: Option<PathBuf>,
     last_input: Instant,
     settings: Settings,
     command_open: bool,
+    command_mode: CommandMode,
     command_query: String,
     command_selected: usize,
     settings_open: bool,
     settings_selected: usize,
+    settings_scroll: f32,
     shortcut_capture: Option<Action>,
     font_size: f32,
     line_height: f32,
@@ -878,6 +1235,42 @@ struct App {
     damage: Damage,
     update_state: UpdateState,
     update_rx: Option<Receiver<UpdateEvent>>,
+    backup: Option<BackupService>,
+    backup_enabled: bool,
+    backup_pending: HashMap<String, (u64, Instant)>,
+    backup_written: HashMap<String, u64>,
+    backup_last_write: HashMap<String, Instant>,
+    backup_ids: HashMap<String, String>,
+    next_backup_id: u64,
+    backup_scan_requested: bool,
+    backup_error_logged: bool,
+    completion_service: Option<CompletionService>,
+    word_index: Option<completion::WordIndex>,
+    completion_generation: u64,
+    completion_requested_revision: Option<u64>,
+    completion_scheduled_revision: u64,
+    completion_in_flight: bool,
+    completion_open: bool,
+    completion_items: Vec<String>,
+    completion_selected: usize,
+    completion_prefix: String,
+    completion_rect: (f32, f32, f32, f32),
+    project_search: Option<ProjectSearchState>,
+    project_search_service: Option<SearchService>,
+    wrap_service: Option<WrapService>,
+    wrap_index: Option<WrapIndex>,
+    wrap_pending: bool,
+    wrap_generation: u64,
+    wrap_width_cells: usize,
+    wrap_requested_width: usize,
+    wrap_requested_revision: u64,
+    wrap_anchor_line: usize,
+    fold: fold::FoldState,
+    fold_service: Option<FoldService>,
+    fold_language: Option<LanguageId>,
+    fold_requested_revision: u64,
+    fold_parse_ms: f64,
+    fold_layout_serial: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -914,6 +1307,71 @@ struct TreeRow {
     expanded: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectSearchField {
+    Query,
+    Replace,
+    Include,
+    Exclude,
+}
+
+struct ProjectSearchState {
+    root: PathBuf,
+    query: String,
+    replacement: String,
+    include: String,
+    exclude: String,
+    replace_mode: bool,
+    focus: ProjectSearchField,
+    options: SearchOptions,
+    results: Vec<FileMatch>,
+    files: HashMap<PathBuf, FilePreview>,
+    selected: usize,
+    generation: u64,
+    replace_generation: u64,
+    running: bool,
+    replacing: bool,
+    replace_failures: usize,
+    replace_first_error: Option<String>,
+    replaced_files: usize,
+    replaced_matches: usize,
+    done: bool,
+    truncated: bool,
+    status: String,
+    error: Option<String>,
+}
+
+impl ProjectSearchState {
+    fn new(root: PathBuf, options: SearchOptions) -> Self {
+        Self {
+            root,
+            query: String::new(),
+            replacement: String::new(),
+            include: String::new(),
+            exclude: "target/**; .git/**; node_modules/**".to_string(),
+            replace_mode: false,
+            focus: ProjectSearchField::Query,
+            options,
+            results: Vec::new(),
+            files: HashMap::new(),
+            selected: 0,
+            generation: 0,
+            replace_generation: 0,
+            running: false,
+            replacing: false,
+            replace_failures: 0,
+            replace_first_error: None,
+            replaced_files: 0,
+            replaced_matches: 0,
+            done: false,
+            truncated: false,
+            status: "输入关键词开始搜索".to_string(),
+            error: None,
+        }
+    }
+}
+
+#[cfg(test)]
 fn tab_hit_layout(
     x: f32,
     y: f32,
@@ -921,6 +1379,26 @@ fn tab_hit_layout(
     sidebar_visible: bool,
     sidebar_width: f32,
     tab_count: usize,
+) -> Option<TabHit> {
+    tab_hit_layout_scroll(
+        x,
+        y,
+        logical_width,
+        sidebar_visible,
+        sidebar_width,
+        tab_count,
+        0.0,
+    )
+}
+
+fn tab_hit_layout_scroll(
+    x: f32,
+    y: f32,
+    logical_width: f32,
+    sidebar_visible: bool,
+    sidebar_width: f32,
+    tab_count: usize,
+    scroll: f32,
 ) -> Option<TabHit> {
     if tab_count == 0 {
         return None;
@@ -933,34 +1411,59 @@ fn tab_hit_layout(
     }
     let tab_w = render::tab_width(logical_width - editor_x - 44.0, tab_count);
     let gap = 4.0;
-    let mut tab_x = editor_x + 4.0;
-    let mut rendered = 0usize;
+    if x >= logical_width - 44.0 && x < logical_width - 18.0 {
+        return Some(TabHit::Plus);
+    }
+    let clip_left = editor_x + 4.0;
+    let clip_right = logical_width - 44.0;
+    let mut tab_x = clip_left - scroll.max(0.0);
     for index in 0..tab_count {
-        if tab_x + tab_w > logical_width - 104.0 {
+        if tab_x > clip_right {
             break;
         }
-        if x >= tab_x && x < tab_x + tab_w {
+        if tab_x + tab_w > clip_left && x >= tab_x && x < tab_x + tab_w {
             if x >= tab_x + tab_w - 20.0 {
                 return Some(TabHit::Close(index));
             }
             return Some(TabHit::Tab(index));
         }
         tab_x += tab_w + gap;
-        rendered += 1;
-    }
-    if rendered < tab_count {
-        if x >= logical_width - 108.0 && x < logical_width - 84.0 {
-            return Some(TabHit::Plus);
-        }
-        return None;
-    }
-    if x >= tab_x && x < tab_x + 24.0 {
-        return Some(TabHit::Plus);
     }
     None
 }
 
+fn tab_insert_index_at_position(x: f32, count: usize, tab_w: f32, gap: f32, start: f32) -> usize {
+    for index in 0..count {
+        let center = start + index as f32 * (tab_w + gap) + tab_w / 2.0;
+        if x < center {
+            return index;
+        }
+    }
+    count
+}
+
+fn moved_tab_active(from: usize, to: usize, active: usize) -> usize {
+    if from == active {
+        return to;
+    }
+    let active_without_from = if from < active { active - 1 } else { active };
+    if to <= active_without_from {
+        active_without_from + 1
+    } else {
+        active_without_from
+    }
+}
+
+fn remember_closed_tab(closed: &mut Vec<PathBuf>, path: PathBuf) {
+    closed.retain(|candidate| !paths_equal(candidate, &path));
+    closed.push(path);
+    if closed.len() > 20 {
+        closed.remove(0);
+    }
+}
+
 impl App {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         params: Params,
         hwnd: HWND,
@@ -968,16 +1471,25 @@ impl App {
         pre_main_ms: f64,
         mut phases: Vec<(&'static str, f64)>,
         prefetched: Prefetched,
+        shared: SharedUiRef,
+        fresh_window: bool,
     ) -> Result<Self, Box<dyn Error>> {
         let mut mark = |name: &'static str| {
             phases.push((name, boot_started.elapsed().as_secs_f64() * 1000.0));
         };
         mark("app_new");
         let Prefetched {
-            settings,
+            mut settings,
             factory,
             renderer,
         } = prefetched;
+        let (shared_recent, shared_epoch) = {
+            let shared = shared.borrow();
+            if fresh_window {
+                settings = shared.settings.clone();
+            }
+            (shared.recent.clone(), shared.epoch)
+        };
         mark("factory_ready");
         mark("d2d_dwrite_ready");
         let sidebar_width = settings::normalize_sidebar_width(settings.sidebar_width) as f32;
@@ -1028,7 +1540,8 @@ impl App {
         mark("document_open_start");
         let session_enabled = params.probe == Probe::Shell
             && params.seconds.is_none()
-            && std::env::var_os("NIB_NO_SESSION").is_none();
+            && std::env::var_os("NIB_NO_SESSION").is_none()
+            && !fresh_window;
         let restore_session = session_enabled
             && params.files.is_empty()
             && std::env::var_os("NIB_OPEN_PATH").is_none();
@@ -1037,7 +1550,19 @@ impl App {
         } else {
             Session::default()
         };
-        let mut recent = session.recent.clone();
+        let mut recent = if shared_recent.is_empty() {
+            session.recent.clone()
+        } else {
+            shared_recent
+        };
+        {
+            let mut shared = shared.borrow_mut();
+            if !fresh_window {
+                shared.settings = settings.clone();
+                shared.recent = recent.clone();
+            }
+            shared.epoch = shared_epoch.max(shared.epoch);
+        }
         let mut documents = Vec::new();
         let mut active_index = 0usize;
         if !params.files.is_empty() {
@@ -1078,28 +1603,47 @@ impl App {
         }
         let mut tabs = Vec::with_capacity(documents.len());
         let mut active_document = None;
+        let mut backup_id_counter = 1u64;
         for (index, document) in documents.into_iter().enumerate() {
             let external_ack = document.disk_stamp();
+            let view = document.view_snapshot();
             let slot = if index == active_index {
                 active_document = Some(document);
                 TabSlot {
                     document: None,
-                    top_line: 0,
-                    scroll_x: 0.0,
-                    max_content_px: 0.0,
+                    backup_id: backup_id_counter,
+                    panes: [
+                        PaneState {
+                            view,
+                            ..PaneState::default()
+                        },
+                        PaneState::default(),
+                    ],
+                    active_pane: 0,
+                    split: None,
                     external_ack,
                     external_missing_ack: false,
+                    fold: fold::FoldState::default(),
                 }
             } else {
                 TabSlot {
                     document: Some(document),
-                    top_line: 0,
-                    scroll_x: 0.0,
-                    max_content_px: 0.0,
+                    backup_id: backup_id_counter,
+                    panes: [
+                        PaneState {
+                            view,
+                            ..PaneState::default()
+                        },
+                        PaneState::default(),
+                    ],
+                    active_pane: 0,
+                    split: None,
                     external_ack,
                     external_missing_ack: false,
+                    fold: fold::FoldState::default(),
                 }
             };
+            backup_id_counter = backup_id_counter.wrapping_add(1);
             tabs.push(slot);
         }
         let document = active_document.unwrap_or_else(Document::new);
@@ -1136,6 +1680,7 @@ impl App {
             tabs: Vec::new(),
             hover_tab: None,
             hover_tab_close: false,
+            tab_scroll: 0.0,
             title_hover: None,
             title_pressed: None,
             status_hover: None,
@@ -1143,6 +1688,7 @@ impl App {
             ui_pressed: None,
             settings_hover: None,
             settings_pressed: None,
+            settings_scroll: 0.0,
             update_badge: None,
             recent_files: recent
                 .iter()
@@ -1157,23 +1703,26 @@ impl App {
             font_size,
             line_width,
             sidebar_width,
-            sidebar_visible: true,
+            sidebar_visible: false,
             tree_entries: Vec::new(),
             tree_filter: String::new(),
             tree_filter_focus: false,
+            project_search: None,
             scrollbar_hover: false,
             hscrollbar_hover: false,
             maximized: false,
             command_palette: None,
+            completion: None,
             settings_page: None,
             dialog: None,
+            split: None,
         };
 
         let state = if params.probe == Probe::Virtual || document.is_read_only() {
             None
         } else {
             let state = TextState::new(hwnd, "");
-            fill_tsf_window(&document, &mut state.borrow_mut(), false);
+            fill_tsf_window(&document, &mut state.borrow_mut(), false, None);
             Some(state)
         };
         let tsf = None;
@@ -1209,10 +1758,15 @@ impl App {
             }
         }
 
-        let tree_root = document
-            .path()
-            .and_then(|path| path.parent())
-            .map(Path::to_path_buf)
+        let workspace = session.workspace.clone().filter(|path| path.is_dir());
+        let tree_root = workspace
+            .clone()
+            .or_else(|| {
+                document
+                    .path()
+                    .and_then(|path| path.parent())
+                    .map(Path::to_path_buf)
+            })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
         let mut tree_children = HashMap::new();
@@ -1234,6 +1788,10 @@ impl App {
             active_tab: active_index,
             hover_tab: None,
             hover_tab_close: false,
+            tab_scroll: 0.0,
+            tab_drag: None,
+            closed_tabs: Vec::new(),
+            workspace,
             title_hover: None,
             title_pressed: None,
             status_hover: None,
@@ -1246,6 +1804,8 @@ impl App {
             dialog_pressed: None,
             dialog_tab: None,
             recent,
+            shared,
+            session_owner: !fresh_window,
             session_enabled,
             state,
             tsf,
@@ -1262,6 +1822,10 @@ impl App {
             frame_ms: Vec::new(),
             render_ms: Vec::new(),
             input_render_ms: Vec::new(),
+            pre_ms: Vec::new(),
+            sync_ms: Vec::new(),
+            draw_ms: Vec::new(),
+            tsf_ms: Vec::new(),
             flush_ms: Vec::new(),
             blit_ms: Vec::new(),
             pending_key: None,
@@ -1301,13 +1865,18 @@ impl App {
             syntax_text: None,
             syntax_requests: 0,
             syntax_text_copies: 0,
+            languages: LanguageRegistry::default(),
+            udl_language: None,
+            udl_path: None,
             last_input: Instant::now() - Duration::from_secs(1),
             settings,
             command_open: false,
+            command_mode: CommandMode::Actions,
             command_query: String::new(),
             command_selected: 0,
             settings_open: false,
             settings_selected: 0,
+            settings_scroll: 0.0,
             shortcut_capture: None,
             font_size,
             line_height,
@@ -1315,7 +1884,7 @@ impl App {
             line_width,
             sidebar_width,
             sidebar_dragging: false,
-            sidebar_visible: true,
+            sidebar_visible: false,
             tree_root,
             tree_children,
             tree_expanded: HashSet::new(),
@@ -1332,6 +1901,44 @@ impl App {
             damage: Damage::Full,
             update_state: UpdateState::Idle,
             update_rx: None,
+            backup: None,
+            backup_enabled: std::env::var_os("NIB_NO_BACKUP").is_none()
+                && std::env::var_os("NIB_PROBE_SUMMARY").is_none()
+                && !fresh_window,
+            backup_pending: HashMap::new(),
+            backup_written: HashMap::new(),
+            backup_last_write: HashMap::new(),
+            backup_ids: HashMap::new(),
+            next_backup_id: backup_id_counter,
+            backup_scan_requested: false,
+            backup_error_logged: false,
+            completion_service: None,
+            word_index: None,
+            completion_generation: 0,
+            completion_requested_revision: None,
+            completion_scheduled_revision: 0,
+            completion_in_flight: false,
+            completion_open: false,
+            completion_items: Vec::new(),
+            completion_selected: 0,
+            completion_prefix: String::new(),
+            completion_rect: (0.0, 0.0, 0.0, 0.0),
+            project_search: None,
+            project_search_service: None,
+            wrap_service: None,
+            wrap_index: None,
+            wrap_pending: false,
+            wrap_generation: 0,
+            wrap_width_cells: 0,
+            wrap_requested_width: 0,
+            wrap_requested_revision: 0,
+            wrap_anchor_line: 0,
+            fold: fold::FoldState::default(),
+            fold_service: None,
+            fold_language: None,
+            fold_requested_revision: 0,
+            fold_parse_ms: 0.0,
+            fold_layout_serial: 0,
         };
         app.refresh_tree();
         Ok(app)
@@ -1345,6 +1952,151 @@ impl App {
     fn mark_phase(&mut self, name: &'static str) {
         self.phases
             .push((name, self.boot_started.elapsed().as_secs_f64() * 1000.0));
+    }
+
+    fn ensure_backup_service(&mut self) {
+        if !self.backup_enabled {
+            return;
+        }
+        if self.backup.is_some() {
+            return;
+        }
+        self.backup = Some(BackupService::new());
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_BACKUP, 750, None);
+        }
+    }
+
+    fn backup_key(backup_id: u64, document: &Document) -> String {
+        document
+            .path()
+            .map(|path| path.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| format!("untitled:{backup_id}"))
+    }
+
+    fn maybe_queue_backups(&mut self) {
+        let Some(service) = &self.backup else {
+            return;
+        };
+        let mut snapshots = Vec::new();
+        for index in 0..self.tabs.len() {
+            let document = if index == self.active_tab {
+                &self.document
+            } else {
+                let Some(document) = self.tabs[index].document.as_ref() else {
+                    continue;
+                };
+                document
+            };
+            let Some(snapshot) = document.backup_snapshot() else {
+                continue;
+            };
+            let backup_id = self.tabs[index].backup_id;
+            snapshots.push((Self::backup_key(backup_id, document), snapshot));
+        }
+        let now = Instant::now();
+        for (key, snapshot) in snapshots {
+            if self.backup_written.get(&key) == Some(&snapshot.revision) {
+                continue;
+            }
+            let since = match self.backup_pending.get_mut(&key) {
+                Some((revision, since)) => {
+                    if *revision != snapshot.revision {
+                        *revision = snapshot.revision;
+                        *since = now;
+                    }
+                    *since
+                }
+                None => {
+                    self.backup_pending
+                        .insert(key.clone(), (snapshot.revision, now));
+                    now
+                }
+            };
+            let last_write = self.backup_last_write.get(&key).copied();
+            let due = now.duration_since(since) >= Duration::from_millis(2_500)
+                || last_write
+                    .is_some_and(|last| now.duration_since(last) >= Duration::from_secs(30));
+            if !due {
+                continue;
+            }
+            let revision = snapshot.revision;
+            if service.request_write(key.clone(), snapshot) {
+                self.backup_written.insert(key.clone(), revision);
+                self.backup_pending.remove(&key);
+                self.backup_last_write.insert(key, now);
+            }
+        }
+    }
+
+    fn poll_backup_events(&mut self) {
+        let mut events = Vec::new();
+        if let Some(service) = &self.backup {
+            while let Some(event) = service.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                BackupEvent::Error(error) => {
+                    if !self.backup_error_logged {
+                        eprintln!("backup: {error}");
+                        self.backup_error_logged = true;
+                    }
+                }
+                BackupEvent::Recovered(backups) => self.recover_backups(backups),
+            }
+        }
+    }
+
+    fn recover_backups(&mut self, backups: Vec<RecoveredBackup>) {
+        if backups.is_empty() {
+            return;
+        }
+        let count = backups.len();
+        let conflicts = backups.iter().filter(|backup| backup.conflict).count();
+        for backup in backups {
+            let document = Document::from_recovered(
+                &backup.text,
+                backup.original_path,
+                backup.encoding,
+                backup.line_ending,
+                None,
+                backup.conflict,
+            );
+            let index = self.tabs.len();
+            self.add_document_tab(document);
+            let key = Self::backup_key(self.tabs[index].backup_id, &self.document);
+            self.backup_ids.insert(key, backup.id);
+        }
+        let body = if conflicts > 0 {
+            format!(
+                "已恢复 {count} 个未保存备份，其中 {conflicts} 个原文件已被外部修改。冲突内容不会被自动覆盖，请另存为。"
+            )
+        } else {
+            format!("已恢复 {count} 个未保存备份。")
+        };
+        self.show_notice(
+            "已恢复编辑内容",
+            &body,
+            if conflicts > 0 {
+                dialog::Tone::Warning
+            } else {
+                dialog::Tone::Info
+            },
+        );
+    }
+
+    fn delete_backup_for_key(&mut self, key: &str) {
+        if let Some(service) = &self.backup {
+            let _ = service.delete_key(key);
+            if let Some(id) = self.backup_ids.remove(key) {
+                let _ = service.delete_id(&id);
+            }
+        }
+        self.backup_pending.remove(key);
+        self.backup_written.remove(key);
+        self.backup_last_write.remove(key);
     }
 
     fn focus_editor(&self) {
@@ -1387,13 +2139,94 @@ impl App {
             .collect()
     }
 
+    fn filtered_encoding_commands(&self) -> Vec<EncodingCommand> {
+        let current = self.document.encoding();
+        let mut commands = Vec::with_capacity(ENCODINGS.len() * 3 + 4);
+        commands.extend(ENCODINGS.into_iter().map(EncodingCommand::Reopen));
+        commands.extend(ENCODINGS.into_iter().map(EncodingCommand::Convert));
+        commands.extend(ENCODINGS.into_iter().map(EncodingCommand::SaveAs));
+        if matches!(current, Encoding::Utf8 | Encoding::Utf8Bom) {
+            commands.push(EncodingCommand::ToggleBom);
+        }
+        commands.extend(
+            [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr]
+                .into_iter()
+                .map(EncodingCommand::LineEnding),
+        );
+        let query = self.command_query.to_lowercase();
+        if query.is_empty() {
+            return commands;
+        }
+        commands
+            .into_iter()
+            .filter(|command| command.label().to_lowercase().contains(&query))
+            .collect()
+    }
+
+    fn command_count(&self) -> usize {
+        match self.command_mode {
+            CommandMode::Actions => self.filtered_actions().len(),
+            CommandMode::Encoding => self.filtered_encoding_commands().len(),
+        }
+    }
+
+    fn command_items(&self) -> Vec<CommandItemView> {
+        match self.command_mode {
+            CommandMode::Actions => self
+                .filtered_actions()
+                .into_iter()
+                .map(|action| CommandItemView {
+                    label: action.label().to_string(),
+                    shortcut: self.settings.chord(action).to_string(),
+                })
+                .collect(),
+            CommandMode::Encoding => self
+                .filtered_encoding_commands()
+                .into_iter()
+                .map(|command| CommandItemView {
+                    label: command.label(),
+                    shortcut: match command {
+                        EncodingCommand::Reopen(encoding)
+                            if encoding == self.document.encoding() =>
+                        {
+                            "当前".to_string()
+                        }
+                        EncodingCommand::LineEnding(line_ending)
+                            if line_ending == self.document.line_ending() =>
+                        {
+                            "当前".to_string()
+                        }
+                        _ => String::new(),
+                    },
+                })
+                .collect(),
+        }
+    }
+
     fn open_command_palette(&mut self) {
+        self.stop_project_search();
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
         self.settings_open = false;
         self.shortcut_capture = None;
         self.command_open = true;
+        self.command_mode = CommandMode::Actions;
+        self.command_query.clear();
+        self.command_selected = 0;
+        self.blur_editor();
+        self.render();
+    }
+
+    fn open_encoding_palette(&mut self) {
+        self.stop_project_search();
+        self.model.find_open = false;
+        self.find_focus = false;
+        self.goto_mode = false;
+        self.settings_open = false;
+        self.shortcut_capture = None;
+        self.command_open = true;
+        self.command_mode = CommandMode::Encoding;
         self.command_query.clear();
         self.command_selected = 0;
         self.blur_editor();
@@ -1402,6 +2235,7 @@ impl App {
 
     fn close_command_palette(&mut self) {
         self.command_open = false;
+        self.command_mode = CommandMode::Actions;
         self.command_query.clear();
         self.command_selected = 0;
         self.focus_editor();
@@ -1409,6 +2243,7 @@ impl App {
     }
 
     fn open_settings(&mut self) {
+        self.stop_project_search();
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
@@ -1416,6 +2251,7 @@ impl App {
         self.command_query.clear();
         self.settings_open = true;
         self.settings_selected = 0;
+        self.settings_scroll = 0.0;
         self.shortcut_capture = None;
         self.blur_editor();
         self.render();
@@ -1436,7 +2272,37 @@ impl App {
         self.params.dark = self.settings.dark;
         self.model.dark = self.settings.dark;
         configure_window(self.hwnd, self.settings.dark);
+        self.persist_settings();
+        self.render();
+    }
+
+    fn persist_settings(&mut self) {
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.settings = self.settings.clone();
+            shared.epoch = shared.epoch.wrapping_add(1);
+        }
         let _ = self.settings.save();
+        broadcast_shared_change(self.hwnd);
+    }
+
+    fn apply_shared_change(&mut self) {
+        let (settings, recent) = {
+            let shared = self.shared.borrow();
+            (shared.settings.clone(), shared.recent.clone())
+        };
+        self.settings = settings;
+        self.recent = recent;
+        self.params.dark = self.settings.dark;
+        self.model.dark = self.settings.dark;
+        configure_window(self.hwnd, self.settings.dark);
+        self.font_size = self.settings.font_size;
+        let (line_height, advance) = render::editor_metrics(self.font_size);
+        self.line_height = line_height;
+        self.mono_advance = advance;
+        self.line_width = self.settings.line_width;
+        self.sidebar_width = settings::normalize_sidebar_width(self.settings.sidebar_width) as f32;
+        self.damage = Damage::Full;
         self.render();
     }
 
@@ -1444,6 +2310,37 @@ impl App {
         index
             .checked_sub(3)
             .and_then(|slot| Action::ALL.get(slot).copied())
+    }
+
+    fn settings_shortcut_viewport(&self) -> (f32, f32) {
+        let width = self.target_size.0 as f32 / self.scale.max(0.1);
+        let height = self.target_size.1 as f32 / self.scale.max(0.1);
+        let layout = self.renderer.settings_layout(width, height);
+        let viewport = (layout.update_top - 26.0 - layout.shortcut_top).max(0.0);
+        let lines = settings::ACTION_COUNT.div_ceil(2);
+        let content = lines as f32 * layout.shortcut_row_height;
+        (viewport, (content - viewport).max(0.0))
+    }
+
+    fn ensure_settings_selection_visible(&mut self) {
+        let Some(slot) = self.settings_selected.checked_sub(3) else {
+            return;
+        };
+        if self.settings_open {
+            let (viewport, max_scroll) = self.settings_shortcut_viewport();
+            if viewport <= 0.0 {
+                return;
+            }
+            let row_h = 28.0;
+            let top = (slot / 2) as f32 * row_h;
+            let bottom = top + row_h;
+            if top < self.settings_scroll {
+                self.settings_scroll = top;
+            } else if bottom > self.settings_scroll + viewport {
+                self.settings_scroll = bottom - viewport;
+            }
+            self.settings_scroll = self.settings_scroll.clamp(0.0, max_scroll);
+        }
     }
 
     fn adjust_settings(&mut self, direction: isize) {
@@ -1465,7 +2362,7 @@ impl App {
                 self.line_height = line_height;
                 self.mono_advance = advance;
                 self.max_content_px = 0.0;
-                let _ = self.settings.save();
+                self.persist_settings();
                 self.render();
             }
             2 => {
@@ -1477,7 +2374,7 @@ impl App {
                     (current as isize + direction).clamp(0, LINE_WIDTH_PRESETS.len() as isize - 1);
                 self.settings.line_width = LINE_WIDTH_PRESETS[next as usize];
                 self.line_width = self.settings.line_width;
-                let _ = self.settings.save();
+                self.persist_settings();
                 self.render();
             }
             _ => {}
@@ -1496,6 +2393,10 @@ impl App {
                 self.settings_open = false;
                 self.open_document();
             }
+            Action::OpenFolder => {
+                self.settings_open = false;
+                self.open_folder();
+            }
             Action::Save => {
                 self.settings_open = false;
                 self.save_document(false);
@@ -1504,9 +2405,21 @@ impl App {
                 self.settings_open = false;
                 self.save_document(true);
             }
+            Action::SaveAll => {
+                self.settings_open = false;
+                self.save_all_documents();
+            }
             Action::Find => {
                 self.settings_open = false;
                 self.open_find(false);
+            }
+            Action::FindInFiles => {
+                self.settings_open = false;
+                if self.project_search.is_some() {
+                    self.close_project_search();
+                } else {
+                    self.open_project_search(false);
+                }
             }
             Action::Replace => {
                 self.settings_open = false;
@@ -1529,6 +2442,128 @@ impl App {
                 self.settings_open = false;
                 self.close_tab(self.active_tab);
             }
+            Action::CloseAllTabs => {
+                self.settings_open = false;
+                self.close_tabs_except(None);
+            }
+            Action::CloseOtherTabs => {
+                self.settings_open = false;
+                self.close_tabs_except(Some(self.active_tab));
+            }
+            Action::ReopenClosedTab => {
+                self.settings_open = false;
+                self.reopen_closed_tab();
+            }
+            Action::ToggleWrap => {
+                self.settings_open = false;
+                self.toggle_wrap();
+            }
+            Action::ToggleFold => {
+                self.settings_open = false;
+                let line = self.document.cursor().line;
+                self.toggle_fold_at(line);
+            }
+            Action::CollapseAll => {
+                self.settings_open = false;
+                self.collapse_all_folds();
+            }
+            Action::ExpandAll => {
+                self.settings_open = false;
+                self.expand_all_folds();
+            }
+            Action::ToggleLineComment => {
+                let (line, _) = self.comment_tokens();
+                match line {
+                    Some(token) => {
+                        let changed = self.document.toggle_line_comments(&token);
+                        self.after_document_transform(changed);
+                    }
+                    None => self.show_notice(
+                        "无法切换行注释",
+                        "当前语言没有可用的行注释标记。",
+                        dialog::Tone::Info,
+                    ),
+                }
+            }
+            Action::ToggleBlockComment => {
+                let (_, block) = self.comment_tokens();
+                match block {
+                    Some((open, close)) => {
+                        let changed = self.document.toggle_block_comments(&open, &close);
+                        self.after_document_transform(changed);
+                    }
+                    None => self.show_notice(
+                        "无法切换块注释",
+                        "当前语言没有可用的块注释标记。",
+                        dialog::Tone::Info,
+                    ),
+                }
+            }
+            Action::CopyLine => self.copy_selected_lines(),
+            Action::DeleteLine => {
+                let changed = self.document.delete_selected_lines();
+                self.after_document_transform(changed);
+            }
+            Action::MoveLineUp => {
+                let changed = self.document.move_selected_lines(true);
+                self.after_document_transform(changed);
+            }
+            Action::MoveLineDown => {
+                let changed = self.document.move_selected_lines(false);
+                self.after_document_transform(changed);
+            }
+            Action::SortLinesAsc => {
+                let changed = self.document.sort_selected_lines(false);
+                self.after_document_transform(changed);
+            }
+            Action::SortLinesDesc => {
+                let changed = self.document.sort_selected_lines(true);
+                self.after_document_transform(changed);
+            }
+            Action::DeduplicateLines => {
+                let changed = self.document.deduplicate_selected_lines();
+                self.after_document_transform(changed);
+            }
+            Action::TrimTrailingWhitespace => {
+                let changed = self.document.trim_trailing_whitespace();
+                self.after_document_transform(changed);
+            }
+            Action::ToUpperCase => {
+                let changed = self.document.transform_selection_case(CaseMode::Upper);
+                self.after_document_transform(changed);
+            }
+            Action::ToLowerCase => {
+                let changed = self.document.transform_selection_case(CaseMode::Lower);
+                self.after_document_transform(changed);
+            }
+            Action::ToTitleCase => {
+                let changed = self.document.transform_selection_case(CaseMode::Title);
+                self.after_document_transform(changed);
+            }
+            Action::JoinLines => {
+                let changed = self.document.join_selected_lines();
+                self.after_document_transform(changed);
+            }
+            Action::SplitSelection => {
+                let changed = self.document.split_selection_into_lines();
+                self.after_document_transform(changed);
+            }
+            Action::CompleteWord => self.open_word_completion(),
+            Action::ToggleIndentMode => {
+                self.settings.use_spaces = !self.settings.use_spaces;
+                self.persist_settings();
+                self.show_notice(
+                    "缩进设置",
+                    if self.settings.use_spaces {
+                        "已切换为空格缩进。"
+                    } else {
+                        "已切换为 Tab 缩进。"
+                    },
+                    dialog::Tone::Info,
+                );
+            }
+            Action::IncreaseTabWidth => self.adjust_tab_width(1),
+            Action::DecreaseTabWidth => self.adjust_tab_width(-1),
             Action::ToggleTheme => {
                 self.settings_open = false;
                 self.toggle_theme();
@@ -1538,9 +2573,191 @@ impl App {
                 self.open_settings();
                 self.trigger_update_action();
             }
+            Action::NewWindow => {
+                self.settings_open = false;
+                if let Err(error) = self.open_new_window() {
+                    self.show_notice("新建窗口失败", &error, dialog::Tone::Danger);
+                }
+            }
+            Action::SplitRight => {
+                self.settings_open = false;
+                self.split_editor(render::SplitAxis::Columns);
+            }
+            Action::SplitDown => {
+                self.settings_open = false;
+                self.split_editor(render::SplitAxis::Rows);
+            }
+            Action::NextPane => {
+                self.settings_open = false;
+                let next = 1 - self.active_pane_index().min(1);
+                self.switch_active_pane(next);
+            }
+            Action::CloseSplit => {
+                self.settings_open = false;
+                self.close_split();
+            }
         }
-        if !self.settings_open && !self.command_open {
+        if !self.settings_open && !self.command_open && self.project_search.is_none() {
             self.focus_editor();
+        }
+    }
+
+    fn execute_encoding_command(&mut self, command: EncodingCommand) {
+        self.command_open = false;
+        self.command_mode = CommandMode::Actions;
+        self.command_query.clear();
+        self.command_selected = 0;
+        match command {
+            EncodingCommand::Reopen(encoding) => {
+                if self.document.is_dirty() {
+                    self.dialog = Some(dialog::Dialog::confirm(
+                        "重新打开文件",
+                        format!(
+                            "以 {} 重新读取“{}”会丢弃当前未保存的更改。",
+                            encoding.label(),
+                            self.document.display_name()
+                        ),
+                        dialog::Tone::Warning,
+                        "重新打开",
+                        dialog::Intent::Encoding(dialog::EncodingAction::Reopen(encoding)),
+                    ));
+                    self.dialog_hover = None;
+                    self.dialog_pressed = None;
+                    self.dialog_tab = None;
+                    self.damage = Damage::Full;
+                    self.render();
+                } else {
+                    self.perform_encoding_reopen(encoding);
+                }
+            }
+            EncodingCommand::Convert(encoding) => {
+                self.request_encoding_save(None, encoding, self.document.line_ending());
+            }
+            EncodingCommand::SaveAs(encoding) => {
+                if let Some(path) = pick_save_file(self.hwnd, self.document.path()) {
+                    self.request_encoding_save(Some(path), encoding, self.document.line_ending());
+                } else {
+                    self.focus_editor();
+                }
+            }
+            EncodingCommand::ToggleBom => {
+                let encoding = self
+                    .document
+                    .encoding()
+                    .with_bom(!self.document.encoding().has_bom());
+                self.request_encoding_save(None, encoding, self.document.line_ending());
+            }
+            EncodingCommand::LineEnding(line_ending) => {
+                self.request_encoding_save(None, self.document.encoding(), line_ending);
+            }
+        }
+    }
+
+    fn request_encoding_save(
+        &mut self,
+        path: Option<PathBuf>,
+        encoding: Encoding,
+        line_ending: LineEnding,
+    ) {
+        if self.document.is_read_only() {
+            self.show_notice(
+                "无法转换编码",
+                "大文件以只读模式打开，不能转换编码或换行符。",
+                dialog::Tone::Warning,
+            );
+            return;
+        }
+        let lossy = match self.document.conversion_loss(encoding, line_ending) {
+            Ok(loss) => loss,
+            Err(error) => {
+                self.show_notice("编码不可用", &error, dialog::Tone::Warning);
+                return;
+            }
+        };
+        if lossy > 0 {
+            self.dialog = Some(dialog::Dialog::confirm(
+                "转换会有损",
+                format!(
+                    "目标编码 {} 无法表示文档中的部分字符。继续会以替代字符写入，原字符将丢失。",
+                    encoding.label()
+                ),
+                dialog::Tone::Warning,
+                "仍然转换",
+                dialog::Intent::Encoding(dialog::EncodingAction::Save {
+                    path,
+                    encoding,
+                    line_ending,
+                    allow_lossy: true,
+                }),
+            ));
+            self.dialog_hover = None;
+            self.dialog_pressed = None;
+            self.dialog_tab = None;
+            self.damage = Damage::Full;
+            self.render();
+            return;
+        }
+        self.perform_encoding_save(path, encoding, line_ending, false);
+    }
+
+    fn perform_encoding_save(
+        &mut self,
+        path: Option<PathBuf>,
+        encoding: Encoding,
+        line_ending: LineEnding,
+        allow_lossy: bool,
+    ) {
+        let old_backup_key = Self::backup_key(self.tabs[self.active_tab].backup_id, &self.document);
+        let path = match path.or_else(|| self.document.path().map(Path::to_path_buf)) {
+            Some(path) => path,
+            None => {
+                let Some(path) = pick_save_file(self.hwnd, None) else {
+                    self.focus_editor();
+                    return;
+                };
+                path
+            }
+        };
+        let result = if self.document.path() == Some(path.as_path()) {
+            self.document
+                .convert_and_save(encoding, line_ending, allow_lossy)
+        } else {
+            self.document
+                .save_as_with(&path, encoding, line_ending, allow_lossy)
+        };
+        match result {
+            Ok(()) => {
+                self.record_recent(&path);
+                self.delete_backup_for_key(&old_backup_key);
+                let new_key =
+                    Self::backup_key(self.tabs[self.active_tab].backup_id, &self.document);
+                self.delete_backup_for_key(&new_key);
+                self.sync_tsf_from_document();
+                self.save_session();
+                self.damage = Damage::Full;
+                self.focus_editor();
+                self.render();
+            }
+            Err(error) => self.show_notice("保存失败", &error, dialog::Tone::Danger),
+        }
+    }
+
+    fn perform_encoding_reopen(&mut self, encoding: Encoding) {
+        match self.document.reopen_with_encoding(encoding) {
+            Ok(()) => {
+                self.model.top_line = 0;
+                self.model.scroll_x = 0.0;
+                self.max_content_px = 0.0;
+                self.follow_cursor_x = false;
+                self.reset_syntax();
+                self.reset_find_state();
+                self.composition_before = None;
+                self.rebind_tsf_for_document();
+                self.damage = Damage::Full;
+                self.focus_editor();
+                self.render();
+            }
+            Err(error) => self.show_notice("重新打开失败", &error, dialog::Tone::Danger),
         }
     }
 
@@ -1561,7 +2778,7 @@ impl App {
 
     fn toggle_auto_check_updates(&mut self) {
         self.settings.auto_check_updates = !self.settings.auto_check_updates;
-        let _ = self.settings.save();
+        self.persist_settings();
         self.render();
     }
 
@@ -1712,6 +2929,7 @@ impl App {
                 }
             }
         }
+        self.recenter_tsf_window(true);
         self.render();
         if let Some(prepared) = ready_to_prompt {
             self.confirm_and_launch_update(&prepared);
@@ -1869,7 +3087,8 @@ impl App {
             return;
         }
         let state = TextState::new(self.hwnd, "");
-        fill_tsf_window(&self.document, &mut state.borrow_mut(), false);
+        let wrap_width = self.tsf_wrap_width();
+        fill_tsf_window(&self.document, &mut state.borrow_mut(), false, wrap_width);
         self.last_tsf_revision = state.borrow().revision;
         self.model.active_text = self.document.cursor_line_text();
         self.state = Some(state);
@@ -1894,9 +3113,968 @@ impl App {
     }
 
     fn visible_rows(&self) -> usize {
+        let rect = self.active_editor_rect();
+        (((rect.bottom - rect.top) / self.line_height).ceil() as usize + 1).max(1)
+    }
+
+    fn wrap_enabled(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .and_then(|tab| tab.panes.get(tab.active_pane))
+            .is_some_and(|pane| pane.wrap)
+    }
+
+    fn active_pane_index(&self) -> usize {
+        self.tabs
+            .get(self.active_tab)
+            .map(|tab| tab.active_pane)
+            .unwrap_or(0)
+    }
+
+    fn split_axis(&self) -> Option<render::SplitAxis> {
+        self.tabs.get(self.active_tab).and_then(|tab| tab.split)
+    }
+
+    fn split_active(&self) -> bool {
+        self.split_axis().is_some()
+    }
+
+    fn editor_rects(&self) -> [render::EditorRect; 2] {
+        let width = self.target_size.0 as f32 / self.scale.max(0.1);
+        let height = self.target_size.1 as f32 / self.scale.max(0.1);
+        let sidebar = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let left = ACTIVITY_WIDTH + sidebar;
+        let top = TITLE_HEIGHT + TABBAR_HEIGHT;
+        let right = width;
+        let bottom = height - STATUS_HEIGHT;
+        match self.split_axis() {
+            Some(render::SplitAxis::Columns) => {
+                let middle = (left + right) / 2.0;
+                [
+                    render::EditorRect {
+                        left,
+                        top,
+                        right: middle,
+                        bottom,
+                    },
+                    render::EditorRect {
+                        left: middle,
+                        top,
+                        right,
+                        bottom,
+                    },
+                ]
+            }
+            Some(render::SplitAxis::Rows) => {
+                let middle = (top + bottom) / 2.0;
+                [
+                    render::EditorRect {
+                        left,
+                        top,
+                        right,
+                        bottom: middle,
+                    },
+                    render::EditorRect {
+                        left,
+                        top: middle,
+                        right,
+                        bottom,
+                    },
+                ]
+            }
+            None => [
+                render::EditorRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+                render::EditorRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            ],
+        }
+    }
+
+    fn active_editor_rect(&self) -> render::EditorRect {
+        self.editor_rects()[self.active_pane_index()]
+    }
+
+    fn pane_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.split_active() {
+            return Some(0);
+        }
+        self.editor_rects()
+            .iter()
+            .position(|rect| x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)
+    }
+
+    fn wrap_width_cells(&self) -> usize {
+        (self.editor_code_width() / self.mono_advance.max(1.0))
+            .floor()
+            .max(8.0) as usize
+    }
+
+    fn layout_width_cells(&self) -> usize {
+        if self.wrap_enabled() {
+            self.wrap_width_cells()
+        } else {
+            usize::MAX / 4
+        }
+    }
+
+    fn wants_layout_index(&self) -> bool {
+        self.wrap_enabled() || self.fold.any_collapsed()
+    }
+
+    fn layout_hidden(&self) -> Vec<bool> {
+        if self.fold.any_collapsed() {
+            self.fold.hidden_lines(self.document.line_count())
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn wrap_active(&self) -> bool {
+        self.wants_layout_index()
+            && self.wrap_index.as_ref().is_some_and(|index| {
+                index.width_cells == self.layout_width_cells()
+                    && index.revision == self.document.revision()
+                    && index.line_count() == self.document.line_count()
+            })
+    }
+
+    fn tsf_wrap_width(&self) -> Option<usize> {
+        self.wrap_active()
+            .then(|| self.wrap_index.as_ref().map(|index| index.width_cells))
+            .flatten()
+    }
+
+    fn indent_language_name(&self) -> String {
+        self.syntax_language
+            .map(|language| language.label().to_ascii_lowercase())
+            .or_else(|| {
+                self.udl_language
+                    .as_ref()
+                    .map(|language| language.name.clone())
+            })
+            .unwrap_or_else(|| "plain".to_string())
+    }
+
+    fn indent_width(&self) -> usize {
+        self.settings
+            .indent_width(&self.indent_language_name())
+            .max(1) as usize
+    }
+
+    fn comment_tokens(&self) -> (Option<String>, Option<(String, String)>) {
+        if let Some(udl) = &self.udl_language {
+            return (
+                udl.line_comment.clone(),
+                udl.block_comment_start
+                    .clone()
+                    .zip(udl.block_comment_end.clone()),
+            );
+        }
+        let Some(language) = self.syntax_language else {
+            return (None, None);
+        };
+        let line = line_comment_token(language).map(str::to_string);
+        let block = match language {
+            LanguageId::Css
+            | LanguageId::JavaScript
+            | LanguageId::TypeScript
+            | LanguageId::Tsx
+            | LanguageId::Java
+            | LanguageId::CSharp
+            | LanguageId::Go
+            | LanguageId::Php
+            | LanguageId::Sql
+            | LanguageId::Rust
+            | LanguageId::C
+            | LanguageId::Cpp => Some(("/*".to_string(), "*/".to_string())),
+            LanguageId::Html | LanguageId::Xml | LanguageId::Markdown => {
+                Some(("<!--".to_string(), "-->".to_string()))
+            }
+            _ => None,
+        };
+        (line, block)
+    }
+
+    fn after_document_transform(&mut self, changed: bool) {
+        if !changed {
+            return;
+        }
+        self.sync_tsf_from_document();
+        self.damage = Damage::Full;
+        self.follow_cursor_x = true;
+        self.render();
+    }
+
+    fn copy_selected_lines(&mut self) {
+        let text = self.document.selected_lines_text();
+        if let Err(error) = set_clipboard_text(self.hwnd, &text) {
+            self.show_notice("复制失败", &error, dialog::Tone::Warning);
+        }
+    }
+
+    fn open_word_completion(&mut self) {
+        let prefix = self.document.current_word_prefix();
+        let revision = self.document.revision();
+        let Some(index) = self
+            .word_index
+            .as_ref()
+            .filter(|index| index.revision == revision)
+        else {
+            self.schedule_word_index();
+            self.show_notice(
+                "词补全",
+                "当前文档词索引正在后台建立，请稍后再试。",
+                dialog::Tone::Info,
+            );
+            return;
+        };
+        let items = filter_completion_words(&index.words, &prefix);
+        if items.is_empty() {
+            self.show_notice(
+                "词补全",
+                if prefix.is_empty() {
+                    "当前文档没有可补全的词。"
+                } else {
+                    "没有匹配当前前缀的词。"
+                },
+                dialog::Tone::Info,
+            );
+            return;
+        }
+        self.completion_prefix = prefix;
+        self.completion_items = items;
+        self.completion_selected = 0;
+        self.completion_open = true;
+        self.update_completion_layout();
+        self.render();
+    }
+
+    fn schedule_word_index(&mut self) {
+        if self.document.is_read_only() || self.document.is_large() {
+            return;
+        }
+        let revision = self.document.revision();
+        if revision == self.completion_scheduled_revision
+            || self
+                .word_index
+                .as_ref()
+                .is_some_and(|index| index.revision == revision)
+        {
+            return;
+        }
+        if self.completion_service.is_none() {
+            self.completion_service = Some(CompletionService::new());
+        }
+        self.completion_scheduled_revision = revision;
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_WORD_INDEX, 900, None);
+        }
+    }
+
+    fn request_word_index(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_WORD_INDEX);
+        }
+        let Some((revision, snapshot)) = self.document.word_index_snapshot() else {
+            return;
+        };
+        let Some(service) = &self.completion_service else {
+            return;
+        };
+        self.completion_generation = self.completion_generation.wrapping_add(1);
+        self.completion_requested_revision = Some(revision);
+        self.completion_in_flight = service.request(self.completion_generation, revision, snapshot);
+        if self.completion_in_flight {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_WORD_POLL, 50, None);
+            }
+        }
+    }
+
+    fn poll_word_index(&mut self) {
+        let Some(service) = &self.completion_service else {
+            return;
+        };
+        let mut received = None;
+        while let Some(event) = service.try_recv() {
+            received = Some(event);
+        }
+        if let Some(event) = received {
+            if event.generation == self.completion_generation {
+                self.word_index = Some(event.index);
+                self.completion_in_flight = false;
+                self.completion_requested_revision = None;
+                if self.completion_open {
+                    self.refresh_word_completion();
+                }
+            }
+        }
+        if self.completion_in_flight {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_WORD_POLL, 50, None);
+            }
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_WORD_POLL);
+            }
+            if self
+                .word_index
+                .as_ref()
+                .is_none_or(|index| index.revision != self.document.revision())
+            {
+                self.schedule_word_index();
+            }
+        }
+    }
+
+    fn refresh_word_completion(&mut self) {
+        if !self.completion_open {
+            return;
+        }
+        let prefix = self.document.current_word_prefix();
+        let revision = self.document.revision();
+        let Some(index) = self
+            .word_index
+            .as_ref()
+            .filter(|index| index.revision == revision)
+        else {
+            self.completion_open = false;
+            self.completion_items.clear();
+            return;
+        };
+        let items = filter_completion_words(&index.words, &prefix);
+        if prefix.is_empty() || items.is_empty() {
+            self.completion_open = false;
+            self.completion_items.clear();
+            return;
+        }
+        self.completion_prefix = prefix;
+        self.completion_items = items;
+        self.completion_selected = self
+            .completion_selected
+            .min(self.completion_items.len().saturating_sub(1));
+        self.update_completion_layout();
+    }
+
+    fn close_word_completion(&mut self) {
+        self.completion_open = false;
+        self.completion_items.clear();
+        self.completion_prefix.clear();
+    }
+
+    fn accept_word_completion(&mut self) {
+        let Some(item) = self.completion_items.get(self.completion_selected).cloned() else {
+            self.close_word_completion();
+            return;
+        };
+        let before_lines = self.document.line_count();
+        let before_top = self.model.top_line;
+        let before_dirty = self.document.is_dirty();
+        let before_bracket = self.model.bracket_match;
+        if let Some(change) = self.document.replace_current_word_prefix(&item) {
+            self.sync_tsf_edit(change);
+            self.notify_tsf_change(change);
+            self.follow_cursor_x = true;
+            self.close_word_completion();
+            self.render_edit(
+                before_lines,
+                before_top,
+                before_dirty,
+                before_bracket,
+                self.document.cursor().line,
+            );
+        } else {
+            self.close_word_completion();
+        }
+    }
+
+    fn update_completion_layout(&mut self) {
+        if !self.completion_open {
+            return;
+        }
+        let width = self.target_size.0 as f32 / self.scale.max(0.1);
+        let height = self.target_size.1 as f32 / self.scale.max(0.1);
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let code_left = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
+        let cursor = self.document.cursor();
+        let text = self.document.cursor_line_text();
+        let prefix_chars = self.completion_prefix.chars().count();
+        let start_column = cursor.column.saturating_sub(prefix_chars);
+        let cursor_px = text
+            .chars()
+            .take(start_column)
+            .map(tsf::char_width_units)
+            .sum::<f32>()
+            * self.mono_advance;
+        let row = self.wrap_cursor_row().saturating_sub(self.model.top_line);
         let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
-        let status_top = self.target_size.1 as f32 / self.scale - STATUS_HEIGHT;
-        (((status_top - editor_top) / self.line_height).ceil() as usize + 1).max(1)
+        let status_top = height - STATUS_HEIGHT;
+        let popup_width = 260.0f32.min((width - 24.0).max(120.0));
+        let row_height = 22.0;
+        let popup_height = (self.completion_items.len().min(8) as f32 * row_height + 8.0)
+            .min((status_top - editor_top - 8.0).max(row_height));
+        let x = (code_left + cursor_px - self.model.scroll_x)
+            .clamp(8.0, (width - popup_width - 8.0).max(8.0));
+        let below = editor_top + (row + 1) as f32 * self.line_height;
+        let y = if below + popup_height <= status_top {
+            below
+        } else {
+            (editor_top + row as f32 * self.line_height - popup_height).max(editor_top)
+        };
+        self.completion_rect = (x, y, popup_width, popup_height);
+    }
+
+    fn adjust_tab_width(&mut self, delta: i32) {
+        let language = self.indent_language_name();
+        let current = self.settings.indent_width(&language) as i32;
+        self.settings
+            .set_indent_width(&language, (current + delta).clamp(1, 16) as u32);
+        self.persist_settings();
+        self.ensure_layout_width();
+    }
+
+    fn ensure_layout_width(&mut self) {
+        if self.wrap_enabled() {
+            let width = self.wrap_width_cells();
+            if width != self.wrap_width_cells {
+                self.wrap_width_cells = width;
+                self.request_wrap_rebuild();
+            }
+        }
+    }
+
+    fn toggle_wrap(&mut self) {
+        if self.document.is_read_only() {
+            self.show_notice(
+                "无法开启软换行",
+                "超过 50 MB 的只读文档暂不支持软换行。",
+                dialog::Tone::Warning,
+            );
+            return;
+        }
+        let tab = self.active_tab;
+        let pane = self.tabs[tab].active_pane.min(1);
+        let enabled = !self.tabs[tab].panes[pane].wrap;
+        self.tabs[tab].panes[pane].wrap = enabled;
+        self.damage = Damage::Full;
+        if enabled {
+            self.wrap_width_cells = self.wrap_width_cells();
+            self.model.top_line = self.document.cursor().line;
+            self.wrap_anchor_line = self.document.cursor().line;
+            self.request_wrap_rebuild();
+        } else {
+            if let Some(index) = &self.wrap_index {
+                self.model.top_line = index
+                    .line_for_row(self.model.top_line)
+                    .min(self.document.line_count().saturating_sub(1));
+            }
+            self.model.scroll_x = 0.0;
+            if self.fold.any_collapsed() {
+                self.wrap_width_cells = self.layout_width_cells();
+                self.request_wrap_rebuild();
+            } else {
+                self.wrap_index = None;
+                self.wrap_pending = false;
+                if let Some(service) = &self.wrap_service {
+                    service.cancel(self.wrap_generation);
+                }
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_WRAP);
+                }
+            }
+        }
+        self.recenter_tsf_window(true);
+        self.render();
+    }
+
+    fn request_wrap_rebuild(&mut self) {
+        if !self.wants_layout_index() {
+            self.wrap_pending = false;
+            return;
+        }
+        let Some(snapshot) = self.document.wrap_snapshot() else {
+            self.wrap_pending = false;
+            return;
+        };
+        self.wrap_generation = self.wrap_generation.wrapping_add(1);
+        let revision = self.document.revision();
+        let width = self.layout_width_cells();
+        self.wrap_width_cells = width;
+        self.wrap_requested_width = width;
+        self.wrap_requested_revision = revision;
+        self.wrap_pending = true;
+        self.wrap_anchor_line = self
+            .wrap_index
+            .as_ref()
+            .map(|index| index.line_for_row(self.model.top_line))
+            .unwrap_or(self.model.top_line)
+            .min(self.document.line_count().saturating_sub(1));
+        let hidden = self.layout_hidden();
+        let service = self.wrap_service.get_or_insert_with(WrapService::new);
+        service.request(WrapRequest {
+            generation: self.wrap_generation,
+            revision,
+            width_cells: width,
+            snapshot,
+            hidden,
+        });
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_WRAP, 80, None);
+        }
+    }
+
+    fn poll_wrap(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(response) = self.wrap_service.as_ref().and_then(WrapService::try_recv) {
+            if response.generation != self.wrap_generation {
+                continue;
+            }
+            if response.width_cells != self.wrap_width_cells
+                || response.revision != self.document.revision()
+            {
+                continue;
+            }
+            self.wrap_index = Some(response.index);
+            self.wrap_pending = false;
+            self.model.top_line = self
+                .wrap_index
+                .as_ref()
+                .map(|index| index.row_for_line(self.wrap_anchor_line))
+                .unwrap_or(self.wrap_anchor_line);
+            self.damage = Damage::Full;
+            changed = true;
+        }
+        if changed {
+            self.recenter_tsf_window(true);
+            self.render();
+        }
+        changed
+    }
+
+    fn sync_wrap_index(&mut self) {
+        self.sync_inactive_pane_wrap_indexes();
+        if !self.wants_layout_index() {
+            self.wrap_index = None;
+            self.wrap_pending = false;
+            return;
+        }
+        let width = self.layout_width_cells();
+        if self.wrap_index.is_none() {
+            if !self.wrap_pending {
+                self.request_wrap_rebuild();
+            }
+            return;
+        }
+        let revision = self.document.revision();
+        let hidden_serial_changed = self.fold.serial != self.fold_layout_serial;
+        let Some(index) = self.wrap_index.as_ref() else {
+            return;
+        };
+        if index.width_cells != width {
+            if !self.wrap_pending {
+                self.model.top_line = index.line_for_row(self.model.top_line);
+                self.wrap_anchor_line = self.model.top_line;
+                self.request_wrap_rebuild();
+            }
+            return;
+        }
+        if index.revision == revision {
+            if hidden_serial_changed {
+                let hidden = self.layout_hidden();
+                if let Some(index) = self.wrap_index.as_mut() {
+                    index.set_hidden(&hidden);
+                }
+                self.fold_layout_serial = self.fold.serial;
+            }
+            return;
+        }
+        if self.wrap_pending {
+            return;
+        }
+        let Some(change) = self.document.last_change() else {
+            self.wrap_index = None;
+            self.request_wrap_rebuild();
+            return;
+        };
+        if index.revision.wrapping_add(1) != revision {
+            self.wrap_index = None;
+            self.request_wrap_rebuild();
+            return;
+        }
+        let start_line = self
+            .document
+            .position_for_char_offset(change.start)
+            .map(|position| position.line)
+            .unwrap_or(0);
+        let end_line = self
+            .document
+            .position_for_char_offset(change.new_end)
+            .map(|position| position.line)
+            .unwrap_or(start_line);
+        let Some(snapshot) = self.document.wrap_snapshot() else {
+            self.wrap_index = None;
+            return;
+        };
+        let line_count = self.document.line_count();
+        let hidden = self.layout_hidden();
+        let old_top_line = index.line_for_row(self.model.top_line);
+        let Some(index) = self.wrap_index.as_mut() else {
+            return;
+        };
+        if !index.apply_change(
+            &snapshot,
+            revision,
+            width,
+            wrap::WrapEdit {
+                start_line,
+                new_end_line: end_line,
+                new_line_count: line_count,
+            },
+            &hidden,
+        ) {
+            self.wrap_index = None;
+            self.request_wrap_rebuild();
+        } else {
+            self.fold_layout_serial = self.fold.serial;
+            self.model.top_line = self
+                .wrap_index
+                .as_ref()
+                .map(|index| index.row_for_line(old_top_line))
+                .unwrap_or(old_top_line);
+        }
+    }
+
+    fn sync_inactive_pane_wrap_indexes(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.split.is_none() {
+            return;
+        }
+        let active = tab.active_pane.min(1);
+        let revision = self.document.revision();
+        let line_count = self.document.line_count();
+        let fold_changed = self.fold.serial != self.fold_layout_serial;
+        let incremental = line_count <= 16_384 && !self.fold.any_collapsed();
+        let change = self.document.last_change();
+        let snapshot = self.document.wrap_snapshot();
+        let rects = self.editor_rects();
+        for index in 0..2 {
+            if index == active {
+                continue;
+            }
+            let rect = rects[index];
+            let width = (((rect.right - rect.left - GUTTER_WIDTH - 24.0)
+                / self.mono_advance.max(1.0))
+            .floor()
+            .max(8.0)) as usize;
+            let pane = &mut self.tabs[self.active_tab].panes[index];
+            let Some(wrap) = pane.wrap_index.as_mut() else {
+                continue;
+            };
+            if !pane.wrap || wrap.width_cells != width || wrap.line_count() != line_count {
+                pane.wrap_index = None;
+                continue;
+            }
+            if wrap.revision == revision {
+                if fold_changed {
+                    pane.wrap_index = None;
+                }
+                continue;
+            }
+            if !incremental {
+                pane.wrap_index = None;
+                continue;
+            }
+            let Some(change) = change else {
+                pane.wrap_index = None;
+                continue;
+            };
+            let Some(snapshot) = snapshot.as_ref() else {
+                pane.wrap_index = None;
+                continue;
+            };
+            if wrap.revision.wrapping_add(1) != revision {
+                pane.wrap_index = None;
+                continue;
+            }
+            let start_line = self
+                .document
+                .position_for_char_offset(change.start)
+                .map(|position| position.line)
+                .unwrap_or(0);
+            let end_line = self
+                .document
+                .position_for_char_offset(change.new_end)
+                .map(|position| position.line)
+                .unwrap_or(start_line);
+            let hidden_lines = Vec::new();
+            if !wrap.apply_change(
+                snapshot,
+                revision,
+                width,
+                wrap::WrapEdit {
+                    start_line,
+                    new_end_line: end_line,
+                    new_line_count: line_count,
+                },
+                &hidden_lines,
+            ) {
+                pane.wrap_index = None;
+            }
+        }
+    }
+
+    fn fold_language(&self) -> Option<LanguageId> {
+        if self.document.byte_len() > FOLD_TEXT_LIMIT_BYTES {
+            return None;
+        }
+        self.document.path().and_then(nib_syntax::detect)
+    }
+
+    fn schedule_fold_parse(&mut self) {
+        if self.first_frame_instant.is_none() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_FOLD, 400, None);
+            }
+            return;
+        }
+        if self.fold.pending {
+            return;
+        }
+        let Some(language) = self.fold_language() else {
+            return;
+        };
+        let revision = self.document.revision();
+        if self.fold_language == Some(language) && self.fold.is_current(revision) {
+            return;
+        }
+        if self.last_input.elapsed() < Duration::from_millis(SYNTAX_IDLE_MS) {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_FOLD, 220, None);
+            }
+            return;
+        }
+        self.request_fold_parse(language);
+    }
+
+    fn request_fold_parse(&mut self, language: LanguageId) {
+        if self.fold.pending {
+            return;
+        }
+        if self.document.byte_len() > FOLD_TEXT_LIMIT_BYTES {
+            return;
+        }
+        let revision = self.document.revision();
+        self.fold.generation = self.fold.generation.wrapping_add(1);
+        let generation = self.fold.generation;
+        self.fold.pending = true;
+        self.fold_language = Some(language);
+        self.fold_requested_revision = revision;
+        let text = Arc::<str>::from(self.document.text());
+        let service = self.fold_service.get_or_insert_with(FoldService::new);
+        if !service.request(FoldRequest {
+            generation,
+            revision,
+            language,
+            text,
+        }) {
+            self.fold.pending = false;
+            return;
+        }
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_FOLD, 80, None);
+        }
+    }
+
+    fn poll_fold(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(response) = self.fold_service.as_ref().and_then(FoldService::try_recv) {
+            if response.generation != self.fold.generation
+                || response.revision != self.document.revision()
+            {
+                self.fold.pending = false;
+                continue;
+            }
+            self.fold_parse_ms = response.parse_ms;
+            let line_count = self.document.line_count();
+            let logical_top = self
+                .wrap_index
+                .as_ref()
+                .map(|index| index.line_for_row(self.model.top_line))
+                .unwrap_or(self.model.top_line);
+            self.fold.apply(response, line_count);
+            self.fold_layout_serial = u64::MAX;
+            self.sync_fold_layout();
+            self.model.top_line = self
+                .wrap_index
+                .as_ref()
+                .map(|index| index.row_for_line(logical_top))
+                .unwrap_or(logical_top);
+            self.damage = Damage::Full;
+            changed = true;
+        }
+        if changed {
+            self.render();
+        }
+        changed
+    }
+
+    fn sync_fold_layout(&mut self) {
+        let revision = self.document.revision();
+        let width = self.layout_width_cells();
+        let hidden = self.layout_hidden();
+        if let Some(index) = self.wrap_index.as_mut() {
+            if index.revision == revision && index.width_cells == width {
+                index.set_hidden(&hidden);
+                self.fold_layout_serial = self.fold.serial;
+                return;
+            }
+        }
+        if self.wants_layout_index() {
+            self.request_wrap_rebuild();
+        }
+    }
+
+    fn toggle_fold_at(&mut self, line: usize) -> bool {
+        if !self.fold.is_current(self.document.revision()) {
+            if let Some(language) = self.fold_language() {
+                self.request_fold_parse(language);
+            }
+            return false;
+        }
+        let logical_top = self
+            .wrap_index
+            .as_ref()
+            .map(|index| index.line_for_row(self.model.top_line))
+            .unwrap_or(self.model.top_line);
+        if !self.fold.toggle(line) {
+            return false;
+        }
+        self.sync_fold_layout();
+        self.model.top_line = self
+            .wrap_index
+            .as_ref()
+            .map(|index| index.row_for_line(logical_top))
+            .unwrap_or(logical_top);
+        self.damage = Damage::Full;
+        self.recenter_tsf_window(true);
+        self.render();
+        true
+    }
+
+    fn expand_fold_for_line(&mut self, line: usize) {
+        if !self.fold.auto_expand(line) {
+            return;
+        }
+        self.sync_fold_layout();
+        self.damage = Damage::Full;
+    }
+
+    fn collapse_all_folds(&mut self) {
+        if !self.fold.is_current(self.document.revision()) {
+            if let Some(language) = self.fold_language() {
+                self.request_fold_parse(language);
+            }
+            self.show_notice(
+                "代码折叠",
+                "折叠范围仍在后台解析，请稍后重试。",
+                dialog::Tone::Info,
+            );
+            return;
+        }
+        if self.fold.collapse_all() {
+            self.sync_fold_layout();
+            self.damage = Damage::Full;
+            self.recenter_tsf_window(true);
+            self.render();
+        }
+    }
+
+    fn expand_all_folds(&mut self) {
+        if self.fold.expand_all() {
+            self.sync_fold_layout();
+            self.damage = Damage::Full;
+            self.recenter_tsf_window(true);
+            self.render();
+        }
+    }
+
+    fn wrap_cursor_row(&self) -> usize {
+        let Some(index) = self.wrap_index.as_ref() else {
+            return self.document.cursor().line;
+        };
+        let cursor = self.document.cursor();
+        let row = index.row_for_line(cursor.line);
+        let text = self.document.line_text(cursor.line);
+        let segments = wrap::segments_for_line(&text, index.width_cells);
+        let (segment, _) = wrap::segment_index_for_column(&segments, cursor.column);
+        row + segment
+    }
+
+    fn move_wrap_vertical(&mut self, delta: isize, extend: bool) {
+        let Some(index) = self.wrap_index.as_ref() else {
+            self.document.move_all(
+                if delta < 0 {
+                    MoveDirection::Up
+                } else {
+                    MoveDirection::Down
+                },
+                extend,
+            );
+            return;
+        };
+        let cursor = self.document.cursor();
+        let current_row = self.wrap_cursor_row();
+        let target_row = if delta < 0 {
+            current_row.saturating_sub(delta.unsigned_abs())
+        } else {
+            (current_row + delta as usize).min(index.total_rows().saturating_sub(1))
+        };
+        if target_row == current_row {
+            return;
+        }
+        let line = index.line_for_row(target_row);
+        let line_row = index.row_for_line(line);
+        let text = self.document.line_text(line);
+        let segments = wrap::segments_for_line(&text, index.width_cells);
+        let segment_index = (target_row - line_row).min(segments.len().saturating_sub(1));
+        let segment = segments[segment_index];
+        let current_text = self.document.line_text(cursor.line);
+        let current_segments = wrap::segments_for_line(&current_text, index.width_cells);
+        let (current_segment, _) = wrap::segment_index_for_column(&current_segments, cursor.column);
+        let current_start = current_segments[current_segment].start;
+        let x: usize = current_text
+            .chars()
+            .skip(current_start)
+            .take(cursor.column.saturating_sub(current_start))
+            .map(wrap::char_cells)
+            .sum();
+        let segment_text: String = text
+            .chars()
+            .skip(segment.start)
+            .take(segment.end.saturating_sub(segment.start))
+            .collect();
+        let column = segment.start + wrap::column_for_visual_x(&segment_text, x);
+        self.document
+            .set_cursor(nib_core::Position::new(line, column), extend);
     }
 
     fn tab_document(&self, index: usize) -> Option<&Document> {
@@ -1908,9 +4086,14 @@ impl App {
     }
 
     fn tab_title(&self, index: usize) -> String {
-        self.tab_document(index)
-            .map(Document::display_name)
-            .unwrap_or_else(|| "未命名".to_string())
+        let Some(document) = self.tab_document(index) else {
+            return "未命名".to_string();
+        };
+        let mut title = document.display_name();
+        if document.has_recovery_conflict() {
+            title.push_str(" [冲突]");
+        }
+        title
     }
 
     fn tab_path(&self, index: usize) -> Option<PathBuf> {
@@ -1929,44 +4112,182 @@ impl App {
         if index >= self.tabs.len() || index == self.active_tab {
             return;
         }
-        self.tabs[self.active_tab].top_line = self.model.top_line;
-        self.tabs[self.active_tab].scroll_x = self.model.scroll_x;
-        self.tabs[self.active_tab].max_content_px = self.max_content_px;
+        self.save_active_pane();
+        self.tabs[self.active_tab].fold = std::mem::take(&mut self.fold);
         let Some(target) = self.tabs[index].document.take() else {
             return;
         };
         let previous = std::mem::replace(&mut self.document, target);
         self.tabs[self.active_tab].document = Some(previous);
         self.active_tab = index;
-        self.reset_syntax();
-        self.model.top_line = self.tabs[index].top_line;
-        self.model.scroll_x = self.tabs[index].scroll_x;
-        self.max_content_px = self.tabs[index].max_content_px;
+        self.fold = std::mem::take(&mut self.tabs[index].fold);
+        self.restore_active_pane();
+        self.reset_document_caches(true, true);
         self.follow_cursor_x = false;
-        self.model.find_open = false;
-        self.find_focus = false;
-        self.goto_mode = false;
-        self.reset_find_state();
+        if self.wrap_enabled() || self.fold.any_collapsed() {
+            self.wrap_width_cells = self.layout_width_cells();
+            if !self.wrap_index.as_ref().is_some_and(|wrap| {
+                wrap.revision == self.document.revision()
+                    && wrap.width_cells == self.wrap_width_cells
+            }) {
+                self.wrap_index = None;
+                self.model.top_line = self.document.cursor().line;
+                self.request_wrap_rebuild();
+            }
+        }
         self.composition_before = None;
         self.rebind_tsf_for_document();
         self.check_external_change();
         self.refresh_tree();
+        self.ensure_active_tab_visible();
         self.save_session();
         self.render();
     }
 
+    fn save_active_pane(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let pane_index = tab.active_pane.min(1);
+        let view = self.document.view_snapshot();
+        let top_line = self.model.top_line;
+        let scroll_x = self.model.scroll_x;
+        let max_content_px = self.max_content_px;
+        let wrap_index = self.wrap_index.take();
+        let pane = &mut tab.panes[pane_index];
+        pane.top_line = top_line;
+        pane.scroll_x = scroll_x;
+        pane.max_content_px = max_content_px;
+        pane.wrap_index = wrap_index;
+        pane.view = view;
+    }
+
+    fn restore_active_pane(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let pane_index = tab.active_pane.min(1);
+        let pane = &mut tab.panes[pane_index];
+        self.model.top_line = pane.top_line;
+        self.model.scroll_x = pane.scroll_x;
+        self.max_content_px = pane.max_content_px;
+        self.wrap_index = pane.wrap_index.take();
+        self.document.restore_view(&pane.view);
+    }
+
+    fn switch_active_pane(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.split.is_none() || index > 1 || tab.active_pane == index {
+            return;
+        }
+        self.save_active_pane();
+        self.tabs[self.active_tab].active_pane = index;
+        self.wrap_pending = false;
+        self.restore_active_pane();
+        self.recenter_tsf_window(true);
+        self.render();
+    }
+
+    fn split_editor(&mut self, axis: render::SplitAxis) {
+        if self.document.is_read_only() {
+            self.show_notice(
+                "无法分屏",
+                "当前只读大文件暂不支持分屏编辑。",
+                dialog::Tone::Warning,
+            );
+            return;
+        }
+        self.save_active_pane();
+        let top_line = self.model.top_line;
+        let scroll_x = self.model.scroll_x;
+        let max_content_px = self.max_content_px;
+        let view = self.document.view_snapshot();
+        let tab_index = self.active_tab;
+        let active_pane = self.tabs[tab_index].active_pane.min(1);
+        let wrap_index = if self.tabs[tab_index].panes[active_pane].wrap {
+            self.tabs[tab_index].panes[active_pane].wrap_index.clone()
+        } else {
+            None
+        };
+        let tab = &mut self.tabs[tab_index];
+        if tab.split.is_some() {
+            tab.split = Some(axis);
+        } else {
+            let wrap = tab.panes[tab.active_pane].wrap;
+            tab.panes[1] = PaneState {
+                top_line,
+                scroll_x,
+                max_content_px,
+                wrap,
+                wrap_index,
+                view,
+            };
+            tab.split = Some(axis);
+            tab.active_pane = 1;
+        }
+        self.wrap_pending = false;
+        self.restore_active_pane();
+        self.recenter_tsf_window(true);
+        self.damage = Damage::Full;
+        self.render();
+    }
+
+    fn close_split(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if tab.split.is_none() {
+            return;
+        }
+        let active = tab.active_pane.min(1);
+        self.save_active_pane();
+        let top_line = self.model.top_line;
+        let scroll_x = self.model.scroll_x;
+        let max_content_px = self.max_content_px;
+        let view = self.document.view_snapshot();
+        self.wrap_index.take();
+        let tab = &mut self.tabs[self.active_tab];
+        if active == 1 {
+            let saved = PaneState {
+                top_line,
+                scroll_x,
+                max_content_px,
+                wrap: tab.panes[1].wrap,
+                wrap_index: tab.panes[1].wrap_index.take(),
+                view,
+            };
+            tab.panes[0] = saved;
+        }
+        tab.active_pane = 0;
+        tab.split = None;
+        self.restore_active_pane();
+        self.recenter_tsf_window(true);
+        self.damage = Damage::Full;
+        self.render();
+    }
+
     fn add_document_tab(&mut self, document: Document) {
-        self.tabs[self.active_tab].top_line = self.model.top_line;
-        self.tabs[self.active_tab].scroll_x = self.model.scroll_x;
-        self.tabs[self.active_tab].max_content_px = self.max_content_px;
+        self.save_active_pane();
         let external_ack = document.disk_stamp();
+        let backup_id = self.next_backup_id;
+        self.next_backup_id = self.next_backup_id.wrapping_add(1);
         self.tabs.push(TabSlot {
+            backup_id,
+            panes: [
+                PaneState {
+                    view: document.view_snapshot(),
+                    ..PaneState::default()
+                },
+                PaneState::default(),
+            ],
+            active_pane: 0,
+            split: None,
             document: Some(document),
-            top_line: 0,
-            scroll_x: 0.0,
-            max_content_px: 0.0,
             external_ack,
             external_missing_ack: false,
+            fold: fold::FoldState::default(),
         });
         self.activate_tab(self.tabs.len() - 1);
     }
@@ -2022,8 +4343,10 @@ impl App {
         }
         match Document::open(&path) {
             Ok(document) => {
-                if let Some(parent) = path.parent() {
-                    self.set_tree_root(parent.to_path_buf());
+                if self.workspace.is_none() {
+                    if let Some(parent) = path.parent() {
+                        self.set_tree_root(parent.to_path_buf());
+                    }
                 }
                 self.record_recent(&path);
                 self.add_document_tab(document);
@@ -2042,6 +4365,12 @@ impl App {
 
     fn record_recent(&mut self, path: &Path) {
         record_recent(&mut self.recent, path);
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.recent = self.recent.clone();
+            shared.epoch = shared.epoch.wrapping_add(1);
+        }
+        broadcast_shared_change(self.hwnd);
         self.save_session();
     }
 
@@ -2060,7 +4389,7 @@ impl App {
     }
 
     fn save_session(&self) {
-        if !self.session_enabled {
+        if !self.session_enabled || !self.session_owner {
             return;
         }
         let (files, active) = self.session_files();
@@ -2068,6 +4397,7 @@ impl App {
             files,
             recent: self.recent.clone(),
             active,
+            workspace: self.workspace.clone(),
         };
         if let Err(error) = session.save() {
             eprintln!("save session: {error}");
@@ -2107,13 +4437,16 @@ impl App {
     fn finish_dialog_flow(&mut self, next: dialog::UnsavedNext) {
         match next {
             dialog::UnsavedNext::CloseTab(index) => self.close_tab_now(index),
+            dialog::UnsavedNext::CloseBatch { keep } => self.finish_close_batch(keep),
             dialog::UnsavedNext::CloseWindow => {
+                self.delete_all_backups();
                 self.save_session();
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
                 }
             }
             dialog::UnsavedNext::InstallUpdate(prepared) => {
+                self.delete_all_backups();
                 self.save_session();
                 let _ = self.settings.save();
                 match updater::launch_prepared_update(&prepared) {
@@ -2125,6 +4458,15 @@ impl App {
                         self.show_notice("更新失败", &error, dialog::Tone::Danger);
                     }
                 }
+            }
+        }
+    }
+
+    fn delete_all_backups(&mut self) {
+        for index in 0..self.tabs.len() {
+            if let Some(document) = self.tab_document(index) {
+                let key = Self::backup_key(self.tabs[index].backup_id, document);
+                self.delete_backup_for_key(&key);
             }
         }
     }
@@ -2157,13 +4499,11 @@ impl App {
                 if response == dialog::Response::Accept && index == self.active_tab {
                     match self.document.reload_from_disk() {
                         Ok(()) => {
+                            self.reset_document_caches(false, false);
                             self.model.top_line = 0;
                             self.model.scroll_x = 0.0;
                             self.max_content_px = 0.0;
                             self.follow_cursor_x = false;
-                            self.model.find_open = false;
-                            self.find_focus = false;
-                            self.goto_mode = false;
                             self.rebind_tsf_for_document();
                         }
                         Err(error) => {
@@ -2177,6 +4517,31 @@ impl App {
             dialog::Intent::InstallUpdate(prepared) => {
                 if response == dialog::Response::Accept {
                     self.open_unsaved_dialog(dialog::UnsavedNext::InstallUpdate(prepared), 0);
+                } else {
+                    self.render();
+                }
+            }
+            dialog::Intent::Encoding(action) => {
+                if response == dialog::Response::Accept {
+                    match action {
+                        dialog::EncodingAction::Reopen(encoding) => {
+                            self.perform_encoding_reopen(encoding)
+                        }
+                        dialog::EncodingAction::Save {
+                            path,
+                            encoding,
+                            line_ending,
+                            allow_lossy,
+                        } => self.perform_encoding_save(path, encoding, line_ending, allow_lossy),
+                    }
+                } else {
+                    self.focus_editor();
+                    self.render();
+                }
+            }
+            dialog::Intent::ReplaceInFiles { generation } => {
+                if response == dialog::Response::Accept {
+                    self.confirm_project_replace(generation);
                 } else {
                     self.render();
                 }
@@ -2199,6 +4564,24 @@ impl App {
                         }
                         match &next {
                             dialog::UnsavedNext::CloseTab(index) => self.close_tab_now(*index),
+                            dialog::UnsavedNext::CloseBatch { keep } => {
+                                if let Some(index) = tab {
+                                    self.close_tab_now(index);
+                                    let keep =
+                                        keep.map(
+                                            |target| {
+                                                if index < target {
+                                                    target - 1
+                                                } else {
+                                                    target
+                                                }
+                                            },
+                                        );
+                                    self.close_tabs_except(keep);
+                                } else {
+                                    self.finish_close_batch(*keep);
+                                }
+                            }
                             _ => self.open_unsaved_dialog(next, resume),
                         }
                     }
@@ -2278,28 +4661,36 @@ impl App {
         if index >= self.tabs.len() {
             return;
         }
+        if let Some(path) = self.tab_path(index) {
+            remember_closed_tab(&mut self.closed_tabs, path);
+        }
+        if let Some(document) = self.tab_document(index) {
+            let key = Self::backup_key(self.tabs[index].backup_id, document);
+            self.delete_backup_for_key(&key);
+        }
         if self.tabs.len() == 1 {
             self.document = Document::new();
+            let backup_id = self.next_backup_id;
+            self.next_backup_id = self.next_backup_id.wrapping_add(1);
             self.tabs[0] = TabSlot {
                 document: None,
-                top_line: 0,
-                scroll_x: 0.0,
-                max_content_px: 0.0,
+                backup_id,
+                panes: [PaneState::default(), PaneState::default()],
+                active_pane: 0,
+                split: None,
                 external_ack: None,
                 external_missing_ack: false,
+                fold: fold::FoldState::default(),
             };
             self.active_tab = 0;
-            self.reset_syntax();
+            self.reset_document_caches(false, false);
             self.model.top_line = 0;
             self.model.scroll_x = 0.0;
             self.max_content_px = 0.0;
             self.follow_cursor_x = false;
-            self.model.find_open = false;
-            self.find_focus = false;
-            self.goto_mode = false;
-            self.reset_find_state();
             self.composition_before = None;
             self.rebind_tsf_for_document();
+            self.tab_scroll = 0.0;
             self.save_session();
             self.render();
             return;
@@ -2312,15 +4703,10 @@ impl App {
             };
             self.document = document;
             self.active_tab = next;
-            self.reset_syntax();
-            self.model.top_line = self.tabs[next].top_line;
-            self.model.scroll_x = self.tabs[next].scroll_x;
-            self.max_content_px = self.tabs[next].max_content_px;
+            self.restore_active_pane();
+            self.fold = std::mem::take(&mut self.tabs[next].fold);
+            self.reset_document_caches(true, true);
             self.follow_cursor_x = false;
-            self.model.find_open = false;
-            self.find_focus = false;
-            self.goto_mode = false;
-            self.reset_find_state();
             self.composition_before = None;
             self.rebind_tsf_for_document();
         } else {
@@ -2330,7 +4716,168 @@ impl App {
             }
         }
         self.save_session();
+        self.ensure_active_tab_visible();
         self.render();
+    }
+
+    fn open_folder(&mut self) {
+        let Some(path) = pick_folder(self.hwnd) else {
+            return;
+        };
+        self.workspace = Some(path.clone());
+        self.set_tree_root(path);
+        self.sidebar_visible = true;
+        self.save_session();
+        self.render();
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        while let Some(path) = self.closed_tabs.pop() {
+            if path.is_file() {
+                self.open_path_in_tab(path);
+                return;
+            }
+        }
+    }
+
+    fn save_all_documents(&mut self) {
+        let targets: Vec<usize> = (0..self.tabs.len())
+            .filter(|index| self.tab_dirty(*index))
+            .collect();
+        let mut failures = 0usize;
+        for index in targets {
+            self.activate_tab(index);
+            if !self.save_document(false) {
+                failures += 1;
+            }
+        }
+        self.save_session();
+        if failures > 0 {
+            self.show_notice(
+                "全部保存",
+                &format!("{failures} 个文件未能保存，请检查磁盘权限或文件状态。"),
+                dialog::Tone::Warning,
+            );
+        } else {
+            self.render();
+        }
+    }
+
+    fn close_tabs_except(&mut self, keep: Option<usize>) {
+        let dirty =
+            (0..self.tabs.len()).find(|index| Some(*index) != keep && self.tab_dirty(*index));
+        if let Some(index) = dirty {
+            let title = self.tab_title(index);
+            self.dialog_tab = Some(index);
+            self.dialog = Some(dialog::Dialog::unsaved(
+                "保存更改？",
+                format!("“{title}”有未保存的更改。"),
+                dialog::UnsavedNext::CloseBatch { keep },
+            ));
+            self.dialog_hover = None;
+            self.dialog_pressed = None;
+            self.damage = Damage::Full;
+            self.render();
+            return;
+        }
+        self.finish_close_batch(keep);
+    }
+
+    fn finish_close_batch(&mut self, keep: Option<usize>) {
+        let mut keep = keep;
+        for index in (0..self.tabs.len()).rev() {
+            if Some(index) == keep {
+                continue;
+            }
+            self.close_tab_now(index);
+            if let Some(target) = keep {
+                if index < target {
+                    keep = Some(target - 1);
+                }
+            }
+        }
+        self.ensure_active_tab_visible();
+        self.render();
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let slot = self.tabs.remove(from);
+        let to = to.min(self.tabs.len());
+        self.tabs.insert(to, slot);
+        self.active_tab =
+            moved_tab_active(from, to, self.active_tab).min(self.tabs.len().saturating_sub(1));
+        self.save_session();
+        self.ensure_active_tab_visible();
+        self.render();
+    }
+
+    fn tab_insert_index_at(&self, x: f32) -> usize {
+        let count = self.tabs.len();
+        if count == 0 {
+            return 0;
+        }
+        let width = self.target_size.0 as f32 / self.scale;
+        let editor_x = ACTIVITY_WIDTH
+            + if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+        let tab_w = render::tab_width(width - editor_x - 44.0, count);
+        tab_insert_index_at_position(x, count, tab_w, 4.0, editor_x + 4.0 - self.tab_scroll)
+    }
+
+    fn finish_tab_drag(&mut self) {
+        let Some((from, _, moved)) = self.tab_drag.take() else {
+            return;
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if moved {
+            let mut point = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut point);
+                let _ = ScreenToClient(self.hwnd, &mut point);
+            }
+            let x = point.x as f32 / self.scale;
+            let target = self.tab_insert_index_at(x);
+            let destination = if target > from { target - 1 } else { target };
+            self.move_tab(from, destination);
+        }
+        self.damage = Damage::Full;
+        self.render();
+    }
+
+    fn ensure_active_tab_visible(&mut self) {
+        let width = self.target_size.0 as f32 / self.scale;
+        let editor_x = ACTIVITY_WIDTH
+            + if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+        let count = self.tabs.len();
+        if count == 0 {
+            self.tab_scroll = 0.0;
+            return;
+        }
+        let tab_w = render::tab_width(width - editor_x - 44.0, count);
+        let gap = 4.0;
+        let viewport = (width - 44.0 - (editor_x + 4.0)).max(0.0);
+        let total = count as f32 * (tab_w + gap) - gap;
+        let max_scroll = (total - viewport).max(0.0);
+        let left = self.active_tab as f32 * (tab_w + gap);
+        let right = left + tab_w;
+        if left < self.tab_scroll {
+            self.tab_scroll = left;
+        } else if right > self.tab_scroll + viewport {
+            self.tab_scroll = right - viewport;
+        }
+        self.tab_scroll = self.tab_scroll.clamp(0.0, max_scroll);
     }
 
     fn check_external_change(&mut self) {
@@ -2459,18 +5006,107 @@ impl App {
             }
             self.last_tsf_revision = revision;
         }
+        let tsf_start = Instant::now();
         self.recenter_tsf_window(false);
+        if self.tsf_ms.len() < 1000 {
+            self.tsf_ms.push(tsf_start.elapsed().as_secs_f64() * 1000.0);
+        }
 
         let cursor = self.document.cursor();
-        let visible_rows = self.visible_rows();
-        if cursor.line < self.model.top_line {
-            self.model.top_line = cursor.line;
-        } else if cursor.line >= self.model.top_line + visible_rows {
-            self.model.top_line = cursor.line + 1 - visible_rows;
+        if self.fold.auto_expand(cursor.line) {
+            self.sync_fold_layout();
         }
-        let lines: Vec<String> = (0..visible_rows)
-            .map(|row| self.document.line_text(self.model.top_line + row))
-            .collect();
+        let visible_rows = self.visible_rows();
+        let wrap_active = self.wrap_active();
+        let line_count = self.document.line_count();
+        let cursor_row = if wrap_active {
+            self.wrap_cursor_row()
+        } else {
+            self.wrap_index
+                .as_ref()
+                .map(|index| index.row_for_line(cursor.line))
+                .unwrap_or(cursor.line)
+        };
+        if cursor_row < self.model.top_line {
+            self.model.top_line = cursor_row;
+        } else if cursor_row >= self.model.top_line + visible_rows {
+            self.model.top_line = cursor_row + 1 - visible_rows;
+        }
+        let mut logical_lines = Vec::with_capacity(visible_rows);
+        let mut segment_starts = Vec::with_capacity(visible_rows);
+        let mut segment_last = Vec::with_capacity(visible_rows);
+        let lines: Vec<String> = if let Some(index) = &self.wrap_index {
+            let mut lines = Vec::with_capacity(visible_rows);
+            let total = index.total_rows();
+            let mut row_global = self.model.top_line.min(total.saturating_sub(1));
+            let mut row = 0usize;
+            while row < visible_rows && row_global < total {
+                let start_row = row_global;
+                let line = index.line_for_row(row_global);
+                if index.is_hidden(line) {
+                    row_global += 1;
+                    continue;
+                }
+                let text = self.document.line_text(line);
+                let segments = if wrap_active {
+                    wrap::segments_for_line(&text, index.width_cells)
+                } else {
+                    vec![wrap::WrapSegment {
+                        start: 0,
+                        end: text.chars().count(),
+                    }]
+                };
+                let skip = row_global.saturating_sub(index.row_for_line(line));
+                for (segment_index, segment) in segments.iter().enumerate().skip(skip) {
+                    let content = line_segment_text(&text, segment.start, segment.end);
+                    lines.push(content);
+                    logical_lines.push(line);
+                    segment_starts.push(segment.start);
+                    segment_last.push(segment_index + 1 == segments.len());
+                    row += 1;
+                    row_global += 1;
+                    if row >= visible_rows {
+                        break;
+                    }
+                }
+                if row_global == start_row {
+                    row_global += 1;
+                }
+            }
+            lines
+        } else {
+            (0..visible_rows)
+                .map(|row| {
+                    let line = self.model.top_line + row;
+                    if line < line_count {
+                        self.document.line_text(line)
+                    } else {
+                        String::new()
+                    }
+                })
+                .collect()
+        };
+        if self.wrap_index.is_none() {
+            logical_lines = (0..lines.len())
+                .map(|row| {
+                    let line = self.model.top_line + row;
+                    if line < line_count {
+                        line
+                    } else {
+                        usize::MAX
+                    }
+                })
+                .collect();
+            segment_starts = vec![0; lines.len()];
+            segment_last = vec![true; lines.len()];
+        }
+        let mut lines = lines;
+        while lines.len() < visible_rows {
+            lines.push(String::new());
+            logical_lines.push(usize::MAX);
+            segment_starts.push(0);
+            segment_last.push(true);
+        }
         let viewport_w = self.editor_code_width();
         let visible_max_line_px = lines
             .iter()
@@ -2488,16 +5124,20 @@ impl App {
             .sum::<f32>()
             * self.mono_advance;
         let follow_x = std::mem::take(&mut self.follow_cursor_x);
-        let (scroll_x, max_scroll_x, next_max_content_px) = compute_horizontal_scroll(
-            self.model.scroll_x,
-            self.max_content_px,
-            visible_max_line_px,
-            doc_max_line_px,
-            cursor_px,
-            viewport_w,
-            self.mono_advance,
-            follow_x,
-        );
+        let (scroll_x, max_scroll_x, next_max_content_px) = if wrap_active {
+            (0.0, 0.0, 0.0)
+        } else {
+            compute_horizontal_scroll(
+                self.model.scroll_x,
+                self.max_content_px,
+                visible_max_line_px,
+                doc_max_line_px,
+                cursor_px,
+                viewport_w,
+                self.mono_advance,
+                follow_x,
+            )
+        };
         self.model.scroll_x = scroll_x;
         self.model.max_scroll_x = max_scroll_x;
         self.max_content_px = next_max_content_px;
@@ -2532,6 +5172,7 @@ impl App {
             .collect();
         self.model.hover_tab = self.hover_tab;
         self.model.hover_tab_close = self.hover_tab_close;
+        self.model.tab_scroll = self.tab_scroll;
         self.model.title_hover = self.title_hover;
         self.model.title_pressed = self.title_pressed;
         self.model.status_hover = self.status_hover;
@@ -2539,6 +5180,11 @@ impl App {
         self.model.ui_pressed = self.ui_pressed;
         self.model.settings_hover = self.settings_hover;
         self.model.settings_pressed = self.settings_pressed;
+        if self.settings_open {
+            let (_, max_scroll) = self.settings_shortcut_viewport();
+            self.settings_scroll = self.settings_scroll.clamp(0.0, max_scroll);
+        }
+        self.model.settings_scroll = self.settings_scroll;
         self.model.dialog = self.dialog.as_ref().map(|dialog| render::DialogView {
             dialog: dialog.clone(),
             hover: self.dialog_hover,
@@ -2559,18 +5205,60 @@ impl App {
                     .unwrap_or_else(|| path.display().to_string())
             })
             .collect();
-        let syntax = (0..visible_rows)
-            .map(|row| {
-                self.syntax_lines
-                    .get(&(self.model.top_line + row))
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect();
-        self.model.document = Some(DocumentView {
+        let syntax = if self.syntax_language.is_some() {
+            (0..visible_rows)
+                .map(|row| {
+                    let line = logical_lines.get(row).copied().unwrap_or(usize::MAX);
+                    if line == usize::MAX {
+                        Vec::new()
+                    } else {
+                        self.syntax_lines.get(&line).cloned().unwrap_or_default()
+                    }
+                })
+                .collect()
+        } else if let Some(udl) = &self.udl_language {
+            let lexed = self.udl_spans_for_visible(udl, &logical_lines);
+            (0..visible_rows)
+                .map(|row| {
+                    let line = logical_lines.get(row).copied().unwrap_or(usize::MAX);
+                    if line == usize::MAX {
+                        Vec::new()
+                    } else {
+                        lexed.get(&line).cloned().unwrap_or_default()
+                    }
+                })
+                .collect()
+        } else {
+            vec![Vec::new(); visible_rows]
+        };
+        let fold_markers = if self.fold.ranges.is_empty() {
+            HashMap::new()
+        } else {
+            let mut visible = logical_lines.clone();
+            visible.sort_unstable();
+            visible.dedup();
+            visible
+                .into_iter()
+                .filter(|line| *line != usize::MAX)
+                .filter(|line| self.fold.range_starting_at(*line).is_some())
+                .map(|line| (line, self.fold.is_collapsed(line)))
+                .collect::<HashMap<_, _>>()
+        };
+        let active_view = DocumentView {
             title: self.document.display_name(),
             lines,
             total_lines: self.document.line_count(),
+            total_rows: if self.wrap_index.is_some() {
+                self.wrap_index
+                    .as_ref()
+                    .map(WrapIndex::total_rows)
+                    .unwrap_or_else(|| self.document.line_count())
+            } else {
+                self.document.line_count()
+            },
+            logical_lines,
+            segment_starts,
+            segment_last,
             welcome: self.document.path().is_none()
                 && self.document.line_count() == 1
                 && self.document.line_text(0).is_empty(),
@@ -2579,14 +5267,26 @@ impl App {
             composition,
             selection_len: self.document.selection_text().chars().count(),
             status_items: {
+                let detection = self.document.encoding_detection();
+                let eol = if detection.mixed_line_endings {
+                    format!("{} 混合", detection.line_ending.label())
+                } else {
+                    detection.line_ending.label().to_string()
+                };
                 let mut items = vec![
                     self.syntax_language
                         .map(LanguageId::label)
+                        .or_else(|| {
+                            self.udl_language
+                                .as_ref()
+                                .map(|language| language.name.as_str())
+                        })
                         .unwrap_or("Plain Text")
                         .to_string(),
                     self.document.encoding().label().to_string(),
-                    self.document.line_ending().label().to_string(),
+                    eol,
                     format_file_size(self.document.byte_len()),
+                    format!("wrap={}", if self.wrap_enabled() { "on" } else { "off" }),
                 ];
                 if self.document.is_read_only() {
                     items.push("只读".to_string());
@@ -2613,7 +5313,26 @@ impl App {
                 .map(|cursor| (cursor.cursor.line, cursor.cursor.column))
                 .collect(),
             syntax,
+            fold_markers,
+        };
+        self.model.split = self.tabs.get(self.active_tab).and_then(|tab| {
+            let axis = tab.split?;
+            let active = tab.active_pane.min(1);
+            let make = |index: usize| {
+                let document = if index == active {
+                    active_view.clone()
+                } else {
+                    self.inactive_pane_view(&active_view, &tab.panes[index], index)
+                };
+                self.split_pane_view(document, &tab.panes[index], index == active)
+            };
+            Some(render::SplitView {
+                axis,
+                active,
+                panes: [make(0), make(1)],
+            })
         });
+        self.model.document = Some(active_view);
         self.model.font_size = self.font_size;
         self.model.line_width = self.line_width;
         self.model.sidebar_width = self.sidebar_width;
@@ -2636,26 +5355,107 @@ impl App {
                     .is_some_and(|active| paths_equal(active, &row.path)),
             })
             .collect();
+        let viewport_height = self.target_size.1 as f32 / self.scale.max(0.1);
+        let project_search = self.project_search.as_ref().map(|state| {
+            let layout = render::project_search_layout(
+                ACTIVITY_WIDTH,
+                self.sidebar_width,
+                TITLE_HEIGHT,
+                viewport_height - STATUS_HEIGHT,
+                state.replace_mode,
+            );
+            let visible = layout.visible_rows;
+            let first = if visible > 0 && state.selected >= visible {
+                state.selected + 1 - visible
+            } else {
+                0
+            };
+            let rows = state
+                .results
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(visible)
+                .map(|(index, found)| {
+                    let path = found
+                        .path
+                        .strip_prefix(&state.root)
+                        .unwrap_or(&found.path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let preview = state
+                        .files
+                        .get(&found.path)
+                        .map(|file| {
+                            format!(
+                                "{} · {} · {}",
+                                file.encoding.label(),
+                                file.line_ending.label(),
+                                found.preview
+                            )
+                        })
+                        .unwrap_or_else(|| found.preview.clone());
+                    render::ProjectSearchRowView {
+                        index,
+                        path,
+                        location: format!("{}:{}", found.line, found.column),
+                        preview,
+                    }
+                })
+                .collect();
+            render::ProjectSearchView {
+                query: state.query.clone(),
+                replacement: state.replacement.clone(),
+                include: state.include.clone(),
+                exclude: state.exclude.clone(),
+                replace_mode: state.replace_mode,
+                focus: match state.focus {
+                    ProjectSearchField::Query => render::ProjectSearchFocus::Query,
+                    ProjectSearchField::Replace => render::ProjectSearchFocus::Replace,
+                    ProjectSearchField::Include => render::ProjectSearchFocus::Include,
+                    ProjectSearchField::Exclude => render::ProjectSearchFocus::Exclude,
+                },
+                selected: state.selected,
+                rows,
+                status: state.status.clone(),
+                running: state.running,
+                error: state.error.clone(),
+                can_replace: state.replace_mode
+                    && !state.results.is_empty()
+                    && !state.running
+                    && !state.replacing,
+            }
+        });
+        self.model.project_search = project_search;
         if self.command_open {
-            let actions = self.filtered_actions();
-            if !actions.is_empty() {
-                self.command_selected = self.command_selected.min(actions.len() - 1);
+            let items = self.command_items();
+            if !items.is_empty() {
+                self.command_selected = self.command_selected.min(items.len() - 1);
             } else {
                 self.command_selected = 0;
             }
             self.model.command_palette = Some(CommandPaletteView {
                 query: self.command_query.clone(),
-                items: actions
-                    .iter()
-                    .map(|action| CommandItemView {
-                        label: action.label().to_string(),
-                        shortcut: self.settings.chord(*action).to_string(),
-                    })
-                    .collect(),
+                items,
                 selected: self.command_selected,
             });
         } else {
             self.model.command_palette = None;
+        }
+        if self.completion_open {
+            self.update_completion_layout();
+            let (x, y, width, height) = self.completion_rect;
+            self.model.completion = Some(render::CompletionView {
+                x,
+                y,
+                width,
+                height,
+                row_height: 22.0,
+                items: self.completion_items.clone(),
+                selected: self.completion_selected,
+            });
+        } else {
+            self.model.completion = None;
         }
         if self.settings_open {
             let value = |index: usize| {
@@ -2778,18 +5578,16 @@ impl App {
             return;
         };
         let scale = self.scale;
-        let row = self
-            .document
-            .cursor()
-            .line
-            .saturating_sub(self.model.top_line);
-        let sidebar_w = if self.sidebar_visible {
-            self.sidebar_width
+        let cursor = self.document.cursor();
+        let wrap_active = self.wrap_active();
+        let row = if wrap_active {
+            self.wrap_cursor_row().saturating_sub(self.model.top_line)
         } else {
-            0.0
+            cursor.line.saturating_sub(self.model.top_line)
         };
-        let logical_x = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0 - self.model.scroll_x;
-        let logical_y = TITLE_HEIGHT + TABBAR_HEIGHT + row as f32 * self.line_height;
+        let rect = self.active_editor_rect();
+        let logical_x = rect.left + GUTTER_WIDTH + 8.0 - self.model.scroll_x;
+        let logical_y = rect.top + row as f32 * self.line_height;
         let mut origin = POINT {
             x: (logical_x * scale).round() as i32,
             y: (logical_y * scale).round() as i32,
@@ -2798,12 +5596,12 @@ impl App {
             let _ = ClientToScreen(self.hwnd, &mut origin);
         }
         let mut editor_left = POINT {
-            x: ((ACTIVITY_WIDTH + sidebar_w) * scale).round() as i32,
-            y: ((TITLE_HEIGHT + TABBAR_HEIGHT) * scale).round() as i32,
+            x: (rect.left * scale).round() as i32,
+            y: (rect.top * scale).round() as i32,
         };
         let mut editor_right = POINT {
-            x: self.target_size.0 as i32,
-            y: ((720.0 - STATUS_HEIGHT) * scale).round() as i32,
+            x: (rect.right * scale).round() as i32,
+            y: (rect.bottom * scale).round() as i32,
         };
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut editor_left);
@@ -2813,7 +5611,7 @@ impl App {
         state.screen_origin = (origin.x, origin.y);
         state.line_height = (self.line_height * scale).round() as i32;
         state.advance = self.mono_advance * scale;
-        state.caret_line = self.document.cursor().line;
+        state.caret_line = cursor.line;
         state.screen_ext = RECT {
             left: editor_left.x,
             top: editor_left.y,
@@ -2834,11 +5632,97 @@ impl App {
         self.syntax_text = None;
     }
 
+    fn reset_document_caches(&mut self, keep_fold: bool, keep_layout: bool) {
+        self.reset_syntax();
+        self.udl_path = None;
+        self.udl_language = None;
+        if !keep_layout {
+            self.wrap_index = None;
+        }
+        self.wrap_pending = false;
+        self.fold_language = None;
+        self.fold_requested_revision = 0;
+        self.fold_layout_serial = u64::MAX;
+        if !keep_fold {
+            self.fold = fold::FoldState::default();
+        }
+        self.word_index = None;
+        self.close_word_completion();
+        self.completion_requested_revision = None;
+        self.completion_scheduled_revision = 0;
+        self.completion_in_flight = false;
+        self.model.find_open = false;
+        self.find_focus = false;
+        self.goto_mode = false;
+        self.reset_find_state();
+    }
+
     fn current_language(&self) -> Option<LanguageId> {
         if self.document.byte_len() > SYNTAX_TEXT_LIMIT_BYTES {
             return None;
         }
         self.document.path().and_then(nib_syntax::detect)
+    }
+
+    fn update_udl_language(&mut self) {
+        let path = self.document.path().map(Path::to_path_buf);
+        if path == self.udl_path {
+            return;
+        }
+        self.udl_path = path.clone();
+        self.udl_language = None;
+        let Some(path) = path else {
+            return;
+        };
+        if self.first_frame_instant.is_none() || nib_syntax::detect(&path).is_some() {
+            return;
+        }
+        self.udl_language = self.languages.detect(&path);
+        if let Some(error) = self.languages.take_error() {
+            if self.dialog.is_none() {
+                self.dialog = Some(dialog::Dialog::notice(
+                    "自定义语言配置错误",
+                    &error,
+                    dialog::Tone::Warning,
+                ));
+                self.dialog_hover = None;
+                self.dialog_pressed = None;
+                self.dialog_tab = None;
+                self.damage = Damage::Full;
+            }
+        }
+    }
+
+    fn udl_spans_for_visible(
+        &self,
+        udl: &UdlLanguage,
+        logical_lines: &[usize],
+    ) -> HashMap<usize, Vec<StyleSpan>> {
+        let line_count = self.document.line_count();
+        let mut visible = logical_lines
+            .iter()
+            .copied()
+            .filter(|line| *line != usize::MAX && *line < line_count)
+            .collect::<Vec<_>>();
+        visible.sort_unstable();
+        visible.dedup();
+        let Some(first) = visible.first().copied() else {
+            return HashMap::new();
+        };
+        let mut source = Vec::with_capacity(visible.len() + 2048);
+        for line in first.saturating_sub(2048)..first {
+            source.push((line, self.document.line_text(line)));
+        }
+        for line in visible {
+            source.push((line, self.document.line_text(line)));
+        }
+        let lexed = udl.lex_lines(source);
+        logical_lines
+            .iter()
+            .copied()
+            .filter(|line| *line != usize::MAX)
+            .filter_map(|line| lexed.get(&line).cloned().map(|spans| (line, spans)))
+            .collect()
     }
 
     fn poll_syntax(&mut self) -> Option<(usize, usize)> {
@@ -2892,8 +5776,19 @@ impl App {
         if line_count == 0 {
             return;
         }
-        let start = self.model.top_line.min(line_count - 1);
-        let end = (start + self.visible_rows() + 2).min(line_count);
+        let (start, end) = if self.wrap_active() {
+            if let Some(index) = &self.wrap_index {
+                let first = index.line_for_row(self.model.top_line);
+                let last = index.line_for_row(self.model.top_line + self.visible_rows());
+                (first, (last + 3).min(line_count))
+            } else {
+                let start = self.model.top_line.min(line_count - 1);
+                (start, (start + self.visible_rows() + 2).min(line_count))
+            }
+        } else {
+            let start = self.model.top_line.min(line_count - 1);
+            (start, (start + self.visible_rows() + 2).min(line_count))
+        };
         let visible = start..end;
         let revision = self.document.revision();
         let revision_changed = self.syntax_revision != Some(revision);
@@ -2972,9 +5867,9 @@ impl App {
         self.render_inner();
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         if elapsed < 1000.0 {
-            self.render_ms.push(elapsed);
+            push_sample(&mut self.render_ms, elapsed);
             if input_render {
-                self.input_render_ms.push(elapsed);
+                push_sample(&mut self.input_render_ms, elapsed);
             }
         }
     }
@@ -2996,28 +5891,47 @@ impl App {
         (first, last) = include_bracket_match(first, last, before_bracket);
         (first, last) = include_bracket_match(first, last, self.model.bracket_match);
         let overlay_open = self.model.find_open || self.command_open || self.settings_open;
-        self.damage = edit_damage(
-            before_top,
-            self.model.top_line,
-            before_dirty,
-            self.document.is_dirty(),
-            before_lines,
-            self.document.line_count(),
-            overlay_open,
-            first,
-            last,
-        );
+        self.damage = if self.wrap_enabled() || self.split_active() {
+            Damage::Full
+        } else {
+            edit_damage(
+                before_top,
+                self.model.top_line,
+                before_dirty,
+                self.document.is_dirty(),
+                before_lines,
+                self.document.line_count(),
+                overlay_open,
+                first,
+                last,
+            )
+        };
         self.render();
     }
 
     fn render_inner(&mut self) {
-        let damage = self.damage;
+        let frame_start = Instant::now();
+        if let Err(error) = self.ensure_target() {
+            eprintln!("render target: {error}");
+            return;
+        }
+        self.schedule_word_index();
+        self.sync_wrap_index();
+        self.update_udl_language();
+        self.schedule_fold_parse();
+        let damage = if self.wrap_active() || self.split_active() {
+            Damage::Full
+        } else {
+            self.damage
+        };
         self.damage = Damage::Full;
         if self.params.probe == Probe::Virtual {
             self.line_fetches += VIRTUAL_ROWS;
         }
         let syntax_changed = self.poll_syntax();
         self.maybe_request_syntax();
+        let pre_elapsed = frame_start.elapsed().as_secs_f64() * 1000.0;
+        let sync_start = Instant::now();
         let before_scroll_x = self.model.scroll_x;
         let before_max_scroll_x = self.model.max_scroll_x;
         let before_has_hscroll = before_max_scroll_x > 0.5;
@@ -3025,11 +5939,9 @@ impl App {
         let hscroll_changed = (self.model.scroll_x - before_scroll_x).abs() > 0.01
             || (self.model.max_scroll_x > 0.5) != before_has_hscroll
             || (self.model.max_scroll_x - before_max_scroll_x).abs() > 0.5;
-        if let Err(error) = self.ensure_target() {
-            eprintln!("render target: {error}");
-            return;
-        }
         self.update_text_geometry();
+        let sync_elapsed = sync_start.elapsed().as_secs_f64() * 1000.0;
+        let draw_start = Instant::now();
         let (width, height) = self.target_size;
         if width == 0 || height == 0 {
             return;
@@ -3106,8 +6018,10 @@ impl App {
                 self.renderer.release_target_resources();
                 return;
             }
-            self.flush_ms
-                .push(flush_started.elapsed().as_secs_f64() * 1000.0);
+            push_sample(
+                &mut self.flush_ms,
+                flush_started.elapsed().as_secs_f64() * 1000.0,
+            );
             let blit_started = Instant::now();
             if let Err(error) = surface.blit(self.hwnd) {
                 eprintln!("DC blit: {error}");
@@ -3115,8 +6029,10 @@ impl App {
                 self.renderer.release_target_resources();
                 return;
             }
-            self.blit_ms
-                .push(blit_started.elapsed().as_secs_f64() * 1000.0);
+            push_sample(
+                &mut self.blit_ms,
+                blit_started.elapsed().as_secs_f64() * 1000.0,
+            );
         } else {
             let Some(target) = self.target.clone() else {
                 return;
@@ -3147,6 +6063,12 @@ impl App {
                 return;
             }
         }
+        let draw_elapsed = draw_start.elapsed().as_secs_f64() * 1000.0;
+        if self.render_ms.len() < 1000 {
+            push_sample(&mut self.pre_ms, pre_elapsed);
+            push_sample(&mut self.sync_ms, sync_elapsed);
+            push_sample(&mut self.draw_ms, draw_elapsed);
+        }
 
         let now = Instant::now();
         if self.first_frame_unix_ms.is_none() {
@@ -3161,6 +6083,12 @@ impl App {
             ));
             let snapshot = memory_snapshot();
             self.memory.push(("first_frame", snapshot.0, snapshot.1));
+            self.ensure_backup_service();
+            if let Some(service) = &self.backup {
+                if !self.backup_scan_requested {
+                    self.backup_scan_requested = service.request_scan();
+                }
+            }
         }
         let warmed_up = self
             .first_frame_instant
@@ -3168,21 +6096,249 @@ impl App {
             .unwrap_or(false);
         if warmed_up {
             if let Some(previous) = self.last_frame {
-                self.frame_ms
-                    .push(now.duration_since(previous).as_secs_f64() * 1000.0);
+                push_sample(
+                    &mut self.frame_ms,
+                    now.duration_since(previous).as_secs_f64() * 1000.0,
+                );
             }
         }
         self.last_frame = Some(now);
         if let Some(pending) = self.pending_key.take() {
             let elapsed = now.duration_since(pending).as_secs_f64() * 1000.0;
             if elapsed <= 250.0 {
-                self.key_ms.push(elapsed);
+                push_sample(&mut self.key_ms, elapsed);
             }
         }
 
         if self.model.mode == Mode::Virtual && self.auto_scroll {
             self.model.top_line = (self.model.top_line + 1).min(VIRTUAL_TOTAL - VIRTUAL_ROWS);
         }
+    }
+
+    fn split_pane_view(
+        &self,
+        document: DocumentView,
+        pane: &PaneState,
+        active: bool,
+    ) -> render::SplitPaneView {
+        let cursor = pane.view.cursor;
+        render::SplitPaneView {
+            document,
+            top_line: pane.top_line,
+            scroll_x: pane.scroll_x,
+            max_scroll_x: if pane.wrap {
+                0.0
+            } else if active {
+                self.model.max_scroll_x
+            } else {
+                0.0
+            },
+            bracket_match: if active {
+                self.model.bracket_match
+            } else {
+                None
+            },
+            column_selection: if active {
+                self.model.column_selection
+            } else {
+                None
+            },
+            composition: if active { self.model.composition } else { None },
+            preedit: if active {
+                self.model.preedit.clone()
+            } else {
+                String::new()
+            },
+            mode: self.model.mode,
+            active_line: Some(
+                cursor
+                    .line
+                    .min(self.document.line_count().saturating_sub(1)),
+            ),
+            active_text: self.document.line_text(cursor.line),
+            font_size: self.font_size,
+            line_width: self.line_width,
+            scrollbar_hover: active && self.scrollbar_hover,
+            hscrollbar_hover: active && self.hscrollbar_hover,
+        }
+    }
+
+    fn inactive_pane_view(
+        &self,
+        base: &DocumentView,
+        pane: &PaneState,
+        index: usize,
+    ) -> DocumentView {
+        let rect = self.editor_rects()[index.min(1)];
+        let visible_rows =
+            (((rect.bottom - rect.top) / self.line_height).ceil() as usize + 1).max(1);
+        let width_cells = if pane.wrap {
+            (((rect.right - rect.left - GUTTER_WIDTH - 24.0) / self.mono_advance.max(1.0))
+                .floor()
+                .max(8.0)) as usize
+        } else {
+            usize::MAX / 4
+        };
+        let wrap_index = pane
+            .wrap_index
+            .as_ref()
+            .filter(|wrap| {
+                wrap.revision == self.document.revision()
+                    && wrap.width_cells == width_cells
+                    && wrap.line_count() == self.document.line_count()
+            })
+            .or_else(|| {
+                if !pane.wrap && !self.fold.any_collapsed() {
+                    return None;
+                }
+                self.wrap_index.as_ref().filter(|wrap| {
+                    wrap.revision == self.document.revision()
+                        && wrap.width_cells == width_cells
+                        && wrap.line_count() == self.document.line_count()
+                })
+            });
+        let mut lines = Vec::with_capacity(visible_rows);
+        let mut logical_lines = Vec::with_capacity(visible_rows);
+        let mut segment_starts = Vec::with_capacity(visible_rows);
+        let mut segment_last = Vec::with_capacity(visible_rows);
+        if let Some(index) = wrap_index {
+            let top = pane.top_line.min(index.total_rows().saturating_sub(1));
+            let mut row_global = top;
+            let mut line = index.line_for_row(row_global);
+            let mut skip = row_global.saturating_sub(index.row_for_line(line));
+            let mut row = 0usize;
+            while row < visible_rows && row_global < index.total_rows() {
+                let start_row = row_global;
+                let text = self.document.line_text(line);
+                if index.is_hidden(line) {
+                    row_global += 1;
+                    line = index.line_for_row(row_global);
+                    continue;
+                }
+                let segments = wrap::segments_for_line(&text, index.width_cells);
+                for (segment_index, segment) in segments.iter().enumerate().skip(skip) {
+                    lines.push(line_segment_text(&text, segment.start, segment.end));
+                    logical_lines.push(line);
+                    segment_starts.push(segment.start);
+                    segment_last.push(segment_index + 1 == segments.len());
+                    row += 1;
+                    row_global += 1;
+                    if row >= visible_rows {
+                        break;
+                    }
+                }
+                skip = 0;
+                if row < visible_rows {
+                    line = index.line_for_row(row_global);
+                }
+                if row_global == start_row {
+                    row_global += 1;
+                    line = index.line_for_row(row_global);
+                }
+            }
+        } else {
+            for row in 0..visible_rows {
+                let visual = pane.top_line + row;
+                let last = self.document.line_count().saturating_sub(1);
+                let text = if visual <= last {
+                    self.document.line_text(visual)
+                } else {
+                    String::new()
+                };
+                lines.push(text);
+                logical_lines.push(if visual <= last { visual } else { usize::MAX });
+                segment_starts.push(0);
+                segment_last.push(true);
+            }
+        }
+        while lines.len() < visible_rows {
+            lines.push(String::new());
+            logical_lines.push(usize::MAX);
+            segment_starts.push(0);
+            segment_last.push(true);
+        }
+        let syntax = if self.syntax_language.is_some() {
+            (0..visible_rows)
+                .map(|row| {
+                    let line = logical_lines.get(row).copied().unwrap_or(usize::MAX);
+                    if line == usize::MAX {
+                        Vec::new()
+                    } else {
+                        self.syntax_lines.get(&line).cloned().unwrap_or_default()
+                    }
+                })
+                .collect()
+        } else if let Some(udl) = &self.udl_language {
+            let lexed = self.udl_spans_for_visible(udl, &logical_lines);
+            (0..visible_rows)
+                .map(|row| {
+                    let line = logical_lines.get(row).copied().unwrap_or(usize::MAX);
+                    if line == usize::MAX {
+                        Vec::new()
+                    } else {
+                        lexed.get(&line).cloned().unwrap_or_default()
+                    }
+                })
+                .collect()
+        } else {
+            vec![Vec::new(); visible_rows]
+        };
+        let fold_markers = if self.fold.ranges.is_empty() {
+            HashMap::new()
+        } else {
+            let mut visible = logical_lines.clone();
+            visible.sort_unstable();
+            visible.dedup();
+            visible
+                .into_iter()
+                .filter(|line| *line != usize::MAX)
+                .filter(|line| self.fold.range_starting_at(*line).is_some())
+                .map(|line| (line, self.fold.is_collapsed(line)))
+                .collect()
+        };
+        let cursor = nib_core::Position::new(
+            pane.view
+                .cursor
+                .line
+                .min(self.document.line_count().saturating_sub(1)),
+            pane.view.cursor.column,
+        );
+        let anchor = nib_core::Position::new(
+            pane.view
+                .anchor
+                .line
+                .min(self.document.line_count().saturating_sub(1)),
+            pane.view.anchor.column,
+        );
+        let selection = (cursor != anchor).then(|| {
+            if (anchor.line, anchor.column) < (cursor.line, cursor.column) {
+                ((anchor.line, anchor.column), (cursor.line, cursor.column))
+            } else {
+                ((cursor.line, cursor.column), (anchor.line, anchor.column))
+            }
+        });
+        let mut view = base.clone();
+        view.lines = lines;
+        view.total_lines = self.document.line_count();
+        view.total_rows = wrap_index
+            .map(WrapIndex::total_rows)
+            .unwrap_or_else(|| self.document.line_count());
+        view.logical_lines = logical_lines;
+        view.segment_starts = segment_starts;
+        view.segment_last = segment_last;
+        view.cursor = (cursor.line, cursor.column);
+        view.selection = selection;
+        view.composition = None;
+        view.selection_len = 0;
+        view.extra_cursors = pane
+            .view
+            .extra_cursors
+            .iter()
+            .map(|cursor| (cursor.cursor.line, cursor.cursor.column))
+            .collect();
+        view.syntax = syntax;
+        view.fold_markers = fold_markers;
+        view
     }
 
     fn save_snapshot(&mut self) {
@@ -3210,7 +6366,8 @@ impl App {
         };
         let mut guard = state.borrow_mut();
         let old_len = guard.window_len();
-        let changed = fill_tsf_window(&self.document, &mut guard, true).is_some();
+        let wrap_width = self.tsf_wrap_width();
+        let changed = fill_tsf_window(&self.document, &mut guard, true, wrap_width).is_some();
         let new_len = guard.window_len();
         if !changed {
             guard.revision += 1;
@@ -3309,7 +6466,8 @@ impl App {
             return;
         }
         let mut guard = state.borrow_mut();
-        let changed = fill_tsf_window(&self.document, &mut guard, true).is_some();
+        let wrap_width = self.tsf_wrap_width();
+        let changed = fill_tsf_window(&self.document, &mut guard, true, wrap_width).is_some();
         let new_len = guard.window_len();
         drop(guard);
         if changed {
@@ -3321,6 +6479,10 @@ impl App {
     }
 
     fn insert_text(&mut self, text: &str) {
+        self.insert_text_origin(text, InsertOrigin::Programmatic);
+    }
+
+    fn insert_text_origin(&mut self, text: &str, _origin: InsertOrigin) {
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
         let before_dirty = self.document.is_dirty();
@@ -3361,7 +6523,10 @@ impl App {
             self.insert_text("\n");
             return;
         }
-        if let Some(change) = self.document.insert_newline_auto() {
+        if let Some(change) = self
+            .document
+            .insert_newline_auto(self.indent_width(), self.settings.use_spaces)
+        {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
@@ -3375,12 +6540,26 @@ impl App {
         );
     }
 
+    fn insert_indent(&mut self) {
+        if self.document.is_read_only() {
+            return;
+        }
+        if self.settings.use_spaces {
+            let width = self.indent_width();
+            let column = self.document.cursor().column;
+            let count = width - (column % width);
+            self.insert_text(&" ".repeat(count));
+        } else {
+            self.insert_text("\t");
+        }
+    }
+
     fn dedent_line(&mut self) {
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
         let before_dirty = self.document.is_dirty();
         let before_bracket = self.model.bracket_match;
-        if let Some(change) = self.document.dedent_line() {
+        if let Some(change) = self.document.dedent_line(self.indent_width()) {
             self.sync_tsf_edit(change);
             self.notify_tsf_change(change);
         }
@@ -3456,6 +6635,10 @@ impl App {
         if self.settings_open {
             return;
         }
+        if self.project_search.is_some() {
+            self.project_search_type(character);
+            return;
+        }
         if self.tree_filter_focus {
             self.tree_filter.push(character);
             self.refresh_tree();
@@ -3478,12 +6661,111 @@ impl App {
             }
             return;
         }
-        self.insert_text(&character.to_string());
+        if self.completion_open {
+            if character.is_alphanumeric() || character == '_' {
+                self.insert_text_origin(&character.to_string(), InsertOrigin::Keyboard);
+                self.refresh_word_completion();
+                return;
+            }
+            self.close_word_completion();
+        }
+        if self.try_auto_pair(character) {
+            return;
+        }
+        self.insert_text_origin(&character.to_string(), InsertOrigin::Keyboard);
+    }
+
+    fn try_auto_pair(&mut self, character: char) -> bool {
+        if self.document.is_read_only() {
+            return false;
+        }
+        if self.document.has_extra_cursors() {
+            return false;
+        }
+        let next = self.document.text_char_after_cursor();
+        if self.document.selection().is_none() && auto_pair_should_skip(character, next) {
+            let cursor = self.document.cursor();
+            self.document.set_cursor(
+                nib_core::Position::new(cursor.line, cursor.column + 1),
+                false,
+            );
+            self.sync_tsf_from_document();
+            self.render();
+            return true;
+        }
+        let Some((open, close)) = matching_pair(character) else {
+            return false;
+        };
+        if self.document.selection().is_some() {
+            let open = open.to_string();
+            let close = close.to_string();
+            let changed = self.document.wrap_selection(&open, &close);
+            if changed {
+                self.sync_tsf_from_document();
+                self.damage = Damage::Full;
+                self.follow_cursor_x = true;
+                self.render();
+            }
+            return changed;
+        }
+        if auto_pair_is_suppressed(character, next) {
+            return false;
+        }
+        let open = open.to_string();
+        let close = close.to_string();
+        let before_lines = self.document.line_count();
+        let before_top = self.model.top_line;
+        let before_dirty = self.document.is_dirty();
+        let before_bracket = self.model.bracket_match;
+        if let Some(change) = self.document.insert_pair(&open, &close) {
+            self.sync_tsf_edit(change);
+            self.notify_tsf_change(change);
+            self.follow_cursor_x = true;
+            self.render_edit(
+                before_lines,
+                before_top,
+                before_dirty,
+                before_bracket,
+                self.document.cursor().line,
+            );
+            return true;
+        }
+        false
     }
 
     fn on_key(&mut self, key: u32) {
         if self.dialog_key(key) {
             return;
+        }
+        if self.completion_open {
+            match key {
+                0x1B => {
+                    self.close_word_completion();
+                    self.render();
+                    return;
+                }
+                0x26 => {
+                    if self.completion_selected > 0 {
+                        self.completion_selected -= 1;
+                        self.update_completion_layout();
+                        self.render();
+                    }
+                    return;
+                }
+                0x28 => {
+                    if self.completion_selected + 1 < self.completion_items.len() {
+                        self.completion_selected += 1;
+                        self.update_completion_layout();
+                        self.render();
+                    }
+                    return;
+                }
+                0x0D | 0x09 => {
+                    self.accept_word_completion();
+                    return;
+                }
+                _ => {}
+            }
         }
         let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
@@ -3503,19 +6785,30 @@ impl App {
                     }
                 }
                 0x28 => {
-                    let count = self.filtered_actions().len();
+                    let count = self.command_count();
                     if count > 0 && self.command_selected + 1 < count {
                         self.command_selected += 1;
                         self.render();
                     }
                 }
-                0x0D => {
-                    if let Some(action) =
-                        self.filtered_actions().get(self.command_selected).copied()
-                    {
-                        self.execute_action(action);
+                0x0D => match self.command_mode {
+                    CommandMode::Actions => {
+                        if let Some(action) =
+                            self.filtered_actions().get(self.command_selected).copied()
+                        {
+                            self.execute_action(action);
+                        }
                     }
-                }
+                    CommandMode::Encoding => {
+                        if let Some(command) = self
+                            .filtered_encoding_commands()
+                            .get(self.command_selected)
+                            .copied()
+                        {
+                            self.execute_encoding_command(command);
+                        }
+                    }
+                },
                 0x08 => {
                     self.command_query.pop();
                     self.command_selected = 0;
@@ -3533,7 +6826,7 @@ impl App {
                 } else if let Some(chord) = chord_from_key(key, control, shift, alt) {
                     if let Some(action) = self.shortcut_capture.take() {
                         self.settings.set_chord(action, &chord);
-                        let _ = self.settings.save();
+                        self.persist_settings();
                     }
                     self.render();
                 }
@@ -3543,11 +6836,13 @@ impl App {
                 0x1B => self.close_settings(),
                 0x26 => {
                     self.settings_selected = self.settings_selected.saturating_sub(1);
+                    self.ensure_settings_selection_visible();
                     self.render();
                 }
                 0x28 => {
                     let last = 3 + settings::ACTION_COUNT - 1;
                     self.settings_selected = (self.settings_selected + 1).min(last);
+                    self.ensure_settings_selection_visible();
                     self.render();
                 }
                 0x25 => self.adjust_settings(-1),
@@ -3564,7 +6859,14 @@ impl App {
             }
             return;
         }
+        if self.project_search.is_some() && self.project_search_key(key, shift) {
+            return;
+        }
         if control && !shift && !alt && key == 0x42 {
+            if self.project_search.is_some() {
+                self.stop_project_search();
+                self.focus_editor();
+            }
             self.sidebar_visible = !self.sidebar_visible;
             self.sidebar_dragging = false;
             self.render();
@@ -3585,6 +6887,16 @@ impl App {
                 _ => {}
             }
             self.render();
+            return;
+        }
+        if control && shift && !alt && key == 0x48 {
+            if let Some(state) = self.project_search.as_mut() {
+                state.replace_mode = true;
+                state.focus = ProjectSearchField::Replace;
+                self.render();
+            } else {
+                self.open_project_search(true);
+            }
             return;
         }
         if let Some(action) = self.settings.action_for(key, control, shift, alt) {
@@ -3643,7 +6955,7 @@ impl App {
                 } else if self.model.find_open {
                     self.model.find_open = false;
                     self.render();
-                } else {
+                } else if !(self.params.probe == Probe::Shell && self.params.seconds.is_none()) {
                     self.request_close();
                 }
             }
@@ -3658,7 +6970,7 @@ impl App {
                 } else if shift {
                     self.dedent_line();
                 } else {
-                    self.insert_text("    ");
+                    self.insert_indent();
                 }
             }
             0x0D => self.insert_newline_auto(),
@@ -3668,7 +6980,11 @@ impl App {
                 self.render();
             }
             0x26 => {
-                self.document.move_all(MoveDirection::Up, shift);
+                if self.wrap_active() {
+                    self.move_wrap_vertical(-1, shift);
+                } else {
+                    self.document.move_all(MoveDirection::Up, shift);
+                }
                 self.render();
             }
             0x27 => {
@@ -3677,18 +6993,30 @@ impl App {
                 self.render();
             }
             0x28 => {
-                self.document.move_all(MoveDirection::Down, shift);
+                if self.wrap_active() {
+                    self.move_wrap_vertical(1, shift);
+                } else {
+                    self.document.move_all(MoveDirection::Down, shift);
+                }
                 self.render();
             }
             0x21 => {
                 for _ in 0..self.visible_rows() {
-                    self.document.move_all(MoveDirection::Up, shift);
+                    if self.wrap_active() {
+                        self.move_wrap_vertical(-1, shift);
+                    } else {
+                        self.document.move_all(MoveDirection::Up, shift);
+                    }
                 }
                 self.render();
             }
             0x22 => {
                 for _ in 0..self.visible_rows() {
-                    self.document.move_all(MoveDirection::Down, shift);
+                    if self.wrap_active() {
+                        self.move_wrap_vertical(1, shift);
+                    } else {
+                        self.document.move_all(MoveDirection::Down, shift);
+                    }
                 }
                 self.render();
             }
@@ -3735,28 +7063,7 @@ impl App {
                 self.sync_tsf_from_document();
                 self.render();
             }
-            0x53 if control => {
-                self.save_document(shift);
-            }
             0x54 if control => self.new_document(),
-            0x57 if control => self.close_tab(self.active_tab),
-            0x4F if control => self.open_document(),
-            0x4E if control => self.new_document(),
-            0x46 if control => self.open_find(false),
-            0x48 if control => self.open_find(true),
-            0x47 if control => {
-                self.model.find_open = true;
-                self.find_focus = true;
-                self.goto_mode = true;
-                self.goto_text.clear();
-                self.find_count.clear();
-                self.find_matches.clear();
-                self.find_index = 0;
-                if let Some(tsf) = &self.tsf {
-                    let _ = tsf.blur();
-                }
-                self.render();
-            }
             _ => {}
         }
     }
@@ -3785,7 +7092,619 @@ impl App {
         self.find_replace_mode = false;
     }
 
+    fn open_project_search(&mut self, replace: bool) {
+        let root = if self.tree_root.is_dir() {
+            self.tree_root.clone()
+        } else if let Some(parent) = self.document.path().and_then(Path::parent) {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        let mut state = ProjectSearchState::new(root, self.find_options);
+        state.replace_mode = replace;
+        if replace {
+            state.focus = ProjectSearchField::Replace;
+        }
+        let selection = self.document.selection_text();
+        if !selection.is_empty() && !selection.contains('\n') && selection.chars().count() <= 200 {
+            state.query = selection;
+        }
+        let has_query = !state.query.trim().is_empty();
+        self.project_search = Some(state);
+        self.sidebar_visible = true;
+        if self.sidebar_width < 340.0 {
+            self.sidebar_width = 340.0;
+        }
+        self.model.find_open = false;
+        self.find_focus = false;
+        self.goto_mode = false;
+        self.blur_editor();
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_SEARCH, 50, None);
+        }
+        if has_query {
+            self.start_project_search();
+        } else {
+            self.render();
+        }
+    }
+
+    fn stop_project_search(&mut self) {
+        if let Some(state) = self.project_search.as_ref() {
+            if let Some(service) = &self.project_search_service {
+                if state.running {
+                    service.cancel(state.generation);
+                }
+                if state.replacing {
+                    service.cancel(state.replace_generation);
+                }
+            }
+        }
+        self.project_search = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+        }
+    }
+
+    fn close_project_search(&mut self) {
+        self.stop_project_search();
+        self.focus_editor();
+        self.render();
+    }
+
+    fn start_project_search(&mut self) {
+        let Some(request) = (|| {
+            let state = self.project_search.as_mut()?;
+            state.generation = state.generation.wrapping_add(1);
+            if state.query.trim().is_empty() {
+                state.results.clear();
+                state.files.clear();
+                state.selected = 0;
+                state.running = false;
+                state.done = false;
+                state.truncated = false;
+                state.error = None;
+                state.status = "输入关键词开始搜索".to_string();
+                return None;
+            }
+            state.results.clear();
+            state.files.clear();
+            state.selected = 0;
+            state.running = true;
+            state.done = false;
+            state.truncated = false;
+            state.error = None;
+            state.status = "扫描中… 0 个文件 · 0 处".to_string();
+            Some(SearchRequest {
+                generation: state.generation,
+                root: state.root.clone(),
+                query: state.query.clone(),
+                options: state.options,
+                include_globs: file_search::split_globs(&state.include),
+                exclude_globs: file_search::split_globs(&state.exclude),
+                max_results: PROJECT_SEARCH_LIMIT,
+            })
+        })() else {
+            self.render();
+            return;
+        };
+        let service = self
+            .project_search_service
+            .get_or_insert_with(SearchService::new);
+        service.search(request);
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_SEARCH, 50, None);
+        }
+        self.render();
+    }
+
+    fn cancel_project_search(&mut self) -> bool {
+        let Some(state) = self.project_search.as_mut() else {
+            return false;
+        };
+        let Some(service) = &self.project_search_service else {
+            return false;
+        };
+        if state.running {
+            service.cancel(state.generation);
+            state.running = false;
+            state.status = "已取消".to_string();
+            return true;
+        }
+        if state.replacing {
+            service.cancel(state.replace_generation);
+            state.replacing = false;
+            state.status = "已取消替换".to_string();
+            return true;
+        }
+        false
+    }
+
+    fn poll_project_search(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(event) = self
+            .project_search_service
+            .as_ref()
+            .and_then(SearchService::try_recv)
+        {
+            changed |= self.apply_project_search_event(event);
+        }
+        let idle = self
+            .project_search
+            .as_ref()
+            .is_none_or(|state| !state.running && !state.replacing);
+        if idle {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
+            }
+        }
+        changed
+    }
+
+    fn apply_project_search_event(&mut self, event: SearchEvent) -> bool {
+        let mut notice = None;
+        let changed = {
+            let Some(state) = self.project_search.as_mut() else {
+                return false;
+            };
+            match event {
+                SearchEvent::Started { generation } if generation == state.generation => {
+                    state.status = "扫描中… 0 个文件 · 0 处".to_string();
+                    true
+                }
+                SearchEvent::Match { generation, found } if generation == state.generation => {
+                    state.results.push(found);
+                    true
+                }
+                SearchEvent::File { generation, file } if generation == state.generation => {
+                    state.files.insert(file.path.clone(), file);
+                    true
+                }
+                SearchEvent::Progress {
+                    generation,
+                    files,
+                    matches,
+                } if generation == state.generation => {
+                    state.status = format!("扫描中… {files} 个文件 · {matches} 处");
+                    true
+                }
+                SearchEvent::Done {
+                    generation,
+                    files,
+                    matches,
+                    truncated,
+                } if generation == state.generation => {
+                    state.running = false;
+                    state.done = true;
+                    state.truncated = truncated;
+                    state.status = format!(
+                        "{files} 个文件 · {matches} 处{}",
+                        if truncated { " · 已达上限" } else { "" }
+                    );
+                    true
+                }
+                SearchEvent::Cancelled { generation } if generation == state.generation => {
+                    state.running = false;
+                    state.status = "已取消".to_string();
+                    true
+                }
+                SearchEvent::Error { generation, error } if generation == state.generation => {
+                    state.running = false;
+                    state.error = Some(error);
+                    true
+                }
+                SearchEvent::Replaced {
+                    generation,
+                    path,
+                    matches,
+                    backup,
+                } if generation == state.replace_generation => {
+                    state.replaced_files += 1;
+                    state.replaced_matches += matches;
+                    state.status = format!(
+                        "替换中… {} 个文件 · {} 处 · {} → {}",
+                        state.replaced_files,
+                        state.replaced_matches,
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        backup
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| backup.display().to_string())
+                    );
+                    true
+                }
+                SearchEvent::ReplaceFailed {
+                    generation,
+                    path,
+                    error,
+                } if generation == state.replace_generation => {
+                    state.replace_failures += 1;
+                    if state.replace_first_error.is_none() {
+                        state.replace_first_error = Some(format!(
+                            "{}: {error}",
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string())
+                        ));
+                    }
+                    true
+                }
+                SearchEvent::ReplaceDone {
+                    generation,
+                    files,
+                    matches,
+                    skipped,
+                } if generation == state.replace_generation => {
+                    state.replacing = false;
+                    state.status =
+                        format!("替换完成：{files} 个文件 · {matches} 处 · 跳过 {skipped}");
+                    state.results.clear();
+                    state.files.clear();
+                    state.selected = 0;
+                    state.done = false;
+                    state.running = false;
+                    if state.replace_failures > 0 {
+                        notice = Some(format!(
+                            "{} 个文件未能替换。首个错误：{}",
+                            state.replace_failures,
+                            state.replace_first_error.as_deref().unwrap_or("未知错误")
+                        ));
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if let Some(body) = notice {
+            self.show_notice("部分文件未替换", &body, dialog::Tone::Warning);
+        }
+        changed
+    }
+
+    fn project_search_cycle_focus(&mut self, delta: isize) {
+        let Some(state) = self.project_search.as_mut() else {
+            return;
+        };
+        let fields: &[ProjectSearchField] = if state.replace_mode {
+            &[
+                ProjectSearchField::Query,
+                ProjectSearchField::Replace,
+                ProjectSearchField::Include,
+                ProjectSearchField::Exclude,
+            ]
+        } else {
+            &[
+                ProjectSearchField::Query,
+                ProjectSearchField::Include,
+                ProjectSearchField::Exclude,
+            ]
+        };
+        let current = fields
+            .iter()
+            .position(|field| *field == state.focus)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).rem_euclid(fields.len() as isize) as usize;
+        state.focus = fields[next];
+    }
+
+    fn project_search_backspace(&mut self) -> bool {
+        let Some(state) = self.project_search.as_mut() else {
+            return false;
+        };
+        match state.focus {
+            ProjectSearchField::Query => {
+                state.query.pop();
+                true
+            }
+            ProjectSearchField::Replace => {
+                state.replacement.pop();
+                false
+            }
+            ProjectSearchField::Include => {
+                state.include.pop();
+                true
+            }
+            ProjectSearchField::Exclude => {
+                state.exclude.pop();
+                true
+            }
+        }
+    }
+
+    fn project_search_type(&mut self, character: char) {
+        let Some(state) = self.project_search.as_mut() else {
+            return;
+        };
+        let restart = match state.focus {
+            ProjectSearchField::Query => {
+                state.query.push(character);
+                true
+            }
+            ProjectSearchField::Replace => {
+                state.replacement.push(character);
+                false
+            }
+            ProjectSearchField::Include => {
+                state.include.push(character);
+                true
+            }
+            ProjectSearchField::Exclude => {
+                state.exclude.push(character);
+                true
+            }
+        };
+        if restart {
+            self.start_project_search();
+        } else {
+            self.render();
+        }
+    }
+
+    fn project_search_move(&mut self, delta: isize) {
+        let Some(state) = self.project_search.as_mut() else {
+            return;
+        };
+        if state.results.is_empty() {
+            return;
+        }
+        let next = (state.selected as isize + delta)
+            .clamp(0, state.results.len().saturating_sub(1) as isize) as usize;
+        state.selected = next;
+        self.render();
+    }
+
+    fn project_search_key(&mut self, key: u32, shift: bool) -> bool {
+        if self.project_search.is_none() {
+            return false;
+        }
+        match key {
+            0x1B => {
+                if !self.cancel_project_search() {
+                    self.close_project_search();
+                } else {
+                    self.render();
+                }
+            }
+            0x09 => {
+                self.project_search_cycle_focus(if shift { -1 } else { 1 });
+                self.render();
+            }
+            0x08 => {
+                if self.project_search_backspace() {
+                    self.start_project_search();
+                } else {
+                    self.render();
+                }
+            }
+            0x0D => {
+                let selected = self
+                    .project_search
+                    .as_ref()
+                    .map(|state| state.selected)
+                    .unwrap_or(0);
+                let has_results = self
+                    .project_search
+                    .as_ref()
+                    .is_some_and(|state| !state.results.is_empty());
+                if has_results {
+                    self.open_project_search_result(selected);
+                } else {
+                    self.start_project_search();
+                }
+            }
+            0x26 => self.project_search_move(-1),
+            0x28 => self.project_search_move(1),
+            0x21 => self.project_search_move(-10),
+            0x22 => self.project_search_move(10),
+            _ => return false,
+        }
+        true
+    }
+
+    fn open_project_search_result(&mut self, index: usize) {
+        let Some(found) = self
+            .project_search
+            .as_ref()
+            .and_then(|state| state.results.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        self.stop_project_search();
+        self.open_path_in_tab(found.path);
+        self.document
+            .select_char_offsets(found.match_start_char, found.match_end_char);
+        self.expand_fold_for_line(self.document.cursor().line);
+        self.follow_cursor_x = true;
+        self.sync_tsf_from_document();
+        self.focus_editor();
+        self.render();
+    }
+
+    fn toggle_project_search_option(&mut self, target: render::ProjectSearchTarget) {
+        let Some(state) = self.project_search.as_mut() else {
+            return;
+        };
+        match target {
+            render::ProjectSearchTarget::ToggleCase => {
+                state.options.case_sensitive = !state.options.case_sensitive;
+            }
+            render::ProjectSearchTarget::ToggleWord => {
+                state.options.whole_word = !state.options.whole_word;
+            }
+            render::ProjectSearchTarget::ToggleRegex => {
+                state.options.regex = !state.options.regex;
+            }
+            _ => return,
+        }
+        self.find_options = state.options;
+        self.start_project_search();
+    }
+
+    fn apply_project_search_target(&mut self, target: render::ProjectSearchTarget) {
+        match target {
+            render::ProjectSearchTarget::Close => self.close_project_search(),
+            render::ProjectSearchTarget::ToggleReplace => {
+                if let Some(state) = self.project_search.as_mut() {
+                    state.replace_mode = !state.replace_mode;
+                    state.focus = if state.replace_mode {
+                        ProjectSearchField::Replace
+                    } else {
+                        ProjectSearchField::Query
+                    };
+                }
+                self.render();
+            }
+            render::ProjectSearchTarget::Query => {
+                if let Some(state) = self.project_search.as_mut() {
+                    state.focus = ProjectSearchField::Query;
+                }
+                self.render();
+            }
+            render::ProjectSearchTarget::Replace => {
+                if let Some(state) = self.project_search.as_mut() {
+                    state.focus = ProjectSearchField::Replace;
+                }
+                self.render();
+            }
+            render::ProjectSearchTarget::Include => {
+                if let Some(state) = self.project_search.as_mut() {
+                    state.focus = ProjectSearchField::Include;
+                }
+                self.render();
+            }
+            render::ProjectSearchTarget::Exclude => {
+                if let Some(state) = self.project_search.as_mut() {
+                    state.focus = ProjectSearchField::Exclude;
+                }
+                self.render();
+            }
+            render::ProjectSearchTarget::Run => {
+                let running = self
+                    .project_search
+                    .as_ref()
+                    .is_some_and(|state| state.running);
+                if running {
+                    if self.cancel_project_search() {
+                        self.render();
+                    }
+                } else {
+                    self.start_project_search();
+                }
+            }
+            render::ProjectSearchTarget::ReplaceAll => self.request_project_replace(),
+            render::ProjectSearchTarget::ToggleCase
+            | render::ProjectSearchTarget::ToggleWord
+            | render::ProjectSearchTarget::ToggleRegex => {
+                self.toggle_project_search_option(target);
+            }
+            render::ProjectSearchTarget::Result(index) => {
+                self.open_project_search_result(index);
+            }
+        }
+    }
+
+    fn request_project_replace(&mut self) {
+        let Some(state) = self.project_search.as_ref() else {
+            return;
+        };
+        if !state.replace_mode || state.running || state.replacing || state.files.is_empty() {
+            return;
+        }
+        let mut files = 0usize;
+        let mut matches = 0usize;
+        let mut skipped = 0usize;
+        for (path, preview) in &state.files {
+            let dirty = (0..self.tabs.len()).any(|index| {
+                self.tab_path(index)
+                    .is_some_and(|open| paths_equal(&open, path))
+                    && self.tab_dirty(index)
+            });
+            if !preview.writable || dirty {
+                skipped += 1;
+            } else {
+                files += 1;
+                matches += preview.matches;
+            }
+        }
+        if files == 0 {
+            if let Some(state) = self.project_search.as_mut() {
+                state.status = format!("没有可替换文件 · 跳过 {skipped}");
+            }
+            self.render();
+            return;
+        }
+        let generation = state.generation;
+        self.dialog = Some(dialog::Dialog::confirm(
+            "跨文件替换",
+            format!(
+                "将在 {files} 个文件中替换 {matches} 处匹配。{skipped} 个文件只读或有未保存更改，将被跳过。写入前会创建恢复副本，并使用临时文件原子替换。"
+            ),
+            dialog::Tone::Warning,
+            "开始替换",
+            dialog::Intent::ReplaceInFiles { generation },
+        ));
+        self.dialog_hover = None;
+        self.dialog_pressed = None;
+        self.dialog_tab = None;
+        self.damage = Damage::Full;
+        self.render();
+    }
+
+    fn confirm_project_replace(&mut self, generation: u64) {
+        let dirty: Vec<PathBuf> = (0..self.tabs.len())
+            .filter(|index| self.tab_dirty(*index))
+            .filter_map(|index| self.tab_path(index))
+            .collect();
+        let Some(state) = self.project_search.as_mut() else {
+            return;
+        };
+        if state.generation != generation || !state.replace_mode {
+            state.status = "搜索结果已变化，请重新搜索".to_string();
+            self.render();
+            return;
+        }
+        let replace_generation = state.generation.wrapping_add(1);
+        let mut files = HashMap::new();
+        for (path, preview) in &state.files {
+            if preview.writable && !dirty.iter().any(|open| paths_equal(open, path)) {
+                files.insert(path.clone(), preview.stamp);
+            }
+        }
+        if files.is_empty() {
+            state.status = "没有可替换文件".to_string();
+            self.render();
+            return;
+        }
+        let request = ReplaceRequest {
+            generation: replace_generation,
+            query: state.query.clone(),
+            options: state.options,
+            replacement: state.replacement.clone(),
+            files,
+        };
+        state.replace_generation = replace_generation;
+        state.replacing = true;
+        state.replace_failures = 0;
+        state.replace_first_error = None;
+        state.replaced_files = 0;
+        state.replaced_matches = 0;
+        state.error = None;
+        state.status = "替换中…".to_string();
+        let service = self
+            .project_search_service
+            .get_or_insert_with(SearchService::new);
+        service.replace(request);
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_SEARCH, 50, None);
+        }
+        self.render();
+    }
+
     fn open_find(&mut self, replace: bool) {
+        self.stop_project_search();
         if !self.model.find_open {
             let selection = self.document.selection_text();
             if !selection.is_empty()
@@ -3846,6 +7765,7 @@ impl App {
         };
         self.find_index = index;
         self.document.select_char_offsets(found.start, found.end);
+        self.expand_fold_for_line(self.document.cursor().line);
         self.follow_cursor_x = true;
         self.find_count = format!(
             "{}/{}{}",
@@ -3910,14 +7830,30 @@ impl App {
             );
             return;
         }
+        let selection_start = self
+            .document
+            .selection_char_offsets()
+            .map(|(start, _)| start);
+        let previous_start = self
+            .find_matches
+            .get(self.find_index)
+            .map(|found| found.start);
         self.refresh_find_matches();
         if self.find_matches.is_empty() {
             self.find_count = "无结果".to_string();
             self.render();
             return;
         }
-        let index = self.find_index.min(self.find_matches.len() - 1);
+        let anchor = selection_start.or(previous_start);
+        let index = anchor
+            .and_then(|start| {
+                self.find_matches
+                    .iter()
+                    .position(|found| found.start == start)
+            })
+            .unwrap_or_else(|| self.find_index.min(self.find_matches.len() - 1));
         let found = self.find_matches[index];
+        self.find_index = index;
         let text = self.document.text();
         match search::replace_one(
             &text,
@@ -3929,13 +7865,10 @@ impl App {
             Ok(Some(replaced)) => {
                 let old_chars = text.chars().count();
                 let new_chars = replaced.chars().count();
-                let inserted = new_chars
-                    .saturating_sub(old_chars)
-                    .saturating_add(found.end - found.start);
+                let inserted = replaced_cursor_offset(found.start, found.end, old_chars, new_chars);
                 if self.document.replace_whole_text(&replaced).is_some() {
                     self.sync_tsf_from_document();
-                    self.document
-                        .select_char_offsets(found.start + inserted, found.start + inserted);
+                    self.document.select_char_offsets(inserted, inserted);
                     self.refresh_find_matches();
                     self.find_next();
                 }
@@ -3994,6 +7927,7 @@ impl App {
         match self.goto_text.trim().parse::<usize>() {
             Ok(line) if line > 0 => {
                 self.document.goto_line(line - 1);
+                self.expand_fold_for_line(self.document.cursor().line);
                 self.close_find();
             }
             _ => {
@@ -4054,6 +7988,7 @@ impl App {
     }
 
     fn save_document(&mut self, save_as: bool) -> bool {
+        let old_backup_key = Self::backup_key(self.tabs[self.active_tab].backup_id, &self.document);
         let needs_path = save_as || self.document.path().is_none();
         let path = if needs_path {
             let Some(path) = pick_save_file(self.hwnd, self.document.path()) else {
@@ -4071,6 +8006,10 @@ impl App {
         match result {
             Ok(()) => {
                 self.record_recent(&path);
+                self.delete_backup_for_key(&old_backup_key);
+                let new_key =
+                    Self::backup_key(self.tabs[self.active_tab].backup_id, &self.document);
+                self.delete_backup_for_key(&new_key);
                 let stamp = self.document.disk_stamp();
                 self.tabs[self.active_tab].external_ack = stamp;
                 self.tabs[self.active_tab].external_missing_ack = false;
@@ -4094,6 +8033,54 @@ impl App {
 
     fn new_document(&mut self) {
         self.add_document_tab(Document::new());
+    }
+
+    fn open_new_window(&mut self) -> Result<(), String> {
+        let started = Instant::now();
+        let instance: HINSTANCE = unsafe {
+            GetModuleHandleW(None)
+                .map_err(|error| error.to_string())?
+                .into()
+        };
+        let hwnd = create_window(instance).map_err(|error| error.to_string())?;
+        configure_window(hwnd, self.settings.dark);
+        let factory = render::factory().map_err(|error| error.to_string())?;
+        let renderer = Renderer::new().map_err(|error| error.to_string())?;
+        let params = Params::new_window(self.settings.dark);
+        let prefetched = Prefetched {
+            settings: self.settings.clone(),
+            factory,
+            renderer,
+        };
+        let app = Box::new(
+            App::new(
+                params,
+                hwnd,
+                started,
+                0.0,
+                vec![("new_window", 0.0)],
+                prefetched,
+                self.shared.clone(),
+                true,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let pointer = Box::into_raw(app);
+        register_pointer(pointer);
+        register_window(hwnd);
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
+            DragAcceptFiles(hwnd, true);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = UpdateWindow(hwnd);
+            (*pointer).start_tsf();
+            (*pointer).schedule_startup_update_check();
+            if std::env::var_os("NIB_NO_FOREGROUND").is_none() {
+                let _ = SetForegroundWindow(hwnd);
+            }
+            let _ = SetFocus(Some(hwnd));
+        }
+        Ok(())
     }
 
     fn on_timer(&mut self, id: usize) {
@@ -4123,6 +8110,18 @@ impl App {
                 let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE_STARTUP);
             }
             self.start_update_check(true);
+        } else if id == TIMER_BACKUP {
+            if !self.backup_enabled {
+                return;
+            }
+            self.ensure_backup_service();
+            if let Some(service) = &self.backup {
+                if !self.backup_scan_requested {
+                    self.backup_scan_requested = service.request_scan();
+                }
+            }
+            self.poll_backup_events();
+            self.maybe_queue_backups();
         } else if id == TIMER_SYNTAX {
             let changed = self.poll_syntax();
             self.maybe_request_syntax();
@@ -4149,6 +8148,28 @@ impl App {
                     }
                 }
             }
+        } else if id == TIMER_SEARCH {
+            if self.poll_project_search() {
+                self.render();
+            }
+        } else if id == TIMER_WRAP {
+            self.poll_wrap();
+        } else if id == TIMER_FOLD {
+            self.poll_fold();
+            if self.fold.pending {
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_FOLD, 120, None);
+                }
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_FOLD);
+                }
+                self.schedule_fold_parse();
+            }
+        } else if id == TIMER_WORD_INDEX {
+            self.request_word_index();
+        } else if id == TIMER_WORD_POLL {
+            self.poll_word_index();
         }
     }
 
@@ -4171,20 +8192,47 @@ impl App {
             }
             return;
         }
+        if self.completion_open {
+            let (x, y, width, height) = self.completion_rect;
+            if logical_x >= x && logical_x <= x + width && logical_y >= y && logical_y <= y + height
+            {
+                let first = self.completion_selected.saturating_sub(7);
+                let row = ((logical_y - (y + 4.0)) / 22.0).floor().max(0.0) as usize;
+                let index = first + row;
+                if index < self.completion_items.len() {
+                    self.completion_selected = index;
+                    self.accept_word_completion();
+                }
+                return;
+            }
+            self.close_word_completion();
+            self.render();
+        }
         if self.command_open {
             if !self.command_contains(logical_x, logical_y, logical_width, logical_height) {
                 self.close_command_palette();
             } else if let Some(index) =
                 self.command_hit_at(logical_x, logical_y, logical_width, logical_height)
             {
-                if let Some(action) = self.filtered_actions().get(index).copied() {
-                    self.execute_action(action);
+                match self.command_mode {
+                    CommandMode::Actions => {
+                        if let Some(action) = self.filtered_actions().get(index).copied() {
+                            self.execute_action(action);
+                        }
+                    }
+                    CommandMode::Encoding => {
+                        if let Some(command) = self.filtered_encoding_commands().get(index).copied()
+                        {
+                            self.execute_encoding_command(command);
+                        }
+                    }
                 }
             }
             return;
         }
         if self.settings_open {
-            let layout = self.renderer.settings_layout(logical_width, logical_height);
+            let mut layout = self.renderer.settings_layout(logical_width, logical_height);
+            layout.shortcut_scroll = self.settings_scroll;
             let inside = logical_x >= layout.x
                 && logical_x < layout.x + layout.width
                 && logical_y >= layout.y
@@ -4215,18 +8263,19 @@ impl App {
                         let (line_height, advance) = render::editor_metrics(self.font_size);
                         self.line_height = line_height;
                         self.mono_advance = advance;
-                        let _ = self.settings.save();
+                        self.persist_settings();
                         self.render();
                     }
                     render::SettingsTarget::LineWidth(slot) => {
                         self.settings_selected = 2;
                         self.settings.line_width = LINE_WIDTH_PRESETS[slot];
                         self.line_width = self.settings.line_width;
-                        let _ = self.settings.save();
+                        self.persist_settings();
                         self.render();
                     }
                     render::SettingsTarget::Shortcut(slot) => {
                         self.settings_selected = 3 + slot;
+                        self.ensure_settings_selection_visible();
                         if let Some(action) = Action::ALL.get(slot).copied() {
                             self.shortcut_capture = Some(action);
                         }
@@ -4252,14 +8301,19 @@ impl App {
         }
         if let Some(hit) = self.tab_hit_at(logical_x, logical_y) {
             match hit {
-                TabHit::Tab(index) => self.activate_tab(index),
+                TabHit::Tab(index) => {
+                    self.tab_drag = Some((index, logical_x, false));
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                    self.activate_tab(index);
+                }
                 TabHit::Close(index) => self.close_tab(index),
                 TabHit::Plus => self.new_document(),
             }
             return;
         }
         let status_top = logical_height - STATUS_HEIGHT;
-        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
         if logical_y >= status_top {
             if let Some(target) = self.renderer.status_target_at(
                 logical_width,
@@ -4273,7 +8327,16 @@ impl App {
             }
             return;
         }
-        if logical_x >= logical_width - 12.0 && logical_y >= editor_top {
+        let sidebar_w = if self.sidebar_visible {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        let active_rect = self.active_editor_rect();
+        if logical_x >= active_rect.right - 12.0
+            && logical_y >= active_rect.top
+            && logical_y < active_rect.bottom
+        {
             if self.scrollbar_thumb_at(logical_y) {
                 self.scrollbar_dragging = true;
                 unsafe {
@@ -4284,16 +8347,11 @@ impl App {
             }
             return;
         }
-        let sidebar_w = if self.sidebar_visible {
-            self.sidebar_width
-        } else {
-            0.0
-        };
         if self.model.max_scroll_x > 0.5
-            && logical_y >= status_top - 12.0
-            && logical_y < status_top
-            && logical_x >= ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH
-            && logical_x < logical_width - 12.0
+            && logical_y >= active_rect.bottom - 12.0
+            && logical_y < active_rect.bottom
+            && logical_x >= active_rect.left + GUTTER_WIDTH
+            && logical_x < active_rect.right - 12.0
         {
             if let Some((thumb_left, thumb_width, _, _, _)) = self.hscrollbar_metrics() {
                 if logical_x >= thumb_left && logical_x < thumb_left + thumb_width {
@@ -4309,6 +8367,44 @@ impl App {
             }
             return;
         }
+        if self.project_search.is_some() {
+            let sidebar_right = ACTIVITY_WIDTH + sidebar_w;
+            let on_edge =
+                self.sidebar_visible && (logical_x - sidebar_right).abs() <= SIDEBAR_DRAG_EDGE;
+            if self.sidebar_visible
+                && logical_x >= ACTIVITY_WIDTH
+                && logical_x < sidebar_right
+                && logical_y >= TITLE_HEIGHT
+                && logical_y < status_top
+                && !on_edge
+            {
+                let (selected, replace_mode) = self
+                    .project_search
+                    .as_ref()
+                    .map(|state| (state.selected, state.replace_mode))
+                    .unwrap_or((0, false));
+                let layout = render::project_search_layout(
+                    ACTIVITY_WIDTH,
+                    self.sidebar_width,
+                    TITLE_HEIGHT,
+                    status_top,
+                    replace_mode,
+                );
+                let first = if selected >= layout.visible_rows {
+                    selected + 1 - layout.visible_rows
+                } else {
+                    0
+                };
+                if let Some(target) = layout.target_at(logical_x, logical_y, first) {
+                    self.apply_project_search_target(target);
+                }
+                return;
+            }
+            if logical_x >= sidebar_right && logical_y < status_top {
+                self.stop_project_search();
+                self.focus_editor();
+            }
+        }
         if let Some(button) = render::ui_button_at(
             logical_x,
             logical_y,
@@ -4321,13 +8417,16 @@ impl App {
             self.ui_hover = Some(button);
             self.ui_pressed = Some(button);
             match button {
-                render::UiButton::Activity(0) | render::UiButton::Activity(3) => {
+                render::UiButton::Activity(0) | render::UiButton::Activity(2) => {
+                    if self.project_search.is_some() {
+                        self.stop_project_search();
+                        self.focus_editor();
+                    }
                     self.sidebar_visible = !self.sidebar_visible;
                     self.render();
                 }
-                render::UiButton::Activity(1) => self.open_find(false),
-                render::UiButton::Activity(2) => self.open_command_palette(),
-                render::UiButton::Activity(4) => self.open_settings(),
+                render::UiButton::Activity(1) => self.open_command_palette(),
+                render::UiButton::Activity(3) => self.open_settings(),
                 render::UiButton::SidebarAction(0) => self.new_document(),
                 render::UiButton::SidebarAction(1) => {
                     self.tree_children.clear();
@@ -4426,6 +8525,15 @@ impl App {
             self.apply_find_hit(hit);
             return;
         }
+        if let Some(pane) = self.pane_at(logical_x, logical_y) {
+            if pane != self.active_pane_index() {
+                self.switch_active_pane(pane);
+            }
+        }
+        if let Some(line) = self.fold_marker_at(logical_x, logical_y) {
+            self.toggle_fold_at(line);
+            return;
+        }
         if let Some(position) = self.editor_position_at(x, y) {
             let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
             if self.model.find_open {
@@ -4460,7 +8568,6 @@ impl App {
             self.title_hover = Some(action);
             self.title_pressed = Some(action);
             match action {
-                render::TitleAction::Settings => self.open_settings(),
                 render::TitleAction::Theme => self.toggle_theme(),
                 render::TitleAction::Search => self.open_find(false),
                 render::TitleAction::Minimize => unsafe {
@@ -4487,6 +8594,7 @@ impl App {
                 self.render();
             }
             render::StatusTarget::Update => self.trigger_update_action(),
+            render::StatusTarget::Info(1 | 2) => self.open_encoding_palette(),
             render::StatusTarget::Info(_) => self.open_command_palette(),
             render::StatusTarget::Settings => self.open_settings(),
             render::StatusTarget::Theme => self.toggle_theme(),
@@ -4507,7 +8615,6 @@ impl App {
         let width = self.target_size.0 as f32 / self.scale.max(0.1);
         let height = self.target_size.1 as f32 / self.scale.max(0.1);
         let status_top = height - STATUS_HEIGHT;
-        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
         if self.dialog.is_some() {
             return if self
                 .dialog_layout()
@@ -4520,7 +8627,8 @@ impl App {
             };
         }
         if self.settings_open {
-            let layout = self.renderer.settings_layout(width, height);
+            let mut layout = self.renderer.settings_layout(width, height);
+            layout.shortcut_scroll = self.settings_scroll;
             return if layout.target_at(x, y, settings::ACTION_COUNT).is_some() {
                 IDC_HAND
             } else {
@@ -4574,21 +8682,20 @@ impl App {
         {
             return IDC_IBEAM;
         }
-        let sidebar_w = if self.sidebar_visible {
-            self.sidebar_width
-        } else {
-            0.0
-        };
-        let code_x = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
-        if y >= editor_top
-            && y < status_top
+        let pane = self
+            .pane_at(x, y)
+            .unwrap_or_else(|| self.active_pane_index());
+        let rect = self.editor_rects()[pane];
+        let code_x = rect.left + GUTTER_WIDTH + 8.0;
+        if y >= rect.top
+            && y < rect.bottom
                 - if self.model.max_scroll_x > 0.5 {
                     12.0
                 } else {
                     0.0
                 }
             && x >= code_x
-            && x < width - 12.0
+            && x < rect.right - 12.0
         {
             return IDC_IBEAM;
         }
@@ -4611,14 +8718,21 @@ impl App {
     }
 
     fn scrollbar_metrics(&self) -> Option<(f32, f32, f32, f32, f32)> {
-        let height = self.target_size.1 as f32 / self.scale;
-        let total = self.document.line_count();
+        let total = if self.wrap_active() {
+            self.wrap_index
+                .as_ref()
+                .map(WrapIndex::total_rows)
+                .unwrap_or_else(|| self.document.line_count())
+        } else {
+            self.document.line_count()
+        };
         let visible = self.visible_rows();
         if total <= visible {
             return None;
         }
-        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
-        let status_top = height - STATUS_HEIGHT;
+        let rect = self.active_editor_rect();
+        let editor_top = rect.top;
+        let status_top = rect.bottom;
         let track_top = editor_top + 6.0;
         let track_height = (status_top - 6.0 - track_top).max(1.0);
         let thumb_height = (track_height * visible as f32 / total as f32)
@@ -4645,20 +8759,25 @@ impl App {
         let travel = (track_height - thumb_height).max(1.0);
         let fraction = ((y - track_top - thumb_height / 2.0) / travel).clamp(0.0, 1.0);
         let line = (fraction * max_scroll).round() as usize;
-        self.document.goto_line(line);
-        self.sync_tsf_from_document();
+        if self.wrap_active() {
+            if let Some(index) = &self.wrap_index {
+                let logical = index.line_for_row(line);
+                self.document.goto_line(logical);
+                self.model.top_line = index.row_for_line(logical);
+            } else {
+                self.model.top_line = line;
+            }
+            self.sync_tsf_from_document();
+        } else {
+            self.document.goto_line(line);
+            self.sync_tsf_from_document();
+        }
         self.render();
     }
 
     fn editor_code_width(&self) -> f32 {
-        let width = self.target_size.0 as f32 / self.scale.max(0.1);
-        let sidebar_w = if self.sidebar_visible {
-            self.sidebar_width
-        } else {
-            0.0
-        };
-        let code_left = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
-        (width - code_left - 16.0).max(1.0)
+        let rect = self.active_editor_rect();
+        (rect.right - rect.left - GUTTER_WIDTH - 24.0).max(1.0)
     }
 
     fn hscrollbar_metrics(&self) -> Option<(f32, f32, f32, f32, f32)> {
@@ -4666,14 +8785,9 @@ impl App {
         if max_scroll <= 0.5 {
             return None;
         }
-        let width = self.target_size.0 as f32 / self.scale;
-        let sidebar_w = if self.sidebar_visible {
-            self.sidebar_width
-        } else {
-            0.0
-        };
-        let track_left = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 6.0;
-        let track_width = (width - 14.0 - track_left).max(1.0);
+        let rect = self.active_editor_rect();
+        let track_left = rect.left + GUTTER_WIDTH + 6.0;
+        let track_width = (rect.right - 14.0 - track_left).max(1.0);
         let code_w = self.editor_code_width();
         let content_width = code_w + max_scroll;
         let thumb_width = (track_width * (code_w / content_width))
@@ -4709,6 +8823,11 @@ impl App {
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
+        if let Some((from, start_x, moved)) = self.tab_drag {
+            let logical_x = x as f32 / self.scale;
+            self.tab_drag = Some((from, start_x, moved || (logical_x - start_x).abs() > 4.0));
+            return;
+        }
         if self.scrollbar_dragging {
             let height = self.target_size.1 as f32 / self.scale;
             self.scroll_at(y as f32 / self.scale, height);
@@ -4758,7 +8877,8 @@ impl App {
         let width = self.target_size.0 as f32 / self.scale;
         let height = self.target_size.1 as f32 / self.scale;
         if self.settings_open {
-            let layout = self.renderer.settings_layout(width, height);
+            let mut layout = self.renderer.settings_layout(width, height);
+            layout.shortcut_scroll = self.settings_scroll;
             let settings_hover = layout.target_at(logical_x, logical_y, settings::ACTION_COUNT);
             if settings_hover != self.settings_hover {
                 self.settings_hover = settings_hover;
@@ -4773,7 +8893,7 @@ impl App {
         } else {
             render::title_action_at(width, TITLE_HEIGHT, logical_x, logical_y)
         };
-        let ui_hover = if overlay {
+        let ui_hover = if overlay || self.project_search.is_some() {
             None
         } else {
             render::ui_button_at(
@@ -4838,6 +8958,10 @@ impl App {
 
     fn finish_mouse_selection(&mut self) {
         self.mouse_selecting = false;
+        if self.tab_drag.is_some() {
+            self.finish_tab_drag();
+            return;
+        }
         if self.dialog.is_some() {
             let pressed = self.dialog_pressed.take();
             if let Some(index) = pressed {
@@ -4883,7 +9007,7 @@ impl App {
                 let _ = ReleaseCapture();
             }
             self.settings.sidebar_width = self.sidebar_width.round() as u32;
-            let _ = self.settings.save();
+            self.persist_settings();
             self.render();
             return;
         }
@@ -4911,27 +9035,36 @@ impl App {
 
     fn tab_hit_at(&self, x: f32, y: f32) -> Option<TabHit> {
         let logical_width = self.target_size.0 as f32 / self.scale;
-        tab_hit_layout(
+        tab_hit_layout_scroll(
             x,
             y,
             logical_width,
             self.sidebar_visible,
             self.sidebar_width,
             self.tabs.len(),
+            self.tab_scroll,
         )
     }
 
     fn recent_hit_at(&self, x: f32, y: f32) -> Option<usize> {
-        let sidebar_x = ACTIVITY_WIDTH;
-        if x < sidebar_x || x >= sidebar_x + self.sidebar_width {
+        if !self
+            .model
+            .document
+            .as_ref()
+            .is_some_and(|document| document.welcome)
+        {
             return None;
         }
-        let list_y = TITLE_HEIGHT + 40.0 + 28.0 + 10.0 + 10.0 * 24.0 + 8.0 + 24.0;
-        let count = self.recent.len().min(8);
-        if count == 0 || y < list_y || y >= list_y + count as f32 * 24.0 {
-            return None;
-        }
-        Some(((y - list_y) / 24.0) as usize)
+        let rect = self.active_editor_rect();
+        welcome_recent_hit(
+            x,
+            y,
+            rect.left,
+            rect.right,
+            rect.top,
+            rect.bottom,
+            self.recent.len(),
+        )
     }
 
     fn column_selection(&self) -> Option<((usize, usize), (usize, usize))> {
@@ -5087,7 +9220,7 @@ impl App {
     }
 
     fn command_layout(&self, width: f32, height: f32) -> render::CommandLayout {
-        let count = self.filtered_actions().len();
+        let count = self.command_count();
         self.renderer
             .command_layout(width, height, count, self.command_selected)
     }
@@ -5114,7 +9247,8 @@ impl App {
     }
 
     fn settings_hit_at(&self, x: f32, y: f32, width: f32, height: f32) -> Option<usize> {
-        let layout = self.renderer.settings_layout(width, height);
+        let mut layout = self.renderer.settings_layout(width, height);
+        layout.shortcut_scroll = self.settings_scroll;
         if x < layout.x
             || x >= layout.x + layout.width
             || y < layout.y + layout.header_height
@@ -5134,7 +9268,11 @@ impl App {
         if y < layout.shortcut_top {
             return None;
         }
-        let row = ((y - layout.shortcut_top) / layout.shortcut_row_height) as usize;
+        if y >= layout.update_top - 26.0 {
+            return None;
+        }
+        let row = ((y - layout.shortcut_top + layout.shortcut_scroll.max(0.0))
+            / layout.shortcut_row_height) as usize;
         let column = if x < layout.x + 24.0 + layout.column_width {
             0
         } else {
@@ -5170,13 +9308,13 @@ impl App {
                 self.line_height = line_height;
                 self.mono_advance = advance;
                 self.max_content_px = 0.0;
-                let _ = self.settings.save();
+                self.persist_settings();
                 self.render();
             }
             _ => {
                 self.settings.line_width = LINE_WIDTH_PRESETS[slot];
                 self.line_width = self.settings.line_width;
-                let _ = self.settings.save();
+                self.persist_settings();
                 self.render();
             }
         }
@@ -5218,7 +9356,39 @@ impl App {
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
-        if self.dialog.is_some() || self.settings_open || self.command_open {
+        if self.dialog.is_some() || self.command_open {
+            return;
+        }
+        if self.settings_open {
+            let (_, max_scroll) = self.settings_shortcut_viewport();
+            let step = (delta as f32 / 120.0) * 56.0;
+            self.settings_scroll = (self.settings_scroll - step).clamp(0.0, max_scroll);
+            self.damage = Damage::Full;
+            self.render();
+            return;
+        }
+        let mut point = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut point);
+            let _ = ScreenToClient(self.hwnd, &mut point);
+        }
+        let logical_x = point.x as f32 / self.scale;
+        let logical_y = point.y as f32 / self.scale;
+        if let Some(pane) = self.pane_at(logical_x, logical_y) {
+            if pane != self.active_pane_index() {
+                self.switch_active_pane(pane);
+            }
+        }
+        let editor_x = ACTIVITY_WIDTH
+            + if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+        if logical_x >= editor_x
+            && (TITLE_HEIGHT..TITLE_HEIGHT + TABBAR_HEIGHT).contains(&logical_y)
+        {
+            self.scroll_tabs(delta);
             return;
         }
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
@@ -5233,11 +9403,42 @@ impl App {
         }
         for _ in 0..steps.unsigned_abs() {
             if steps > 0 {
-                self.document.move_up(false);
+                if self.wrap_active() {
+                    self.move_wrap_vertical(-1, false);
+                } else {
+                    self.document.move_up(false);
+                }
             } else {
-                self.document.move_down(false);
+                if self.wrap_active() {
+                    self.move_wrap_vertical(1, false);
+                } else {
+                    self.document.move_down(false);
+                }
             }
         }
+        self.render();
+    }
+
+    fn scroll_tabs(&mut self, delta: i16) {
+        let width = self.target_size.0 as f32 / self.scale;
+        let editor_x = ACTIVITY_WIDTH
+            + if self.sidebar_visible {
+                self.sidebar_width
+            } else {
+                0.0
+            };
+        let count = self.tabs.len();
+        if count == 0 {
+            return;
+        }
+        let tab_w = render::tab_width(width - editor_x - 44.0, count);
+        let gap = 4.0;
+        let viewport = (width - 44.0 - (editor_x + 4.0)).max(0.0);
+        let total = count as f32 * (tab_w + gap) - gap;
+        let max_scroll = (total - viewport).max(0.0);
+        let step = (delta as f32 / 120.0) * (tab_w + gap) * 0.75;
+        self.tab_scroll = (self.tab_scroll - step).clamp(0.0, max_scroll);
+        self.damage = Damage::Full;
         self.render();
     }
 
@@ -5255,23 +9456,63 @@ impl App {
         }
         let logical_x = x as f32 / self.scale;
         let logical_y = y as f32 / self.scale;
-        let editor_top = TITLE_HEIGHT + TABBAR_HEIGHT;
-        let status_top = self.target_size.1 as f32 / self.scale - STATUS_HEIGHT;
-        let sidebar_w = if self.sidebar_visible {
-            self.sidebar_width
-        } else {
-            0.0
-        };
-        let code_x = ACTIVITY_WIDTH + sidebar_w + GUTTER_WIDTH + 8.0;
-        if logical_y < editor_top || logical_y >= status_top || logical_x < code_x {
+        let rect = self.active_editor_rect();
+        let code_x = rect.left + GUTTER_WIDTH + 8.0;
+        if logical_y < rect.top || logical_y >= rect.bottom || logical_x < code_x {
             return None;
         }
-        let row = ((logical_y - editor_top) / self.line_height).floor() as usize;
+        let row = ((logical_y - rect.top) / self.line_height).floor() as usize;
+        if self.wrap_active() {
+            if let Some(index) = &self.wrap_index {
+                let visual_row = self.model.top_line + row;
+                let line = index.line_for_row(visual_row);
+                let line_row = index.row_for_line(line);
+                let text = self.document.line_text(line);
+                let segments = wrap::segments_for_line(&text, index.width_cells);
+                let segment = segments
+                    .get(visual_row.saturating_sub(line_row))
+                    .copied()
+                    .unwrap_or_else(|| {
+                        segments
+                            .last()
+                            .copied()
+                            .unwrap_or(wrap::WrapSegment { start: 0, end: 0 })
+                    });
+                let segment_text = line_segment_text(&text, segment.start, segment.end);
+                let cells = ((logical_x - code_x) / self.mono_advance).max(0.0).round() as usize;
+                let column = segment.start + wrap::column_for_visual_x(&segment_text, cells);
+                return Some(nib_core::Position::new(line, column));
+            }
+        }
         let line = (self.model.top_line + row).min(self.document.line_count().saturating_sub(1));
-        let column = ((logical_x - code_x + self.model.scroll_x) / self.mono_advance)
+        let cells = ((logical_x - code_x + self.model.scroll_x) / self.mono_advance)
             .max(0.0)
             .round() as usize;
+        let text = self.document.line_text(line);
+        let column = wrap::column_for_visual_x(&text, cells);
         Some(nib_core::Position::new(line, column))
+    }
+
+    fn fold_marker_at(&self, x: f32, y: f32) -> Option<usize> {
+        let rect = self.active_editor_rect();
+        if y < rect.top
+            || y >= rect.bottom
+            || x < rect.left + GUTTER_WIDTH - 20.0
+            || x >= rect.left + GUTTER_WIDTH
+        {
+            return None;
+        }
+        let row = ((y - rect.top) / self.line_height).floor() as usize;
+        let visual_row = self.model.top_line + row;
+        let line = if self.wrap_active() {
+            self.wrap_index
+                .as_ref()
+                .map(|index| index.line_for_row(visual_row))
+                .unwrap_or(visual_row)
+        } else {
+            visual_row
+        };
+        self.fold.range_starting_at(line).is_some().then_some(line)
     }
 
     fn hit_test(&self, x: i32, y: i32) -> LRESULT {
@@ -5302,7 +9543,7 @@ impl App {
             HTBOTTOM
         } else {
             let title = (TITLE_HEIGHT * self.scale).round() as i32;
-            if y < rect.top + title && x < rect.right - (200.0 * self.scale) as i32 {
+            if y < rect.top + title && x < rect.right - (184.0 * self.scale) as i32 {
                 HTCAPTION
             } else {
                 HTCLIENT
@@ -5323,6 +9564,14 @@ impl App {
         renders.sort_by(|a, b| a.total_cmp(b));
         let mut input_renders = self.input_render_ms.clone();
         input_renders.sort_by(|a, b| a.total_cmp(b));
+        let mut pres = self.pre_ms.clone();
+        pres.sort_by(|a, b| a.total_cmp(b));
+        let mut syncs = self.sync_ms.clone();
+        syncs.sort_by(|a, b| a.total_cmp(b));
+        let mut draws = self.draw_ms.clone();
+        draws.sort_by(|a, b| a.total_cmp(b));
+        let mut tsfs = self.tsf_ms.clone();
+        tsfs.sort_by(|a, b| a.total_cmp(b));
         let mut flushes = self.flush_ms.clone();
         flushes.sort_by(|a, b| a.total_cmp(b));
         let mut blits = self.blit_ms.clone();
@@ -5403,7 +9652,7 @@ impl App {
             .map(|(_, private_mb, ws_mb)| (*private_mb, *ws_mb))
             .unwrap_or((0.0, 0.0));
         let json = format!(
-            "{{\"first_frame_unix_ms\":{first},\"pre_main_ms\":{:.3},\"startup_ms\":{startup_ms:.3},\"frames\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"max_ms\":{:.3},\"render_p50_ms\":{:.3},\"render_p95_ms\":{:.3},\"input_render_p50_ms\":{:.3},\"input_render_p95_ms\":{:.3},\"flush_p50_ms\":{:.3},\"flush_p95_ms\":{:.3},\"blit_p50_ms\":{:.3},\"blit_p95_ms\":{:.3},\"inputs\":{},\"key_p50_ms\":{:.3},\"key_p95_ms\":{:.3},\"key_max_ms\":{:.3},\"private_mb\":{private_mb:.2},\"ws_mb\":{ws_mb:.2},\"memory\":[{memory}],\"extra\":\"{}\"}}\n",
+            "{{\"first_frame_unix_ms\":{first},\"pre_main_ms\":{:.3},\"startup_ms\":{startup_ms:.3},\"frames\":{},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"max_ms\":{:.3},\"render_p50_ms\":{:.3},\"render_p95_ms\":{:.3},\"input_render_p50_ms\":{:.3},\"input_render_p95_ms\":{:.3},\"pre_p50_ms\":{:.3},\"pre_p95_ms\":{:.3},\"sync_p50_ms\":{:.3},\"sync_p95_ms\":{:.3},\"draw_p50_ms\":{:.3},\"draw_p95_ms\":{:.3},\"tsf_p50_ms\":{:.3},\"tsf_p95_ms\":{:.3},\"flush_p50_ms\":{:.3},\"flush_p95_ms\":{:.3},\"blit_p50_ms\":{:.3},\"blit_p95_ms\":{:.3},\"inputs\":{},\"key_p50_ms\":{:.3},\"key_p95_ms\":{:.3},\"key_max_ms\":{:.3},\"private_mb\":{private_mb:.2},\"ws_mb\":{ws_mb:.2},\"memory\":[{memory}],\"extra\":\"{}\"}}\n",
             self.pre_main_ms,
             frames.len(),
             percentile(&frames, 0.50),
@@ -5414,6 +9663,14 @@ impl App {
             percentile(&renders, 0.95),
             percentile(&input_renders, 0.50),
             percentile(&input_renders, 0.95),
+            percentile(&pres, 0.50),
+            percentile(&pres, 0.95),
+            percentile(&syncs, 0.50),
+            percentile(&syncs, 0.95),
+            percentile(&draws, 0.50),
+            percentile(&draws, 0.95),
+            percentile(&tsfs, 0.50),
+            percentile(&tsfs, 0.95),
             percentile(&flushes, 0.50),
             percentile(&flushes, 0.95),
             percentile(&blits, 0.50),
@@ -5527,12 +9784,16 @@ fn paths_equal(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }
-    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => left
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&right.to_string_lossy()),
+    fn comparable(path: &Path) -> String {
+        let text = path.to_string_lossy();
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        let mut text = text.replace('/', "\\");
+        if text.len() > 3 {
+            text.truncate(text.trim_end_matches('\\').len());
+        }
+        text
     }
+    comparable(left).eq_ignore_ascii_case(&comparable(right))
 }
 
 fn pick_open_file(hwnd: HWND) -> Option<PathBuf> {
@@ -5553,6 +9814,24 @@ fn pick_open_file(hwnd: HWND) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(wide_to_string(&file)))
+}
+
+fn pick_folder(hwnd: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().unwrap_or_default();
+        let _ = dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        let _ = dialog.SetTitle(windows::core::w!("选择文件夹"));
+        if dialog.Show(Some(hwnd)).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let value = name.to_string().ok()?;
+        CoTaskMemFree(Some(name.0 as *const _));
+        Some(PathBuf::from(value))
+    }
 }
 
 fn pick_save_file(hwnd: HWND, initial: Option<&Path>) -> Option<PathBuf> {
@@ -5583,6 +9862,27 @@ fn pick_save_file(hwnd: HWND, initial: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from(wide_to_string(&file)))
 }
 
+fn kill_all_timers(hwnd: HWND) {
+    for id in ALL_TIMERS {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), id);
+        }
+    }
+}
+
+struct WindowDataGuard {
+    hwnd: HWND,
+    pointer: isize,
+}
+
+impl Drop for WindowDataGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self.pointer);
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(
     hwnd: HWND,
     message: u32,
@@ -5591,9 +9891,17 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     let pointer = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
     if pointer == 0 {
+        if message == WM_DESTROY {
+            kill_all_timers(hwnd);
+            if unregister_window(hwnd) == 0 {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+        }
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
-    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer) };
+    let _guard = WindowDataGuard { hwnd, pointer };
     let app = unsafe { &mut *(pointer as *mut App) };
     match message {
         WM_PAINT => {
@@ -5722,15 +10030,16 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            kill_all_timers(hwnd);
             unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER_SCROLL);
-                let _ = KillTimer(Some(hwnd), TIMER_DEADLINE);
-                let _ = KillTimer(Some(hwnd), TIMER_IME);
-                let _ = KillTimer(Some(hwnd), TIMER_DISK);
-                let _ = KillTimer(Some(hwnd), TIMER_SYNTAX);
-                let _ = KillTimer(Some(hwnd), TIMER_UPDATE_STARTUP);
-                PostQuitMessage(0);
+                if unregister_window(hwnd) == 0 {
+                    PostQuitMessage(0);
+                }
             }
+            LRESULT(0)
+        }
+        NIB_SHARED_CHANGED => {
+            app.apply_shared_change();
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
@@ -5847,6 +10156,11 @@ fn run_app(
         "window_configured",
         boot_started.elapsed().as_secs_f64() * 1000.0,
     ));
+    let shared = Rc::new(RefCell::new(SharedUi {
+        settings: prefetched.settings.clone(),
+        recent: Vec::new(),
+        epoch: 0,
+    }));
     let app = Box::new(App::new(
         params,
         hwnd,
@@ -5854,8 +10168,12 @@ fn run_app(
         pre_main_ms,
         phases,
         prefetched,
+        shared,
+        false,
     )?);
     let pointer = Box::into_raw(app);
+    register_pointer(pointer);
+    register_window(hwnd);
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer as isize);
         if let Ok(value) = std::env::var("NIB_OPEN_FIND") {
@@ -5898,8 +10216,7 @@ fn run_app(
 
     let mut message = MSG::default();
     'main: loop {
-        let app = unsafe { &mut *pointer };
-        if app.auto_scroll {
+        if unsafe { (*pointer).auto_scroll } {
             loop {
                 let mut pending = MSG::default();
                 if unsafe { PeekMessageW(&mut pending, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -5915,8 +10232,8 @@ fn run_app(
                 break;
             }
             let frame_started = Instant::now();
-            app.render();
-            if app.params.render_dc {
+            unsafe { (*pointer).render() };
+            if unsafe { (*pointer).params.render_dc } {
                 let target = Duration::from_micros(15_500);
                 if let Some(remaining) = target.checked_sub(frame_started.elapsed()) {
                     std::thread::sleep(remaining);
@@ -5930,6 +10247,18 @@ fn run_app(
         if result.0 == -1 || result.0 == 0 {
             break;
         }
+        let app = unsafe {
+            if message.hwnd.0.is_null() {
+                &mut *pointer
+            } else {
+                let raw = GetWindowLongPtrW(message.hwnd, GWLP_USERDATA) as *mut App;
+                if raw.is_null() {
+                    &mut *pointer
+                } else {
+                    &mut *raw
+                }
+            }
+        };
         let mut eaten = false;
         if message.message == WM_KEYDOWN || message.message == WM_SYSKEYDOWN {
             app.mark_input();
@@ -5969,15 +10298,18 @@ fn run_app(
         }
     }
 
-    let app = unsafe { Box::from_raw(pointer) };
-    app.write_summary();
-    let com_initialized = app.com_initialized;
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-    }
-    drop(app);
-    if com_initialized {
-        unsafe { CoUninitialize() };
+    let pointers = app_registry()
+        .lock()
+        .map(|mut registry| std::mem::take(&mut *registry))
+        .unwrap_or_default();
+    for pointer in pointers {
+        let app = unsafe { Box::from_raw(pointer as *mut App) };
+        app.write_summary();
+        let com_initialized = app.com_initialized;
+        drop(app);
+        if com_initialized {
+            unsafe { CoUninitialize() };
+        }
     }
     unsafe { timeEndPeriod(1) };
     Ok(())
@@ -6326,6 +10658,10 @@ fn capture_document(scene: CaptureScene, top_line: usize) -> DocumentView {
             title: "未命名".to_string(),
             lines: vec![String::new()],
             total_lines: 1,
+            total_rows: 1,
+            logical_lines: vec![0],
+            segment_starts: vec![0],
+            segment_last: vec![true],
             welcome: true,
             cursor: (0, 0),
             selection: None,
@@ -6348,6 +10684,7 @@ fn capture_document(scene: CaptureScene, top_line: usize) -> DocumentView {
             find_replace_focus: false,
             extra_cursors: Vec::new(),
             syntax: vec![Vec::new()],
+            fold_markers: HashMap::new(),
         };
     }
     let all: Vec<String> = CAPTURE_CODE.iter().map(|line| line.to_string()).collect();
@@ -6375,6 +10712,10 @@ fn capture_document(scene: CaptureScene, top_line: usize) -> DocumentView {
     }
     DocumentView {
         title: "render.rs".to_string(),
+        total_rows: all.len(),
+        logical_lines: (top_line..top_line + lines.len()).collect(),
+        segment_starts: vec![0; lines.len()],
+        segment_last: vec![true; lines.len()],
         lines,
         total_lines: all.len(),
         welcome: false,
@@ -6418,6 +10759,7 @@ fn capture_document(scene: CaptureScene, top_line: usize) -> DocumentView {
         find_replace_focus: false,
         extra_cursors: Vec::new(),
         syntax,
+        fold_markers: HashMap::new(),
     }
 }
 
@@ -6528,6 +10870,7 @@ fn capture_model(params: &Params) -> Model {
         tabs,
         hover_tab: None,
         hover_tab_close: false,
+        tab_scroll: 0.0,
         title_hover: None,
         title_pressed: None,
         status_hover: None,
@@ -6535,6 +10878,7 @@ fn capture_model(params: &Params) -> Model {
         ui_pressed: None,
         settings_hover: None,
         settings_pressed: None,
+        settings_scroll: 0.0,
         update_badge: None,
         recent_files: ["render.rs", "document.rs", "README.md"]
             .into_iter()
@@ -6553,10 +10897,12 @@ fn capture_model(params: &Params) -> Model {
         tree_entries: capture_tree_entries(params.scene == CaptureScene::Tree),
         tree_filter: String::new(),
         tree_filter_focus: false,
+        project_search: None,
         scrollbar_hover: params.scene == CaptureScene::Tree,
         hscrollbar_hover: false,
         maximized: false,
         command_palette,
+        completion: None,
         settings_page,
         dialog: match params.scene {
             CaptureScene::Dialog => Some(render::DialogView {
@@ -6579,6 +10925,7 @@ fn capture_model(params: &Params) -> Model {
             }),
             _ => None,
         },
+        split: None,
     }
 }
 
@@ -6663,10 +11010,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_horizontal_scroll, edit_damage, ime_commit_required, include_bracket_match,
-        save_png, tab_hit_layout, Damage, TabHit, ACTIVITY_WIDTH, SIDEBAR_WIDTH, TITLE_HEIGHT,
+        auto_pair_is_suppressed, auto_pair_should_skip, compute_horizontal_scroll, edit_damage,
+        filter_completion_words, ime_commit_required, include_bracket_match, line_comment_token,
+        matching_pair, moved_tab_active, paths_equal, remember_closed_tab, replaced_cursor_offset,
+        save_png, tab_hit_layout, tab_hit_layout_scroll, tab_insert_index_at_position,
+        welcome_recent_hit, Damage, Document, LanguageId, PaneState, Settings, SharedUi, TabHit,
+        WrapIndex, ACTIVITY_WIDTH, SIDEBAR_WIDTH, TITLE_HEIGHT,
     };
+    use std::cell::RefCell;
     use std::io::BufReader;
+    use std::path::PathBuf;
+    use std::rc::Rc;
 
     #[test]
     fn tab_hit_uses_the_visible_sidebar_width() {
@@ -6720,10 +11074,185 @@ mod tests {
     }
 
     #[test]
+    fn tab_hit_respects_horizontal_scroll() {
+        let y = TITLE_HEIGHT + 10.0;
+        let x = ACTIVITY_WIDTH + 12.0;
+        assert_eq!(
+            tab_hit_layout_scroll(x, y, 500.0, false, SIDEBAR_WIDTH, 10, 0.0),
+            Some(TabHit::Tab(0))
+        );
+        assert_eq!(
+            tab_hit_layout_scroll(x, y, 500.0, false, SIDEBAR_WIDTH, 10, 100.0),
+            Some(TabHit::Tab(1))
+        );
+    }
+
+    #[test]
+    fn tab_insert_position_uses_centers_and_end_boundary() {
+        let start = ACTIVITY_WIDTH + 4.0;
+        assert_eq!(
+            tab_insert_index_at_position(start + 47.0, 4, 96.0, 4.0, start),
+            0
+        );
+        assert_eq!(
+            tab_insert_index_at_position(start + 48.0, 4, 96.0, 4.0, start),
+            1
+        );
+        assert_eq!(
+            tab_insert_index_at_position(start + 147.0, 4, 96.0, 4.0, start),
+            1
+        );
+        assert_eq!(
+            tab_insert_index_at_position(start + 148.0, 4, 96.0, 4.0, start),
+            2
+        );
+        assert_eq!(
+            tab_insert_index_at_position(start + 247.0, 4, 96.0, 4.0, start),
+            2
+        );
+        assert_eq!(
+            tab_insert_index_at_position(start + 248.0, 4, 96.0, 4.0, start),
+            3
+        );
+        assert_eq!(
+            tab_insert_index_at_position(start + 348.0, 4, 96.0, 4.0, start),
+            4
+        );
+    }
+
+    #[test]
+    fn active_tab_follows_drag_reorder() {
+        assert_eq!(moved_tab_active(0, 1, 0), 1);
+        assert_eq!(moved_tab_active(1, 0, 1), 0);
+        assert_eq!(moved_tab_active(0, 1, 2), 2);
+        assert_eq!(moved_tab_active(2, 0, 0), 1);
+        assert_eq!(moved_tab_active(1, 0, 2), 2);
+    }
+
+    #[test]
+    fn closed_tab_stack_deduplicates_and_caps_entries() {
+        let mut closed = Vec::new();
+        let first = PathBuf::from(r"D:\work\first.txt");
+        let second = PathBuf::from(r"D:\work\second.txt");
+        remember_closed_tab(&mut closed, first.clone());
+        remember_closed_tab(&mut closed, second.clone());
+        remember_closed_tab(&mut closed, first.clone());
+        assert_eq!(closed, vec![second.clone(), first.clone()]);
+
+        for index in 0..25 {
+            remember_closed_tab(
+                &mut closed,
+                PathBuf::from(format!(r"D:\work\extra-{index}.txt")),
+            );
+        }
+        assert_eq!(closed.len(), 20);
+        assert_eq!(closed.last(), Some(&PathBuf::from(r"D:\work\extra-24.txt")));
+    }
+
+    #[test]
     fn ime_commit_only_runs_with_active_composition() {
         assert!(!ime_commit_required(None));
         assert!(ime_commit_required(Some((0, 0))));
         assert!(ime_commit_required(Some((3, 5))));
+    }
+
+    #[test]
+    fn auto_pair_covers_brackets_and_quotes() {
+        assert_eq!(matching_pair('('), Some(('(', ')')));
+        assert_eq!(matching_pair('{'), Some(('{', '}')));
+        assert_eq!(matching_pair('"'), Some(('"', '"')));
+        assert_eq!(matching_pair('x'), None);
+    }
+
+    #[test]
+    fn auto_pair_skips_existing_closers_before_quote_guard() {
+        assert!(auto_pair_should_skip('"', Some('"')));
+        assert!(auto_pair_should_skip('`', Some('`')));
+        assert!(auto_pair_should_skip(')', Some(')')));
+        assert!(!auto_pair_should_skip('(', Some(')')));
+        assert!(!auto_pair_should_skip('[', Some(']')));
+        assert!(!auto_pair_should_skip('{', Some('}')));
+        assert!(!auto_pair_should_skip('"', Some('a')));
+        assert!(auto_pair_is_suppressed('"', Some('a')));
+        assert!(auto_pair_is_suppressed('\'', Some('_')));
+        assert!(!auto_pair_is_suppressed('(', Some('a')));
+    }
+
+    #[test]
+    fn line_comment_tokens_match_language_syntax() {
+        assert_eq!(line_comment_token(LanguageId::Rust), Some("//"));
+        assert_eq!(line_comment_token(LanguageId::Python), Some("#"));
+        assert_eq!(line_comment_token(LanguageId::Sql), Some("--"));
+    }
+
+    #[test]
+    fn replacement_cursor_accounts_for_shorter_and_longer_replacements() {
+        // abc -> xy: two replacement characters, match 10..13.
+        assert_eq!(replaced_cursor_offset(10, 13, 100, 99), 12);
+        // abc -> longer text through capture expansion.
+        assert_eq!(replaced_cursor_offset(10, 13, 100, 108), 21);
+        assert_eq!(replaced_cursor_offset(0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn welcome_recent_hits_only_cover_rendered_cards() {
+        let left = 100.0;
+        let right = 900.0;
+        let top = 100.0;
+        let bottom = 600.0;
+        let center_x = (left + right) / 2.0;
+        let center_y = (top + bottom) / 2.0 - 58.0;
+        assert_eq!(
+            welcome_recent_hit(
+                center_x - 120.0,
+                center_y + 150.0,
+                left,
+                right,
+                top,
+                bottom,
+                5
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            welcome_recent_hit(
+                center_x - 120.0 + 118.0,
+                center_y + 150.0,
+                left,
+                right,
+                top,
+                bottom,
+                5
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            welcome_recent_hit(center_x, center_y + 100.0, left, right, top, bottom, 5),
+            None
+        );
+        assert_eq!(
+            welcome_recent_hit(
+                center_x - 128.0 + 3.0 * 118.0,
+                center_y + 150.0,
+                left,
+                right,
+                top,
+                bottom,
+                5
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn completion_filter_is_prefix_based_and_bounded() {
+        let words = ["alpha", "alphabet", "beta", "Alpha"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let items = filter_completion_words(&words, "alp");
+        assert_eq!(items, vec!["Alpha", "alpha", "alphabet"]);
+        assert!(filter_completion_words(&words, "zzz").is_empty());
     }
 
     #[test]
@@ -6797,5 +11326,144 @@ mod tests {
         let (followed, _, _) =
             compute_horizontal_scroll(scroll_x, sticky, 200.0, 0.0, 0.0, 800.0, 8.0, true);
         assert!((followed - 0.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn paths_equal_avoids_filesystem_canonicalization() {
+        assert!(paths_equal(
+            PathBuf::from(r"D:\Nib\README.md").as_path(),
+            PathBuf::from(r"d:\nib\readme.md").as_path()
+        ));
+        assert!(paths_equal(
+            PathBuf::from(r"\\?\D:\Nib\src\main.rs").as_path(),
+            PathBuf::from(r"D:\Nib\src\main.rs").as_path()
+        ));
+        assert!(!paths_equal(
+            PathBuf::from(r"D:\Nib\a.rs").as_path(),
+            PathBuf::from(r"D:\Nib\b.rs").as_path()
+        ));
+    }
+
+    #[test]
+    fn shared_window_settings_have_one_writer_and_isolated_documents() {
+        let shared = Rc::new(RefCell::new(SharedUi {
+            settings: Settings::default(),
+            recent: Vec::new(),
+            epoch: 0,
+        }));
+        let mut first_document = Document::from_text("first window");
+        let mut second_document = Document::from_text("second window");
+        {
+            let mut shared = shared.borrow_mut();
+            shared.settings.font_size = 15.0;
+            shared.settings.dark = true;
+            shared.epoch += 1;
+        }
+        assert_eq!(shared.borrow().settings.font_size, 15.0);
+        assert!(shared.borrow().settings.dark);
+        first_document.insert("A");
+        second_document.insert("B");
+        assert_eq!(first_document.text(), "Afirst window");
+        assert_eq!(second_document.text(), "Bsecond window");
+    }
+
+    #[test]
+    fn split_panes_keep_independent_view_state_and_share_one_document() {
+        let mut document = Document::from_text("one\ntwo\nthree\nfour");
+        document.set_cursor(nib_core::Position::new(0, 2), false);
+        let left = PaneState {
+            top_line: 0,
+            scroll_x: 0.0,
+            wrap: false,
+            view: document.view_snapshot(),
+            ..PaneState::default()
+        };
+        document.select_char_offsets(6, 9);
+        let right = PaneState {
+            top_line: 2,
+            scroll_x: 24.0,
+            wrap: true,
+            view: document.view_snapshot(),
+            ..PaneState::default()
+        };
+
+        document.restore_view(&left.view);
+        assert_eq!(document.cursor(), nib_core::Position::new(0, 2));
+        assert!(document.selection().is_none());
+        assert_eq!(left.top_line, 0);
+        assert_eq!(right.top_line, 2);
+        assert_eq!(right.scroll_x, 24.0);
+        assert!(right.wrap);
+
+        document.restore_view(&right.view);
+        assert!(document.selection().is_some());
+
+        let before = document.text();
+        document.insert("X");
+        assert_ne!(document.text(), before);
+        document.undo();
+        assert_eq!(document.text(), before);
+    }
+
+    #[test]
+    fn split_wrap_index_and_fold_hidden_lines_do_not_mutate_text() {
+        let mut document =
+            Document::from_text("fn main() {\n  let value = 1;\n  value\n}\nfn other() {}\n");
+        let text = document.text();
+        let snapshot = document.wrap_snapshot().unwrap();
+        let hidden = vec![false, false, true, true, false, false];
+        let index =
+            WrapIndex::build_with_hidden(&snapshot, document.revision(), 12, &hidden, &|| true)
+                .unwrap();
+        assert!(index.total_rows() <= document.line_count());
+        assert_eq!(index.line_for_row(0), 0);
+        assert!(index.row_for_line(4) >= 1);
+
+        document.set_cursor(nib_core::Position::new(4, 0), false);
+        let right = document.view_snapshot();
+        document.restore_view(&right);
+        assert_eq!(document.text(), text);
+    }
+
+    #[test]
+    fn cloned_wrap_indexes_follow_the_same_edit() {
+        let mut document = Document::from_text(
+            "short line one\nshort line two\nshort line three\nshort line four\n",
+        );
+        let snapshot = document.wrap_snapshot().unwrap();
+        let index =
+            WrapIndex::build_with_hidden(&snapshot, document.revision(), 8, &[], &|| true).unwrap();
+        let mut left = index.clone();
+        let mut right = index;
+
+        document.set_cursor(nib_core::Position::new(1, 0), false);
+        document.insert("a much longer replacement line with many words\n");
+        let change = document.last_change().unwrap();
+        let revision = document.revision();
+        let start_line = document
+            .position_for_char_offset(change.start)
+            .unwrap()
+            .line;
+        let end_line = document
+            .position_for_char_offset(change.new_end)
+            .unwrap()
+            .line;
+        let line_count = document.line_count();
+        let snapshot = document.wrap_snapshot().unwrap();
+        let edit = || crate::wrap::WrapEdit {
+            start_line,
+            new_end_line: end_line,
+            new_line_count: line_count,
+        };
+
+        assert!(left.apply_change(&snapshot, revision, 8, edit(), &[]));
+        assert!(right.apply_change(&snapshot, revision, 8, edit(), &[]));
+        assert_eq!(left.revision, revision);
+        assert_eq!(right.revision, revision);
+        assert_eq!(left.total_rows(), right.total_rows());
+        assert_eq!(
+            left.row_for_line(line_count.saturating_sub(1)),
+            right.row_for_line(line_count.saturating_sub(1))
+        );
     }
 }

@@ -5,6 +5,8 @@ use std::hint::black_box;
 use criterion::{criterion_group, criterion_main, Criterion};
 use nib_core::Position;
 
+#[path = "../src/atomic.rs"]
+mod atomic;
 #[path = "../src/document.rs"]
 mod document;
 

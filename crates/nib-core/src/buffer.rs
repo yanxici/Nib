@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use ropey::Rope;
 
@@ -16,6 +17,56 @@ use crate::Position;
 pub struct Buffer {
     rope: Rope,
     index: RefCell<LineIndex>,
+}
+
+pub struct BufferSnapshot {
+    rope: Rope,
+    starts: OnceLock<Vec<usize>>,
+}
+
+impl BufferSnapshot {
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn len_lines(&self) -> usize {
+        self.line_starts().len()
+    }
+
+    pub fn line_text(&self, line: usize) -> Option<String> {
+        let starts = self.line_starts();
+        let start = *starts.get(line)?;
+        let mut end = starts
+            .get(line + 1)
+            .copied()
+            .unwrap_or_else(|| self.rope.len_chars());
+        if end > start {
+            if self.rope.char(end - 1) == '\n' {
+                end -= 1;
+            }
+            if end > start && self.rope.char(end - 1) == '\r' {
+                end -= 1;
+            }
+        }
+        Some(self.rope.slice(start..end).to_string())
+    }
+
+    fn line_starts(&self) -> &[usize] {
+        self.starts.get_or_init(|| {
+            let mut starts = Vec::with_capacity(self.rope.len_lines());
+            starts.push(0);
+            let mut offset = 0usize;
+            for chunk in self.rope.chunks() {
+                for character in chunk.chars() {
+                    offset += 1;
+                    if character == '\n' {
+                        starts.push(offset);
+                    }
+                }
+            }
+            starts
+        })
+    }
 }
 
 struct LineIndex {
@@ -53,6 +104,13 @@ impl Buffer {
 
     pub fn len_utf16(&self) -> usize {
         self.rope.len_utf16_cu()
+    }
+
+    pub fn snapshot(&self) -> BufferSnapshot {
+        BufferSnapshot {
+            rope: self.rope.clone(),
+            starts: OnceLock::new(),
+        }
     }
 
     pub fn char_to_utf16(&self, char_offset: usize) -> usize {
@@ -258,6 +316,20 @@ mod tests {
         assert_eq!(buffer.line_text(1).as_deref(), Some("b"));
         assert_eq!(buffer.line_text(2).as_deref(), Some(""));
         assert_eq!(buffer.char_to_position(3), Some(Position::new(1, 0)));
+    }
+
+    #[test]
+    fn snapshot_splits_only_on_newline_like_the_buffer() {
+        let text = "a\u{2028}b\u{000C}c\nnext";
+        let buffer = Buffer::from_text(text);
+        let snapshot = buffer.snapshot();
+        assert_eq!(snapshot.len_lines(), buffer.len_lines());
+        assert_eq!(snapshot.len_lines(), 2);
+        assert_eq!(
+            snapshot.line_text(0).as_deref(),
+            Some("a\u{2028}b\u{000C}c")
+        );
+        assert_eq!(snapshot.line_text(1).as_deref(), Some("next"));
     }
 
     #[test]

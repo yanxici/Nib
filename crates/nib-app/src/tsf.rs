@@ -73,6 +73,8 @@ pub struct TextState {
     pub line_prefix_width: f32,
     /// Document line containing the caret.
     pub caret_line: usize,
+    pub caret_visual_row: usize,
+    pub visual: Vec<VisualSegment>,
     pub pending_edits: Vec<StateEdit>,
     pub pending_selection: Option<(i32, i32)>,
     pub revision: u64,
@@ -100,6 +102,15 @@ pub struct LineLayout {
     pub starts: Vec<usize>,
     pub ends: Vec<usize>,
     pub prefix_width: f32,
+    pub visual: Vec<VisualSegment>,
+    pub caret_visual_row: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VisualSegment {
+    pub start: usize,
+    pub end: usize,
+    pub row: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -127,6 +138,8 @@ impl TextState {
             line_ends: vec![len],
             line_prefix_width: 0.0,
             caret_line: 0,
+            caret_visual_row: 0,
+            visual: Vec::new(),
             pending_edits: Vec::new(),
             pending_selection: None,
             revision: 0,
@@ -167,6 +180,8 @@ impl TextState {
         self.line_starts = layout.starts;
         self.line_ends = layout.ends;
         self.line_prefix_width = layout.prefix_width.max(0.0);
+        self.visual = layout.visual;
+        self.caret_visual_row = layout.caret_visual_row;
         self.selection = (
             selection.0.clamp(start, self.window_end) as i32,
             selection.1.clamp(start, self.window_end) as i32,
@@ -208,6 +223,7 @@ impl TextState {
         }
         self.line_starts = starts;
         self.line_ends = ends;
+        self.visual.clear();
     }
 
     fn acp_to_doc(&self, acp: i32) -> usize {
@@ -233,6 +249,33 @@ impl TextState {
     /// Map an absolute document UTF-16 offset to a screen rectangle origin.
     fn doc_to_screen(&self, doc: usize) -> (i32, i32) {
         let doc = doc.clamp(self.window_start, self.window_end);
+        if !self.visual.is_empty() {
+            let index = self
+                .visual
+                .partition_point(|segment| segment.start <= doc)
+                .saturating_sub(1);
+            let segment = self.visual[index.min(self.visual.len() - 1)];
+            let scan_start = segment.start.max(self.window_start).min(doc);
+            let mut scan = scan_start;
+            let mut width = if segment.start < self.window_start && scan_start == self.window_start
+            {
+                self.line_prefix_width
+            } else {
+                0.0
+            };
+            while scan < doc {
+                let Some((character, units)) = self.char_at_window_offset(scan - self.window_start)
+                else {
+                    break;
+                };
+                width += char_width_units(character);
+                scan += units;
+            }
+            let x = self.screen_origin.0 + (width * self.advance).round() as i32;
+            let y = self.screen_origin.1
+                + (segment.row as i64 - self.caret_visual_row as i64) as i32 * self.line_height;
+            return (x, y);
+        }
         let index = self.line_index_for_doc(doc);
         let line_start = self.line_starts[index];
         let mut scan = line_start.max(self.window_start);
@@ -266,6 +309,42 @@ impl TextState {
         } else {
             0
         };
+        if !self.visual.is_empty() {
+            let target_row = (self.caret_visual_row as i64 + row_delta).max(0) as usize;
+            let segment = self
+                .visual
+                .iter()
+                .find(|segment| segment.row >= target_row)
+                .or_else(|| self.visual.last())
+                .copied()
+                .unwrap_or(VisualSegment {
+                    start: self.window_start,
+                    end: self.window_end,
+                    row: self.caret_visual_row,
+                });
+            let target = ((x - self.screen_origin.0) as f32 / self.advance.max(1.0)).max(0.0);
+            let mut scan = segment.start.max(self.window_start);
+            let mut width = if segment.start < self.window_start {
+                self.line_prefix_width
+            } else {
+                0.0
+            };
+            while scan < segment.end.min(self.window_end) {
+                let Some((character, units)) = self.char_at_window_offset(scan - self.window_start)
+                else {
+                    break;
+                };
+                let next = width + char_width_units(character);
+                if target < (width + next) * 0.5 {
+                    return scan.clamp(self.window_start, self.window_end);
+                }
+                width = next;
+                scan += units;
+            }
+            return scan
+                .min(segment.end)
+                .clamp(self.window_start, self.window_end);
+        }
         let index = (self.caret_line as i64 - self.line_first as i64 + row_delta)
             .clamp(0, self.line_starts.len().saturating_sub(1) as i64) as usize;
         let line_start = self.line_starts[index];
@@ -1296,6 +1375,8 @@ mod tests {
                 starts: vec![100],
                 ends: vec![105],
                 prefix_width: 0.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
             },
         );
         assert_eq!(state.window_len(), 5);
@@ -1320,6 +1401,8 @@ mod tests {
                 starts: vec![10],
                 ends: vec![14],
                 prefix_width: 0.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
             },
         );
         assert_eq!(state.acp_to_doc(-5), 10);
@@ -1343,6 +1426,8 @@ mod tests {
                 starts: vec![200, 204, 207],
                 ends: vec![202, 205, 208],
                 prefix_width: 0.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
             },
         );
         state.caret_line = 11;
@@ -1373,6 +1458,8 @@ mod tests {
                 starts: vec![0],
                 ends: vec![4],
                 prefix_width: 0.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
             },
         );
         state.caret_line = 0;
@@ -1398,6 +1485,8 @@ mod tests {
                 starts: vec![0],
                 ends: vec![2],
                 prefix_width: 0.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
             },
         );
         state.caret_line = 0;
@@ -1425,6 +1514,8 @@ mod tests {
                 starts: vec![0],
                 ends: vec![102],
                 prefix_width: 40.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
             },
         );
         state.caret_line = 0;
@@ -1448,6 +1539,8 @@ mod tests {
                 starts: vec![100, 103],
                 ends: vec![102, 105],
                 prefix_width: 0.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
             },
         );
         state.text.splice(3..3, "xy\n".encode_utf16());
@@ -1463,5 +1556,45 @@ mod tests {
         assert_eq!(state.doc_to_screen(106), (200, 340));
         assert_eq!(state.doc_to_screen(108), (220, 340));
         assert_eq!(state.screen_to_doc(215, 342), 108);
+    }
+
+    #[test]
+    fn visual_segments_reset_x_and_move_caret_between_wrapped_rows() {
+        let state = TextState::new(HWND::default(), "");
+        let mut state = state.borrow_mut();
+        let units: Vec<u16> = "abcdef".encode_utf16().collect();
+        state.set_window(
+            0,
+            units,
+            (4, 4),
+            LineLayout {
+                first: 0,
+                starts: vec![0],
+                ends: vec![6],
+                prefix_width: 0.0,
+                visual: vec![
+                    VisualSegment {
+                        start: 0,
+                        end: 3,
+                        row: 0,
+                    },
+                    VisualSegment {
+                        start: 3,
+                        end: 6,
+                        row: 1,
+                    },
+                ],
+                caret_visual_row: 1,
+            },
+        );
+        state.caret_line = 0;
+        state.screen_origin = (100, 40);
+        state.advance = 10.0;
+        state.line_height = 20;
+        assert_eq!(state.doc_to_screen(3), (100, 40));
+        assert_eq!(state.doc_to_screen(4), (110, 40));
+        assert_eq!(state.doc_to_screen(1), (110, 20));
+        assert_eq!(state.screen_to_doc(110, 42), 4);
+        assert_eq!(state.screen_to_doc(110, 22), 1);
     }
 }
