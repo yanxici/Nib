@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use windows::core::HSTRING;
+use windows::core::{BOOL, HSTRING};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
     ID2D1SimplifiedGeometrySink, D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
@@ -21,10 +21,10 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
     IDWriteTextLayout, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_HIT_TEST_METRICS,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
@@ -5864,6 +5864,49 @@ impl Renderer {
         }
     }
 
+    /// Map a horizontal point to the nearest caret column using the same
+    /// glyph metrics that draw the editor text.
+    pub fn column_for_x(&mut self, text: &str, x: f32, size: f32, advance: f32) -> usize {
+        let char_count = text.chars().count();
+        if char_count == 0 || x <= 0.0 {
+            return 0;
+        }
+        let width = self
+            .mono_text_advance(text, size, advance)
+            .unwrap_or(char_count as f32 * advance);
+        if x >= width {
+            return char_count;
+        }
+
+        let Ok(layout) = self.layout(text, size, true, TextAlign::Leading, 10_000.0, 100.0) else {
+            return ((x / advance.max(1.0)).round() as usize).min(char_count);
+        };
+        let mut trailing = BOOL::default();
+        let mut inside = BOOL::default();
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        if unsafe { layout.HitTestPoint(x, 50.0, &mut trailing, &mut inside, &mut metrics) }
+            .is_err()
+        {
+            return ((x / advance.max(1.0)).round() as usize).min(char_count);
+        }
+
+        let cluster_start = metrics.textPosition as usize;
+        let cluster_len = metrics.length.max(1) as usize;
+        let caret_utf16 = if trailing.as_bool() {
+            cluster_start.saturating_add(cluster_len)
+        } else {
+            cluster_start
+        };
+        let mut utf16 = 0usize;
+        for (column, character) in text.chars().enumerate() {
+            if utf16 >= caret_utf16 {
+                return column;
+            }
+            utf16 += character.len_utf16();
+        }
+        char_count
+    }
+
     fn format(
         &mut self,
         size: f32,
@@ -7025,6 +7068,25 @@ mod tests {
         assert_ne!(renderer.target_generation, generation);
         assert_ne!(renderer.brush_generation, renderer.target_generation);
         assert!(renderer.brush.is_none());
+    }
+
+    #[test]
+    fn hit_testing_mixed_cjk_line_end_reaches_the_last_character() {
+        let mut renderer = Renderer::new().expect("renderer");
+        let text = "read_registers函数需要三个参数：modbus句柄、寄存器地址、寄存器个数";
+        let size = 13.0;
+        let advance = 7.8;
+        let width = renderer
+            .mono_text_advance(text, size, advance)
+            .expect("text width");
+        assert_eq!(
+            renderer.column_for_x(text, width - 0.5, size, advance),
+            text.chars().count()
+        );
+        assert_eq!(
+            renderer.column_for_x(text, width + 80.0, size, advance),
+            text.chars().count()
+        );
     }
 
     #[test]

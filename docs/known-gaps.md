@@ -110,15 +110,15 @@ Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行�
 
 ## 打包与安全
 
-- 当前 v0.1.6 release：`target/release/nib-app.exe` 23,585,792 B，
-  SHA-256 `54CB6BAF406C3F478EB7917164CCEB5200472770BA8F363BDF4C528C61F6C0B7`。
+- 当前 v0.1.7 release：`target/release/nib-app.exe` 23,588,864 B，
+  SHA-256 `A899FB22C8F6BE5FAFA329C5854C175A8DDEDD81ECDC950847FCF42E00EE7E91`。
   历史 v0.1.3 release 为 11,411,968 B；增量主要来自 C#/PHP/Bash 等
   tree-sitter grammar 和关键词高亮使用的 `fancy-regex`。SQL 已改用内置
   344 KB grammar。
-- 便携包：`dist/Nib-0.1.6-portable.zip` 3,524,012 B，
-  SHA-256 `CC9ED5CA364600FED8166C523EF5FA9F6D5FBFD67C0735259A864AC89C97413A`。
-- 安装包：`dist/Nib-Setup-0.1.6.exe` 4,315,556 B，
-  SHA-256 `A7F8B00858AE7898D20267F4E9DC82F3883F4098B8138871D55A6DF9580AB162`。
+- 便携包：`dist/Nib-0.1.7-portable.zip` 3,525,350 B，
+  SHA-256 `F42F189B6B3F1D44C982DC00B9CA5C417A38789831106300085CADC644EC1927`。
+- 安装包：`dist/Nib-Setup-0.1.7.exe` 4,317,396 B，
+  SHA-256 `06779DF9426E400CA973CC74AD3235B076CBDF14A6A502FF6916A44EF5DFB58D`。
 - release 可执行文件和安装包均未签名，Authenticode 为 `NotSigned`。
   已预留 SignTool、证书 SHA-1、PFX 和时间戳环境变量，但本机没有证书。
 - 静默安装/卸载退出码均为 0，安装后启动约 532.067 ms，安装目录已删除。

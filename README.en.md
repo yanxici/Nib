@@ -22,7 +22,7 @@
 
 Nib is a native Windows text editor written from scratch in Rust. No Electron, no WebView: the window, text, caret, and overlays are drawn directly with Win32 / Direct2D / DirectWrite, while text input goes through TSF. It is not trying to be an IDE. It just tries to make opening, editing, and saving files feel fast and quiet.
 
-v0.1.6 ships as a **3.4 MB** portable zip or a **4.1 MB** installer. It includes tabs, a file tree, regex and cross-file search/replace, soft wrap, code folding, 20 built-in languages, split panes, multi-window support, multi-cursor editing, a command palette, light/dark themes, and in-app updates. Documents up to 50 MB stay editable with IME support; larger files open read-only.
+v0.1.7 ships as a **3.4 MB** portable zip or a **4.1 MB** installer. It includes tabs, a file tree, regex and cross-file search/replace, soft wrap, code folding, 20 built-in languages, split panes, multi-window support, multi-cursor editing, a command palette, light/dark themes, and in-app updates. Documents up to 50 MB stay editable with IME support; larger files open read-only.
 
 <p align="center">
   <a href="#why-nib">Why Nib</a> ·
@@ -74,12 +74,12 @@ v0.1.6 ships as a **3.4 MB** portable zip or a **4.1 MB** installer. It includes
 
 ## Download
 
-[**Download the latest v0.1.6 →**](https://github.com/yanxici/Nib/releases/latest)
+[**Download the latest v0.1.7 →**](https://github.com/yanxici/Nib/releases/latest)
 
 | Option | File | Notes |
 | --- | --- | --- |
-| Portable | `Nib-0.1.6-portable.zip` | Unzip and run. Settings, session, and data live in `NibData\` next to the executable |
-| Installer | `Nib-Setup-0.1.6.exe` | Installs to `%LOCALAPPDATA%\Programs\Nib`; settings live in `%APPDATA%\Nib` |
+| Portable | `Nib-0.1.7-portable.zip` | Unzip and run. Settings, session, and data live in `NibData\` next to the executable |
+| Installer | `Nib-Setup-0.1.7.exe` | Installs to `%LOCALAPPDATA%\Programs\Nib`; settings live in `%APPDATA%\Nib` |
 | Checksums | `SHA256SUMS.txt` | Verify with `Get-FileHash -Algorithm SHA256` |
 
 > [!WARNING]
@@ -132,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke_install.ps1
 ```
 
-`scripts\package.ps1` produces `dist\Nib-0.1.6-portable.zip`, `dist\Nib-Setup-0.1.6.exe`, and `dist\SHA256SUMS.txt`, then runs the portable smoke test. Building the installer requires Inno Setup 6; if `ISCC.exe` is missing, the script only builds the portable zip and prints a warning.
+`scripts\package.ps1` produces `dist\Nib-0.1.7-portable.zip`, `dist\Nib-Setup-0.1.7.exe`, and `dist\SHA256SUMS.txt`, then runs the portable smoke test. Building the installer requires Inno Setup 6; if `ISCC.exe` is missing, the script only builds the portable zip and prints a warning.
 
 ### Checks
 
@@ -148,7 +148,7 @@ You can also run `scripts\ci.ps1 -SkipBench` for formatting, Clippy, and tests i
 
 | Scenario | Measured | Notes |
 | --- | ---: | --- |
-| Portable zip / installer | 3.4 MB / 4.1 MB | v0.1.6 release (with 20 built-in grammars) |
+| Portable zip / installer | 3.4 MB / 4.1 MB | v0.1.7 release (with 20 built-in grammars) |
 | 100 MB read-only document load | 6.9–10.2 ms | mmap plus sparse line index; excludes first frame |
 | 100 MB read-only idle private | 19.2–20.8 MB | In-app sampling |
 | 100k-line continuous typing | render p95 5.3–7.8 ms; key p95 8.7–13.2 ms | Range across three reruns |

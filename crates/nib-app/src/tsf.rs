@@ -61,6 +61,8 @@ pub struct TextState {
     pub window_end: usize,
     /// Absolute document UTF-16 selection.
     pub selection: (i32, i32),
+    /// Last selection already reported to the TSF sink.
+    pub notified_selection: (i32, i32),
     /// Absolute document UTF-16 composition extent.
     pub composition: Option<(i32, i32)>,
     /// Document line index for `line_starts[0]`.
@@ -132,6 +134,7 @@ impl TextState {
             window_start: 0,
             window_end: len,
             selection: (len as i32, len as i32),
+            notified_selection: (len as i32, len as i32),
             composition: None,
             line_first: 0,
             line_starts: vec![0],
@@ -639,14 +642,26 @@ impl ITextStoreACP_Impl for Store_Impl {
         &self,
         acpteststart: i32,
         _acptestend: i32,
-        _cch: u32,
+        cch: u32,
         pacpresultstart: *mut i32,
         pacpresultend: *mut i32,
     ) -> windows::core::Result<()> {
+        let len = self.state.borrow().text.len() as i32;
+        let start = acpteststart.clamp(0, len);
+        let end = start.saturating_add(cch as i32);
         unsafe {
-            *pacpresultstart = acpteststart;
-            *pacpresultend = acpteststart;
+            if !pacpresultstart.is_null() {
+                *pacpresultstart = start;
+            }
+            if !pacpresultend.is_null() {
+                *pacpresultend = end;
+            }
         }
+        log(
+            &self.state,
+            "QueryInsert",
+            &format!("test={acpteststart} cch={cch} result={start}..{end}"),
+        );
         Ok(())
     }
 
@@ -702,6 +717,7 @@ impl ITextStoreACP_Impl for Store_Impl {
             let start = state.acp_to_doc(start_acp);
             let end = state.acp_to_doc(end_acp);
             state.selection = (start as i32, end as i32);
+            state.notified_selection = state.selection;
             state.pending_selection = Some((start as i32, end as i32));
             state.revision += 1;
             drop(state);
@@ -782,6 +798,7 @@ impl ITextStoreACP_Impl for Store_Impl {
         let doc_old_end = state.window_start + old_end;
         let doc_new_end = state.window_start + new_end;
         state.selection = (doc_new_end as i32, doc_new_end as i32);
+        state.notified_selection = state.selection;
         let selection = state.selection;
         state.pending_edits.push(StateEdit {
             start: doc_start,
@@ -868,6 +885,7 @@ impl ITextStoreACP_Impl for Store_Impl {
             let doc_old_end = state.window_start + end;
             let doc_new_end = state.window_start + new_end;
             state.selection = (doc_new_end as i32, doc_new_end as i32);
+            state.notified_selection = state.selection;
             let selection = state.selection;
             state.pending_edits.push(StateEdit {
                 start: doc_start,
@@ -1315,6 +1333,26 @@ impl Tsf {
         }
     }
 
+    pub fn notify_selection_change(&self) {
+        let sink = self.state.borrow().sink.clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        let selection = self.state.borrow().selection;
+        match unsafe { sink.OnSelectionChange() } {
+            Ok(()) => log(
+                &self.state,
+                "OnSelectionChange_notify",
+                &format!("selection={selection:?}"),
+            ),
+            Err(error) => log(
+                &self.state,
+                "OnSelectionChange_notify_failed",
+                &format!("{error}"),
+            ),
+        }
+    }
+
     pub fn notify_window_reset(&self, old_len: usize, new_len: usize) {
         let sink = self.state.borrow().sink.clone();
         let Some(sink) = sink else {
@@ -1360,6 +1398,20 @@ impl Drop for Tsf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_insert_reports_the_extended_character_range() {
+        let state = TextState::new(HWND::default(), "abc");
+        let store: ITextStoreACP = Store::new(state).into();
+        let mut start = 0;
+        let mut end = 0;
+        unsafe {
+            store
+                .QueryInsert(1, 1, 2, &mut start, &mut end)
+                .expect("query insert");
+        }
+        assert_eq!((start, end), (1, 3));
+    }
 
     #[test]
     fn maps_document_offsets_to_window_acp() {

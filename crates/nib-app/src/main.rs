@@ -65,9 +65,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC,
-    DeleteObject, EndPaint, GetDC, InvalidateRect, ReleaseDC, ScreenToClient, SelectObject,
-    UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
-    PAINTSTRUCT, SRCCOPY,
+    DeleteObject, EndPaint, GetDC, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC,
+    ScreenToClient, SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
@@ -103,11 +104,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer,
     LoadCursorW, LoadIconW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_SIZEWE, MSG,
-    PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM,
+    IDC_SIZEWE, MINMAXINFO, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
@@ -1129,7 +1131,9 @@ struct App {
     dc_surface: Option<DcSurface>,
     target_size: (u32, u32),
     target_scale: f32,
+    maximize_restore: Option<RECT>,
     model: Model,
+    welcome: bool,
     document: Document,
     tabs: Vec<TabSlot>,
     active_tab: usize,
@@ -1643,6 +1647,7 @@ impl App {
             }
             active_index = session.active.min(documents.len().saturating_sub(1));
         }
+        let welcome = documents.is_empty();
         if documents.is_empty() {
             documents.push(Document::new());
             active_index = 0;
@@ -1828,7 +1833,9 @@ impl App {
             dc_surface,
             target_size: (width, height),
             target_scale: scale,
+            maximize_restore: None,
             model,
+            welcome,
             document,
             tabs,
             active_tab: active_index,
@@ -2156,6 +2163,56 @@ impl App {
         if let Some(tsf) = &self.tsf {
             let _ = tsf.blur();
         }
+    }
+
+    fn toggle_maximize(&mut self) {
+        if unsafe { IsZoomed(self.hwnd).as_bool() } {
+            self.maximize_restore = None;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            self.model.maximized = false;
+            self.render();
+            return;
+        }
+        if let Some(restore) = self.maximize_restore.take() {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    None,
+                    restore.left,
+                    restore.top,
+                    restore.right - restore.left,
+                    restore.bottom - restore.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            self.model.maximized = false;
+            self.render();
+            return;
+        }
+        let Some(info) = monitor_info(self.hwnd) else {
+            return;
+        };
+        let mut current = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut current) }.is_err() {
+            return;
+        }
+        let work = info.rcWork;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                work.left,
+                work.top,
+                work.right - work.left,
+                work.bottom - work.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        self.maximize_restore = Some(current);
+        self.model.maximized = true;
+        self.render();
     }
 
     fn commit_ime_before_blur(&self) {
@@ -4429,6 +4486,7 @@ impl App {
     }
 
     fn add_document_tab(&mut self, document: Document) {
+        self.welcome = false;
         self.save_active_pane();
         let external_ack = document.disk_stamp();
         let backup_id = self.next_backup_id;
@@ -4830,6 +4888,7 @@ impl App {
         }
         if self.tabs.len() == 1 {
             self.document = Document::new();
+            self.welcome = true;
             let backup_id = self.next_backup_id;
             self.next_backup_id = self.next_backup_id.wrapping_add(1);
             self.tabs[0] = TabSlot {
@@ -5136,6 +5195,9 @@ impl App {
                     changed = true;
                 }
             }
+            if changed {
+                self.welcome = false;
+            }
             if !changed {
                 let target = pending_selection.unwrap_or(selection);
                 let cursor = self
@@ -5416,7 +5478,8 @@ impl App {
             logical_lines,
             segment_starts,
             segment_last,
-            welcome: self.document.path().is_none()
+            welcome: self.welcome
+                && self.document.path().is_none()
                 && self.document.line_count() == 1
                 && self.document.line_text(0).is_empty(),
             cursor: (cursor.line, cursor.column),
@@ -5500,7 +5563,8 @@ impl App {
         self.model.tree_filter = self.tree_filter.clone();
         self.model.tree_filter_focus = self.tree_filter_focus;
         self.model.scrollbar_hover = self.scrollbar_hover;
-        self.model.maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+        self.model.maximized =
+            self.maximize_restore.is_some() || unsafe { IsZoomed(self.hwnd).as_bool() };
         let active_path = self.document.path().map(Path::to_path_buf);
         self.model.tree_entries = self
             .tree_rows
@@ -6658,12 +6722,22 @@ impl App {
             return;
         };
         let (anchor_utf16, cursor_utf16) = tsf_selection_utf16(&self.document);
-        {
+        let notify_selection = {
             let mut guard = state.borrow_mut();
             let selection = (anchor_utf16, cursor_utf16);
             if guard.selection != selection {
                 guard.selection = selection;
                 guard.revision += 1;
+            }
+            let notify = guard.selection != guard.notified_selection;
+            if notify {
+                guard.notified_selection = guard.selection;
+            }
+            notify
+        };
+        if notify_selection {
+            if let Some(tsf) = &self.tsf {
+                tsf.notify_selection_change();
             }
         }
         let cursor_utf16 = cursor_utf16.max(0) as usize;
@@ -6706,6 +6780,9 @@ impl App {
     }
 
     fn insert_text_origin(&mut self, text: &str, _origin: InsertOrigin) {
+        if !text.is_empty() {
+            self.welcome = false;
+        }
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
         let before_dirty = self.document.is_dirty();
@@ -6738,6 +6815,7 @@ impl App {
     }
 
     fn insert_newline_auto(&mut self) {
+        self.welcome = false;
         let before_lines = self.document.line_count();
         let before_top = self.model.top_line;
         let before_dirty = self.document.is_dirty();
@@ -8255,6 +8333,7 @@ impl App {
     }
 
     fn new_document(&mut self) {
+        self.welcome = false;
         self.add_document_tab(Document::new());
     }
 
@@ -8801,14 +8880,7 @@ impl App {
                 render::TitleAction::Minimize => unsafe {
                     let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
                 },
-                render::TitleAction::Maximize => {
-                    let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
-                    unsafe {
-                        let _ =
-                            ShowWindow(self.hwnd, if maximized { SW_RESTORE } else { SW_MAXIMIZE });
-                    }
-                    self.render();
-                }
+                render::TitleAction::Maximize => self.toggle_maximize(),
                 render::TitleAction::Close => self.request_close(),
             }
         }
@@ -9675,7 +9747,7 @@ impl App {
         self.scroll_horizontal_by(delta_px);
     }
 
-    fn editor_position_at(&self, x: i32, y: i32) -> Option<nib_core::Position> {
+    fn editor_position_at(&mut self, x: i32, y: i32) -> Option<nib_core::Position> {
         if self.model.mode == Mode::Virtual {
             return None;
         }
@@ -9710,17 +9782,24 @@ impl App {
                             .unwrap_or(wrap::WrapSegment { start: 0, end: 0 })
                     });
                 let segment_text = line_segment_text(&text, segment.start, segment.end);
-                let cells = ((logical_x - code_x) / self.mono_advance).max(0.0).round() as usize;
-                let column = segment.start + wrap::column_for_visual_x(&segment_text, cells);
+                let column = segment.start
+                    + self.renderer.column_for_x(
+                        &segment_text,
+                        logical_x - code_x,
+                        self.font_size,
+                        self.mono_advance,
+                    );
                 return Some(nib_core::Position::new(line, column));
             }
         }
         let line = (self.model.top_line + row).min(self.document.line_count().saturating_sub(1));
-        let cells = ((logical_x - code_x + self.model.scroll_x) / self.mono_advance)
-            .max(0.0)
-            .round() as usize;
         let text = self.document.line_text(line);
-        let column = wrap::column_for_visual_x(&text, cells);
+        let column = self.renderer.column_for_x(
+            &text,
+            logical_x - code_x + self.model.scroll_x,
+            self.font_size,
+            self.mono_advance,
+        );
         Some(nib_core::Position::new(line, column))
     }
 
@@ -10227,6 +10306,10 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_GETMINMAXINFO => {
+            apply_work_area_minmax(hwnd, lparam);
+            LRESULT(0)
+        }
         WM_SIZE => {
             app.target = None;
             app.renderer.release_target_resources();
@@ -10434,6 +10517,32 @@ fn configure_window(hwnd: HWND, dark: bool) {
             std::mem::size_of_val(&round) as u32,
         );
     }
+}
+
+fn monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    Some(info)
+}
+
+fn apply_work_area_minmax(hwnd: HWND, lparam: LPARAM) {
+    if lparam.0 == 0 {
+        return;
+    }
+    let Some(info) = monitor_info(hwnd) else {
+        return;
+    };
+    let minmax = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+    minmax.ptMaxPosition.x = info.rcWork.left - info.rcMonitor.left;
+    minmax.ptMaxPosition.y = info.rcWork.top - info.rcMonitor.top;
+    minmax.ptMaxSize.x = info.rcWork.right - info.rcWork.left;
+    minmax.ptMaxSize.y = info.rcWork.bottom - info.rcWork.top;
 }
 
 fn run_app(

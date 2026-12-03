@@ -1,5 +1,5 @@
 #define MyAppName "Nib"
-#define MyAppVersion "0.1.6"
+#define MyAppVersion "0.1.7"
 #define MyAppPublisher "Nib Contributors"
 #define MyAppExeName "Nib.exe"
 
