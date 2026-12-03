@@ -252,6 +252,10 @@ pub enum SettingsTarget {
     Theme(bool),
     FontSize(usize),
     LineWidth(usize),
+    KeywordImport,
+    KeywordExport,
+    KeywordEdit,
+    KeywordReload,
     Shortcut(usize),
     UpdateToggle,
     UpdateAction,
@@ -303,6 +307,8 @@ pub struct UpdateSettingsView {
 pub struct SettingsView {
     pub rows: Vec<SettingsRowView>,
     pub update: UpdateSettingsView,
+    pub keyword_summary: String,
+    pub keyword_error: bool,
 }
 
 pub struct DialogView {
@@ -415,6 +421,7 @@ pub struct SettingsLayout {
     pub theme_top: f32,
     pub font_top: f32,
     pub line_top: f32,
+    pub keyword_top: f32,
     pub shortcut_top: f32,
     pub shortcut_row_height: f32,
     pub shortcut_scroll: f32,
@@ -439,6 +446,39 @@ impl SettingsLayout {
         let button_w = 88.0;
         let button_x = self.x + self.width - 12.0 - button_w;
         (button_x, self.update_top + 4.0, button_w, 24.0)
+    }
+
+    fn keyword_button_rects(&self) -> [(f32, f32, f32, f32); 4] {
+        const BUTTON_WIDTH: f32 = 46.0;
+        const GAP: f32 = 6.0;
+        let right = self.x + self.width - 12.0;
+        let y = self.keyword_top + 4.0;
+        let reload = right - BUTTON_WIDTH;
+        let edit = reload - GAP - BUTTON_WIDTH;
+        let export = edit - GAP - BUTTON_WIDTH;
+        let import = export - GAP - BUTTON_WIDTH;
+        [
+            (import, y, BUTTON_WIDTH, 24.0),
+            (export, y, BUTTON_WIDTH, 24.0),
+            (edit, y, BUTTON_WIDTH, 24.0),
+            (reload, y, BUTTON_WIDTH, 24.0),
+        ]
+    }
+
+    pub fn keyword_import_rect(&self) -> (f32, f32, f32, f32) {
+        self.keyword_button_rects()[0]
+    }
+
+    pub fn keyword_export_rect(&self) -> (f32, f32, f32, f32) {
+        self.keyword_button_rects()[1]
+    }
+
+    pub fn keyword_edit_rect(&self) -> (f32, f32, f32, f32) {
+        self.keyword_button_rects()[2]
+    }
+
+    pub fn keyword_reload_rect(&self) -> (f32, f32, f32, f32) {
+        self.keyword_button_rects()[3]
     }
 
     pub fn target_at(&self, x: f32, y: f32, shortcut_count: usize) -> Option<SettingsTarget> {
@@ -484,6 +524,16 @@ impl SettingsLayout {
                 if x >= px && x < px + pill_w {
                     return Some(SettingsTarget::LineWidth(slot));
                 }
+            }
+        }
+        for (rect, target) in [
+            (self.keyword_import_rect(), SettingsTarget::KeywordImport),
+            (self.keyword_export_rect(), SettingsTarget::KeywordExport),
+            (self.keyword_edit_rect(), SettingsTarget::KeywordEdit),
+            (self.keyword_reload_rect(), SettingsTarget::KeywordReload),
+        ] {
+            if in_rect(rect) {
+                return Some(target);
             }
         }
         if y >= self.shortcut_top && y < self.update_top - 26.0 {
@@ -969,13 +1019,21 @@ impl Renderer {
                 + self.tokens.px("settings-row-height")
                 + 28.0
                 + self.tokens.px("settings-row-height"),
+            keyword_top: (height - overlay_height) / 2.0
+                + self.tokens.px("settings-header-height")
+                + 24.0
+                + self.tokens.px("settings-row-height")
+                + 28.0
+                + self.tokens.px("settings-row-height") * 2.0
+                + 10.0,
             shortcut_top: (height - overlay_height) / 2.0
                 + self.tokens.px("settings-header-height")
                 + 24.0
                 + self.tokens.px("settings-row-height")
                 + 28.0
                 + self.tokens.px("settings-row-height") * 2.0
-                + 32.0,
+                + self.tokens.px("settings-row-height")
+                + 42.0,
             shortcut_row_height: 28.0,
             shortcut_scroll: 0.0,
             column_width: (overlay_width - self.tokens.px("space-3") * 3.0) / 2.0,
@@ -1299,6 +1357,8 @@ impl Renderer {
         let ink_3 = self.tokens.color("ink-3", dark);
         let selection = self.tokens.color("selection", dark);
         let brand = self.tokens.color("brand", dark);
+        let warning = self.tokens.color("warning", dark);
+        let danger = self.tokens.color("danger", dark);
         let syntax_comment = self.tokens.color("syntax-comment", dark);
         let syntax_keyword = self.tokens.color("syntax-keyword", dark);
         let syntax_string = self.tokens.color("syntax-string", dark);
@@ -1457,6 +1517,34 @@ impl Renderer {
                 }
             });
             let line_chars = line.chars().count();
+            let syntax = view
+                .document
+                .and_then(|document| document.syntax.get(row))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let line_tone = syntax
+                .iter()
+                .filter_map(|span| alert_tone(span.style, brand, warning, danger))
+                .max_by_key(|tone| tone.rank);
+            let adjusted_syntax;
+            let syntax = if segment_start == 0 && segment_last {
+                syntax
+            } else {
+                let segment_end = segment_start + line_chars;
+                adjusted_syntax = syntax
+                    .iter()
+                    .filter_map(|span| {
+                        let start = span.start.max(segment_start);
+                        let end = span.end.min(segment_end);
+                        (start < end).then_some(StyleSpan {
+                            start: start - segment_start,
+                            end: end - segment_start,
+                            style: span.style,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                adjusted_syntax.as_slice()
+            };
             let active = !empty_row
                 && view
                     .document
@@ -1471,6 +1559,26 @@ impl Renderer {
                     editor_right - editor_x,
                     line_h,
                     select,
+                )?;
+            }
+            if let Some(tone) = line_tone {
+                fill_rect(
+                    target,
+                    brush,
+                    editor_x + gutter_w,
+                    y,
+                    (editor_right - editor_x - gutter_w).max(1.0),
+                    line_h,
+                    tone.line,
+                )?;
+                fill_rect(
+                    target,
+                    brush,
+                    editor_x + gutter_w - 2.0,
+                    y,
+                    2.0,
+                    line_h,
+                    tone.rail,
                 )?;
             }
             if segment_start == 0 && !empty_row {
@@ -1619,30 +1727,6 @@ impl Renderer {
                     )?;
                 }
             }
-            let syntax = view
-                .document
-                .and_then(|document| document.syntax.get(row))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let adjusted_syntax;
-            let syntax = if segment_start == 0 && segment_last {
-                syntax
-            } else {
-                let segment_end = segment_start + line_chars;
-                adjusted_syntax = syntax
-                    .iter()
-                    .filter_map(|span| {
-                        let start = span.start.max(segment_start);
-                        let end = span.end.min(segment_end);
-                        (start < end).then_some(StyleSpan {
-                            start: start - segment_start,
-                            end: end - segment_start,
-                            style: span.style,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                adjusted_syntax.as_slice()
-            };
             let layout_w = (code_w + scroll_x + 4096.0).max(code_w);
             self.code_line(
                 target,
@@ -1666,6 +1750,7 @@ impl Renderer {
                     syntax_property,
                     syntax_constant,
                 ],
+                [brand, warning, danger],
             )?;
             if let Some(((start_line, start_column), (end_line, end_column))) =
                 view.bracket_match.filter(|_| !empty_row)
@@ -2730,6 +2815,35 @@ impl Renderer {
                     }
                 });
                 let line_chars = line.chars().count();
+                let syntax = model
+                    .document
+                    .as_ref()
+                    .and_then(|document| document.syntax.get(row))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let line_tone = syntax
+                    .iter()
+                    .filter_map(|span| alert_tone(span.style, brand, warning, danger))
+                    .max_by_key(|tone| tone.rank);
+                let adjusted_syntax;
+                let syntax = if segment_start == 0 && segment_last {
+                    syntax
+                } else {
+                    let segment_end = segment_start + line_chars;
+                    adjusted_syntax = syntax
+                        .iter()
+                        .filter_map(|span| {
+                            let start = span.start.max(segment_start);
+                            let end = span.end.min(segment_end);
+                            (start < end).then_some(StyleSpan {
+                                start: start - segment_start,
+                                end: end - segment_start,
+                                style: span.style,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    adjusted_syntax.as_slice()
+                };
                 let active = !empty_row
                     && model
                         .document
@@ -2745,6 +2859,26 @@ impl Renderer {
                         width - editor_x,
                         line_h,
                         select,
+                    )?;
+                }
+                if let Some(tone) = line_tone {
+                    fill_rect(
+                        target,
+                        &brush,
+                        editor_x + gutter_w,
+                        y,
+                        (width - editor_x - gutter_w).max(1.0),
+                        line_h,
+                        tone.line,
+                    )?;
+                    fill_rect(
+                        target,
+                        &brush,
+                        editor_x + gutter_w - 2.0,
+                        y,
+                        2.0,
+                        line_h,
+                        tone.rail,
                     )?;
                 }
                 if segment_start == 0 && !empty_row {
@@ -2898,31 +3032,6 @@ impl Renderer {
                         )?;
                     }
                 }
-                let syntax = model
-                    .document
-                    .as_ref()
-                    .and_then(|document| document.syntax.get(row))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let adjusted_syntax;
-                let syntax = if segment_start == 0 && segment_last {
-                    syntax
-                } else {
-                    let segment_end = segment_start + line_chars;
-                    adjusted_syntax = syntax
-                        .iter()
-                        .filter_map(|span| {
-                            let start = span.start.max(segment_start);
-                            let end = span.end.min(segment_end);
-                            (start < end).then_some(StyleSpan {
-                                start: start - segment_start,
-                                end: end - segment_start,
-                                style: span.style,
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    adjusted_syntax.as_slice()
-                };
                 let layout_w = (code_w + scroll_x + 4096.0).max(code_w);
                 self.code_line(
                     target,
@@ -2946,6 +3055,7 @@ impl Renderer {
                         syntax_property,
                         syntax_constant,
                     ],
+                    [brand, warning, danger],
                 )?;
                 if let Some(((start_line, start_column), (end_line, end_column))) =
                     model.bracket_match.filter(|_| !empty_row)
@@ -4861,6 +4971,106 @@ impl Renderer {
             self.text_weight(
                 target,
                 &brush,
+                "关键词高亮",
+                layout.x + space_3,
+                layout.keyword_top,
+                84.0,
+                layout.row_height,
+                11.5,
+                ink,
+                false,
+                TextAlign::Leading,
+                500,
+            )?;
+            let keyword_import = layout.keyword_import_rect();
+            let keyword_summary_x = layout.x + space_3 + 86.0;
+            self.text(
+                target,
+                &brush,
+                &settings.keyword_summary,
+                keyword_summary_x,
+                layout.keyword_top,
+                (keyword_import.0 - keyword_summary_x - 8.0).max(80.0),
+                layout.row_height,
+                10.0,
+                if settings.keyword_error {
+                    danger
+                } else {
+                    ink_3
+                },
+                false,
+                TextAlign::Leading,
+            )?;
+            for (rect, label, target_kind) in [
+                (
+                    layout.keyword_import_rect(),
+                    "导入",
+                    SettingsTarget::KeywordImport,
+                ),
+                (
+                    layout.keyword_export_rect(),
+                    "导出",
+                    SettingsTarget::KeywordExport,
+                ),
+                (
+                    layout.keyword_edit_rect(),
+                    "编辑",
+                    SettingsTarget::KeywordEdit,
+                ),
+                (
+                    layout.keyword_reload_rect(),
+                    "重载",
+                    SettingsTarget::KeywordReload,
+                ),
+            ] {
+                let (x, y, width, height) = rect;
+                let hovered = model.settings_hover == Some(target_kind);
+                let pressed = model.settings_pressed == Some(target_kind);
+                let y = y + if pressed { 1.0 } else { 0.0 };
+                fill_round_rect(
+                    target,
+                    &brush,
+                    x,
+                    y,
+                    width,
+                    height,
+                    5.0,
+                    if pressed {
+                        select
+                    } else if hovered {
+                        hover
+                    } else {
+                        edge_soft
+                    },
+                )?;
+                stroke_round_rect(
+                    target,
+                    &brush,
+                    x,
+                    y,
+                    width,
+                    height,
+                    5.0,
+                    if pressed || hovered { brand } else { edge },
+                )?;
+                self.text(
+                    target,
+                    &brush,
+                    label,
+                    x,
+                    y,
+                    width,
+                    height,
+                    9.5,
+                    if pressed || hovered { ink } else { ink_3 },
+                    false,
+                    TextAlign::Center,
+                )?;
+            }
+
+            self.text_weight(
+                target,
+                &brush,
                 "快捷键",
                 layout.x + space_3,
                 layout.shortcut_top - 26.0,
@@ -5402,6 +5612,7 @@ impl Renderer {
         advance: f32,
         ink: u32,
         palette: [u32; 8],
+        terminal: [u32; 3],
     ) -> windows::core::Result<()> {
         let length = line.chars().count();
         let mut cursor = 0usize;
@@ -5430,6 +5641,7 @@ impl Renderer {
                 draw_x += self.mono_text_advance(&plain, size, advance)?;
             }
             let styled = char_slice(line, start, end);
+            let tone = alert_tone(span.style, terminal[0], terminal[1], terminal[2]);
             let color = match span.style {
                 SyntaxStyle::Comment => palette[0],
                 SyntaxStyle::Keyword => palette[1],
@@ -5439,8 +5651,25 @@ impl Renderer {
                 SyntaxStyle::Function => palette[5],
                 SyntaxStyle::Property => palette[6],
                 SyntaxStyle::Constant => palette[7],
+                SyntaxStyle::Highlight => terminal[0],
+                SyntaxStyle::Warning => terminal[1],
+                SyntaxStyle::Danger => terminal[2],
+                SyntaxStyle::Custom { foreground, .. } => foreground.unwrap_or(ink),
                 SyntaxStyle::Plain => ink,
             };
+            let styled_width = self.mono_text_advance(&styled, size, advance)?;
+            if let Some(tone) = tone {
+                fill_round_rect(
+                    target,
+                    brush,
+                    draw_x - 1.0,
+                    y + 2.0,
+                    styled_width + 2.0,
+                    (height - 4.0).max(1.0),
+                    3.0,
+                    tone.fill.unwrap_or_else(|| with_alpha(tone.rail, 0x38)),
+                )?;
+            }
             self.text(
                 target,
                 brush,
@@ -5454,7 +5683,7 @@ impl Renderer {
                 true,
                 TextAlign::Leading,
             )?;
-            draw_x += self.mono_text_advance(&styled, size, advance)?;
+            draw_x += styled_width;
             cursor = end;
         }
         if cursor < length {
@@ -6330,6 +6559,51 @@ fn with_alpha(value: u32, alpha: u8) -> u32 {
     (value & 0x00FF_FFFF) | ((alpha as u32) << 24)
 }
 
+#[derive(Clone, Copy)]
+struct AlertTone {
+    rank: u8,
+    rail: u32,
+    line: u32,
+    fill: Option<u32>,
+}
+
+fn alert_tone(style: SyntaxStyle, brand: u32, warning: u32, danger: u32) -> Option<AlertTone> {
+    match style {
+        SyntaxStyle::Highlight => Some(AlertTone {
+            rank: 1,
+            rail: brand,
+            line: with_alpha(brand, 0x18),
+            fill: None,
+        }),
+        SyntaxStyle::Warning => Some(AlertTone {
+            rank: 2,
+            rail: warning,
+            line: with_alpha(warning, 0x18),
+            fill: None,
+        }),
+        SyntaxStyle::Danger => Some(AlertTone {
+            rank: 3,
+            rail: danger,
+            line: with_alpha(danger, 0x18),
+            fill: None,
+        }),
+        SyntaxStyle::Custom {
+            foreground,
+            background,
+        } => {
+            let rail = foreground.or(background).unwrap_or(brand);
+            let line = with_alpha(background.or(foreground).unwrap_or(brand), 0x20);
+            Some(AlertTone {
+                rank: 4,
+                rail,
+                line,
+                fill: background,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn mix(from: u32, to: u32, amount: f32) -> u32 {
     let amount = amount.clamp(0.0, 1.0);
     let channel = |shift: u32| {
@@ -6736,8 +7010,8 @@ impl ProjectSearchLayout {
 mod tests {
     use super::{
         gutter_width_for_lines, tab_plus_x, tab_strip_bounds, title_action_at, title_action_rect,
-        ui_button_at, visible_whole_rows, Renderer, TitleAction, UiButton, EDITOR_PAD_BOTTOM,
-        EDITOR_PAD_TOP,
+        ui_button_at, visible_whole_rows, Renderer, SettingsTarget, TitleAction, UiButton,
+        EDITOR_PAD_BOTTOM, EDITOR_PAD_TOP,
     };
 
     #[test]
@@ -6782,6 +7056,30 @@ mod tests {
             title_action_at(width, title_height, close_x - 1.0, 20.0),
             Some(TitleAction::Maximize)
         );
+    }
+
+    #[test]
+    fn settings_keyword_buttons_are_hit_testable() {
+        let renderer = Renderer::new().expect("DirectWrite factory");
+        let layout = renderer.settings_layout(1280.0, 720.0);
+        for (rect, target) in [
+            (layout.keyword_import_rect(), SettingsTarget::KeywordImport),
+            (layout.keyword_export_rect(), SettingsTarget::KeywordExport),
+            (layout.keyword_edit_rect(), SettingsTarget::KeywordEdit),
+            (layout.keyword_reload_rect(), SettingsTarget::KeywordReload),
+        ] {
+            let (x, y, width, height) = rect;
+            assert_eq!(
+                layout.target_at(
+                    x + width / 2.0,
+                    y + height / 2.0,
+                    crate::settings::ACTION_COUNT
+                ),
+                Some(target)
+            );
+        }
+        assert!(layout.keyword_top > layout.line_top);
+        assert!(layout.shortcut_top > layout.keyword_top + layout.row_height);
     }
 
     #[test]

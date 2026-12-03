@@ -463,24 +463,7 @@ fn parse_string_array(value: &str) -> Vec<String> {
 }
 
 fn languages_directory() -> Option<PathBuf> {
-    let base = if let Some(portable) = portable_base() {
-        portable
-    } else {
-        std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?
-            .join("Nib")
-    };
-    Some(base.join("languages"))
-}
-
-fn portable_base() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let directory = exe.parent()?;
-    directory
-        .join("portable.ini")
-        .is_file()
-        .then(|| directory.join("NibData"))
+    Some(crate::settings::data_directory()?.join("languages"))
 }
 
 #[cfg(test)]

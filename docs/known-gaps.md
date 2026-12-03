@@ -68,8 +68,8 @@ Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行�
   独立文档/标签。未实现窗口之间的标签拖拽或会话合并。
 - 已支持水平/垂直双 pane 分屏：共享 Document、撤销栈、语法解析和折叠，
   每个 pane 独立滚动/选择/wrap。最多两个 pane，没有 divider 拖动。
-- 设置页的快捷键列表没有独立滚动；48 个动作可用方向键选中并重绑，
-  但超出面板高度的行不能靠鼠标滚动查看。
+- 设置页的快捷键列表没有可见滚动条，但支持鼠标滚轮和方向键滚动；
+  48 个动作可选中并重绑。关键词高亮的导入/导出/编辑/重载目前只能鼠标操作。
 - 查找/替换在超过 32 MB 的文档上只允许查找，不允许替换；高亮最多
   10,000 条。100 MB 查找延迟尚未作为门禁测量。
 - 多光标换行使用普通换行；自动缩进只在单光标路径完整生效。
@@ -110,17 +110,18 @@ Slint、winit 和早期 Win32 spike 仅保留为 M0 证据，不是发布运行�
 
 ## 打包与安全
 
-- 当前源码 release：`target/release/nib-app.exe` 23,176,704 B，
-  SHA-256 `588909DFD1FC4EF8CF1D61737738A620DDD356708BA8A9887528EE1EB9F0F520`。
+- 当前 v0.1.6 release：`target/release/nib-app.exe` 23,585,792 B，
+  SHA-256 `54CB6BAF406C3F478EB7917164CCEB5200472770BA8F363BDF4C528C61F6C0B7`。
   历史 v0.1.3 release 为 11,411,968 B；增量主要来自 C#/PHP/Bash 等
-  tree-sitter grammar。SQL 已改用内置 344 KB grammar。
-- 便携包：`dist/Nib-0.1.0-portable.zip` 1,944,256 B，
-  SHA-256 `9FEE2C68928B41F0AC444D97627F4B59D3EDA8EFEC947397FBB0806C2CED631E`。
-- 安装包：`dist/Nib-Setup-0.1.0.exe` 3,330,476 B，
-  SHA-256 `BDBB09D461DAE67209C1AA6E75CF199111A711B061B2B6044716255CAFF05089`。
+  tree-sitter grammar 和关键词高亮使用的 `fancy-regex`。SQL 已改用内置
+  344 KB grammar。
+- 便携包：`dist/Nib-0.1.6-portable.zip` 3,524,012 B，
+  SHA-256 `CC9ED5CA364600FED8166C523EF5FA9F6D5FBFD67C0735259A864AC89C97413A`。
+- 安装包：`dist/Nib-Setup-0.1.6.exe` 4,315,556 B，
+  SHA-256 `A7F8B00858AE7898D20267F4E9DC82F3883F4098B8138871D55A6DF9580AB162`。
 - release 可执行文件和安装包均未签名，Authenticode 为 `NotSigned`。
   已预留 SignTool、证书 SHA-1、PFX 和时间戳环境变量，但本机没有证书。
-- 静默安装/卸载退出码均为 0，安装后首帧 244.081 ms，安装目录已删除。
+- 静默安装/卸载退出码均为 0，安装后启动约 532.067 ms，安装目录已删除。
   没有在真正全新机器上验证首次启动、快捷方式、卸载残留和 Windows 10
   安装体验。
 - 便携包、安装包均低于 20 MB；没有代码签名，Windows SmartScreen

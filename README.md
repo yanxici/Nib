@@ -22,7 +22,7 @@
 
 Nib 是一个用 Rust 从零实现的 Windows 原生文本编辑器。没有 Electron，也没有 WebView：窗口、文本、光标和浮层直接由 Win32 / Direct2D / DirectWrite 绘制，中文输入走 TSF。它不试图成为 IDE，只专注于把「打开、编辑、保存」做得足够快、足够安静。
 
-v0.1.5 的便携包约 **3.3 MB**，安装包约 **4.0 MB**。支持多标签、文件树、正则替换、跨文件查找替换、软换行、代码折叠、20 种语言高亮、双 pane 分屏、多窗口、多光标、命令面板、亮暗主题和应用内更新；50 MB 以内的文档可编辑并保持中文输入，更大的文件自动切换为只读模式。
+v0.1.6 的便携包约 **3.4 MB**，安装包约 **4.1 MB**。支持多标签、文件树、正则替换、跨文件查找替换、软换行、代码折叠、20 种语言高亮、双 pane 分屏、多窗口、多光标、命令面板、亮暗主题和应用内更新；50 MB 以内的文档可编辑并保持中文输入，更大的文件自动切换为只读模式。
 
 <p align="center">
   <a href="#为什么是-nib">为什么是 Nib</a> ·
@@ -39,7 +39,7 @@ v0.1.5 的便携包约 **3.3 MB**，安装包约 **4.0 MB**。支持多标签、
 ## 为什么是 Nib
 
 - **原生，不是套壳。** 发布运行时是 Win32 + Direct2D + DirectWrite + TSF。Slint 与 winit 的早期 spike 只保留为 M0 设计验证，不参与发布；颜色、字号、间距等视觉 token 统一收敛在 `ui/tokens.slint`，由构建脚本生成给原生渲染器。
-- **小，但完整。** 3.3 MB 的便携版只靠一个 `Nib.exe` 就能运行，却包含 20 种内置语言高亮、多标签、文件树、跨文件正则查找替换、软换行、代码折叠、分屏多窗口、多光标、列选择、命令面板、设置页、亮暗主题和自更新。
+- **小，但完整。** 3.4 MB 的便携版只靠一个 `Nib.exe` 就能运行，却包含 20 种内置语言高亮、多标签、文件树、跨文件正则查找替换、软换行、代码折叠、分屏多窗口、多光标、列选择、命令面板、设置页、亮暗主题和自更新。
 - **对中文输入友好。** 50 MB 以内的文档通过 TSF 局部窗口保持微软拼音等 IME 可用；内联组合、候选、提交、退格和失焦提交都做过真实窗口验证。
 - **大文件不虚。** 超过 50 MB 自动以只读方式打开，UTF-8 路径使用 `CreateFileMappingW` 内存映射和稀疏行索引；100 MB 文件的应用内空闲 Private 约 19–21 MB，文档加载约 7–10 ms。
 
@@ -54,7 +54,7 @@ v0.1.5 的便携包约 **3.3 MB**，安装包约 **4.0 MB**。支持多标签、
 | **多光标** | `Alt+点击` 添加/取消光标，`Alt+拖动` 列选择；插入、删除、移动和撤销作为单个事务 |
 | **工作区** | 打开文件夹、标签拖拽排序、横向滚动、全部保存/关闭、关闭其他、重开最近关闭；同进程多窗口（共享设置/主题/快捷键/最近文件）；水平/垂直双 pane 分屏（共享文档/撤销/语法/折叠，独立滚动与选择）；可拖拽侧栏（160–420 px）、文件树（懒加载 / 过滤 / 当前文件高亮） |
 | **备份与恢复** | dirty 文档自动备份、崩溃恢复、外部修改冲突提示、保存/关闭后清理、按路径保留最多 3 份或 7 天 |
-| **语法与主题** | Rust、JavaScript、TypeScript、TSX、Python、JSON、TOML、Markdown、C、C++、HTML、CSS、XML、YAML、Shell、Java、C#、Go、SQL、PHP；tree-sitter 后台解析与折叠；UDL 自定义语言；浅色/暗色主题、10/11/12/13/15 px 字号、60/80/100/120/160 列行宽参考线 |
+| **语法与主题** | Rust、JavaScript、TypeScript、TSX、Python、JSON、TOML、Markdown、C、C++、HTML、CSS、XML、YAML、Shell、Java、C#、Go、SQL、PHP；tree-sitter 后台解析与折叠；UDL 自定义语言；终端式关键词高亮规则（整行底色、自定义前景/背景色，支持 Nib TOML 与 Portix JSON 导入导出，lookbehind/反向引用正则）；浅色/暗色主题、10/11/12/13/15 px 字号、60/80/100/120/160 列行宽参考线 |
 | **大文件** | ≤50 MB 可编辑并保持 TSF/IME；>50 MB 自动只读，UTF-8 走 mmap + 稀疏行索引；100 MB 实测可用 |
 | **界面与更新** | 原生标题栏、统一应用内对话框、命令面板、可重绑快捷键；应用内检查/下载/SHA-256 校验/安装更新 |
 | **分发** | 便携 zip、Inno Setup 安装包、`SHA256SUMS.txt`；支持安装版与便携版分别自更新 |
@@ -74,12 +74,12 @@ v0.1.5 的便携包约 **3.3 MB**，安装包约 **4.0 MB**。支持多标签、
 
 ## 下载
 
-[**下载最新版 v0.1.5 →**](https://github.com/yanxici/Nib/releases/latest)
+[**下载最新版 v0.1.6 →**](https://github.com/yanxici/Nib/releases/latest)
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 便携版 | `Nib-0.1.5-portable.zip` | 解压即用。设置、会话与数据保存在程序旁的 `NibData\` |
-| 安装版 | `Nib-Setup-0.1.5.exe` | 安装到 `%LOCALAPPDATA%\Programs\Nib`，设置保存在 `%APPDATA%\Nib` |
+| 便携版 | `Nib-0.1.6-portable.zip` | 解压即用。设置、会话与数据保存在程序旁的 `NibData\` |
+| 安装版 | `Nib-Setup-0.1.6.exe` | 安装到 `%LOCALAPPDATA%\Programs\Nib`，设置保存在 `%APPDATA%\Nib` |
 | 校验 | `SHA256SUMS.txt` | 下载后可用 `Get-FileHash -Algorithm SHA256` 校验 |
 
 > [!WARNING]
@@ -132,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke_install.ps1
 ```
 
-`scripts\package.ps1` 会生成 `dist\Nib-0.1.5-portable.zip`、`dist\Nib-Setup-0.1.5.exe` 和 `dist\SHA256SUMS.txt`，并运行便携版冒烟测试。生成安装包需要安装 Inno Setup 6；找不到 `ISCC.exe` 时脚本只会生成便携包并给出警告。
+`scripts\package.ps1` 会生成 `dist\Nib-0.1.6-portable.zip`、`dist\Nib-Setup-0.1.6.exe` 和 `dist\SHA256SUMS.txt`，并运行便携版冒烟测试。生成安装包需要安装 Inno Setup 6；找不到 `ISCC.exe` 时脚本只会生成便携包并给出警告。
 
 ### 检查
 
@@ -148,7 +148,7 @@ cargo test --workspace
 
 | 场景 | 实测 | 说明 |
 | --- | ---: | --- |
-| 便携包 / 安装包 | 3.3 MB / 4.0 MB | v0.1.5 release（含 20 种内置语言语法） |
+| 便携包 / 安装包 | 3.4 MB / 4.1 MB | v0.1.6 release（含 20 种内置语言语法） |
 | 100 MB 只读文档加载 | 6.9–10.2 ms | mmap + 稀疏行索引；不含首帧 |
 | 100 MB 只读空闲 Private | 19.2–20.8 MB | 应用内采样 |
 | 10 万行连续输入 | render p95 5.3–7.8 ms；key p95 8.7–13.2 ms | 三次复测区间 |
@@ -176,6 +176,7 @@ cargo test --workspace
 - [M3：语法与主题](docs/m3-report.md)
 - [M4：打磨与发布](docs/m4-report.md)
 - [P0 + P1 实施与验收](docs/p0-p1-report.md)
+- [关键词高亮规则](docs/keyword-highlights.md)
 - [UI 审核与截图证据](docs/ui-review.md)
 - [已知缺口](docs/known-gaps.md)
 

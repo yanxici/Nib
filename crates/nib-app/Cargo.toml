@@ -9,6 +9,9 @@ encoding_rs = "0.8"
 nib-core = { path = "../nib-core" }
 nib-syntax = { path = "../nib-syntax" }
 png = "0.18.1"
+regex = { workspace = true }
+fancy-regex = { workspace = true }
+serde_json = "1"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",

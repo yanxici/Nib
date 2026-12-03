@@ -115,6 +115,17 @@ pub enum Style {
     Function,
     Property,
     Constant,
+    /// Terminal-style marker rendered with a filled background.
+    Highlight,
+    /// Terminal-style warning marker rendered with a warning background.
+    Warning,
+    /// Terminal-style error marker rendered with a danger background.
+    Danger,
+    /// Imported keyword marker with explicit ARGB colors.
+    Custom {
+        foreground: Option<u32>,
+        background: Option<u32>,
+    },
 }
 
 /// A style span in character offsets within one logical line.

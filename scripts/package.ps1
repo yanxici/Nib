@@ -23,7 +23,7 @@ if (-not (Test-Path -LiteralPath $exe)) {
     throw "missing $exe"
 }
 
-$version = "0.1.5"
+$version = "0.1.6"
 $dist = Join-Path $root "dist"
 $portableDir = Join-Path $dist "Nib-$version-portable"
 $portableZip = Join-Path $dist "Nib-$version-portable.zip"

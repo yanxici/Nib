@@ -8,6 +8,7 @@ mod dialog;
 mod document;
 mod file_search;
 mod fold;
+mod keyword_rules;
 mod language;
 mod render;
 mod session;
@@ -37,6 +38,7 @@ use document::{
 use file_search::{
     FileMatch, FilePreview, ReplaceRequest, SearchEvent, SearchRequest, SearchService,
 };
+use keyword_rules::{overlay_spans, KeywordRules};
 use language::{LanguageRegistry, UdlLanguage};
 use nib_core::search::{self, SearchMatch, SearchOptions};
 use nib_syntax::{
@@ -663,12 +665,14 @@ struct SyntaxTextCache {
 
 struct Prefetched {
     settings: Settings,
+    keywords: KeywordRules,
     factory: ID2D1Factory,
     renderer: Renderer,
 }
 
 struct SharedUi {
     settings: Settings,
+    keywords: KeywordRules,
     recent: Vec<PathBuf>,
     epoch: u64,
 }
@@ -731,10 +735,12 @@ fn prefetch_startup() -> JoinHandle<Result<Prefetched, String>> {
         .name("nib-startup".to_string())
         .spawn(|| {
             let settings = Settings::load();
+            let keywords = KeywordRules::load();
             let factory = render::factory().map_err(|error| error.to_string())?;
             let renderer = Renderer::new().map_err(|error| error.to_string())?;
             Ok(Prefetched {
                 settings,
+                keywords,
                 factory,
                 renderer,
             })
@@ -1206,6 +1212,7 @@ struct App {
     syntax_text: Option<SyntaxTextCache>,
     syntax_requests: u64,
     syntax_text_copies: u64,
+    keywords: KeywordRules,
     languages: LanguageRegistry,
     udl_language: Option<UdlLanguage>,
     udl_path: Option<PathBuf>,
@@ -1517,6 +1524,7 @@ impl App {
         mark("app_new");
         let Prefetched {
             mut settings,
+            mut keywords,
             factory,
             renderer,
         } = prefetched;
@@ -1524,6 +1532,7 @@ impl App {
             let shared = shared.borrow();
             if fresh_window {
                 settings = shared.settings.clone();
+                keywords = shared.keywords.clone();
             }
             (shared.recent.clone(), shared.epoch)
         };
@@ -1902,6 +1911,7 @@ impl App {
             syntax_text: None,
             syntax_requests: 0,
             syntax_text_copies: 0,
+            keywords,
             languages: LanguageRegistry::default(),
             udl_language: None,
             udl_path: None,
@@ -2323,12 +2333,111 @@ impl App {
         broadcast_shared_change(self.hwnd);
     }
 
+    fn publish_keyword_rules(&mut self) {
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.keywords = self.keywords.clone();
+            shared.epoch = shared.epoch.wrapping_add(1);
+        }
+        broadcast_shared_change(self.hwnd);
+    }
+
+    fn reload_keyword_rules(&mut self, announce: bool) {
+        let result = self.keywords.reload();
+        self.publish_keyword_rules();
+        self.damage = Damage::Full;
+        if announce {
+            match result {
+                Ok(()) => self.show_notice(
+                    "关键词高亮",
+                    &format!("已加载 {} 条规则。", self.keywords.rule_count()),
+                    dialog::Tone::Info,
+                ),
+                Err(error) => self.show_notice("规则加载失败", &error, dialog::Tone::Warning),
+            }
+        } else {
+            self.render();
+        }
+    }
+
+    fn import_keyword_rules(&mut self) {
+        let Some(path) = pick_keyword_rules_open(self.hwnd) else {
+            return;
+        };
+        match self.keywords.import_from(&path) {
+            Ok(imported) => {
+                let save_error = self.keywords.save().err();
+                let total = self.keywords.rule_count();
+                self.publish_keyword_rules();
+                self.damage = Damage::Full;
+                if let Some(error) = save_error {
+                    self.show_notice(
+                        "规则已导入，但保存失败",
+                        &format!("{error}\n当前内存中的 {total} 条规则仍可使用。"),
+                        dialog::Tone::Warning,
+                    );
+                } else {
+                    self.show_notice(
+                        "导入完成",
+                        &format!("已导入 {imported} 条规则，当前共 {total} 条。"),
+                        dialog::Tone::Info,
+                    );
+                }
+            }
+            Err(error) => self.show_notice("导入失败", &error, dialog::Tone::Warning),
+        }
+    }
+
+    fn export_keyword_rules(&mut self) {
+        let initial = keyword_rules::rules_path();
+        let Some(path) = pick_keyword_rules_save(self.hwnd, initial.as_deref()) else {
+            return;
+        };
+        match self.keywords.export_to(&path) {
+            Ok(()) => {
+                let is_json = path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+                let message = if is_json {
+                    format!(
+                        "已写入 {}。\nPortix JSON 不保存扩展名过滤和 Nib 语法样式；无损备份请导出 TOML。",
+                        path.display()
+                    )
+                } else {
+                    format!("已写入 {}。", path.display())
+                };
+                self.show_notice("导出完成", &message, dialog::Tone::Info);
+            }
+            Err(error) => self.show_notice("导出失败", &error, dialog::Tone::Danger),
+        }
+    }
+
+    fn edit_keyword_rules(&mut self) {
+        match keyword_rules::ensure_rules_file() {
+            Ok(path) => {
+                self.settings_open = false;
+                self.shortcut_capture = None;
+                self.settings_hover = None;
+                self.settings_pressed = None;
+                self.open_path_in_tab(path);
+                self.focus_editor();
+                self.render();
+            }
+            Err(error) => self.show_notice("无法打开规则文件", &error, dialog::Tone::Warning),
+        }
+    }
+
     fn apply_shared_change(&mut self) {
-        let (settings, recent) = {
+        let (settings, keywords, recent) = {
             let shared = self.shared.borrow();
-            (shared.settings.clone(), shared.recent.clone())
+            (
+                shared.settings.clone(),
+                shared.keywords.clone(),
+                shared.recent.clone(),
+            )
         };
         self.settings = settings;
+        self.keywords = keywords;
         self.recent = recent;
         self.params.dark = self.settings.dark;
         self.model.dark = self.settings.dark;
@@ -5252,7 +5361,7 @@ impl App {
                     .unwrap_or_else(|| path.display().to_string())
             })
             .collect();
-        let syntax = if self.syntax_language.is_some() {
+        let mut syntax = if self.syntax_language.is_some() {
             (0..visible_rows)
                 .map(|row| {
                     let line = logical_lines.get(row).copied().unwrap_or(usize::MAX);
@@ -5278,6 +5387,7 @@ impl App {
         } else {
             vec![Vec::new(); visible_rows]
         };
+        let keyword_hits = self.apply_keyword_highlights(&mut syntax, &logical_lines);
         let fold_markers = if self.fold.ranges.is_empty() {
             HashMap::new()
         } else {
@@ -5337,6 +5447,9 @@ impl App {
                 ];
                 if self.document.is_read_only() {
                     items.push("只读".to_string());
+                }
+                if keyword_hits > 0 {
+                    items.push(format!("高亮 {keyword_hits}"));
                 }
                 items
             },
@@ -5552,6 +5665,8 @@ impl App {
             self.model.settings_page = Some(SettingsView {
                 rows,
                 update: self.update_settings_view(),
+                keyword_summary: self.keywords.summary(),
+                keyword_error: self.keywords.error().is_some(),
             });
         } else {
             self.model.settings_page = None;
@@ -5771,6 +5886,42 @@ impl App {
             .filter(|line| *line != usize::MAX)
             .filter_map(|line| lexed.get(&line).cloned().map(|spans| (line, spans)))
             .collect()
+    }
+
+    fn apply_keyword_highlights(
+        &self,
+        syntax: &mut [Vec<StyleSpan>],
+        logical_lines: &[usize],
+    ) -> usize {
+        if !self.keywords.is_active() {
+            return 0;
+        }
+        let extension = self
+            .document
+            .path()
+            .and_then(Path::extension)
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.trim_start_matches('.').to_ascii_lowercase());
+        let mut cached: HashMap<usize, Vec<StyleSpan>> = HashMap::new();
+        let mut counted = HashSet::new();
+        let mut hits = 0usize;
+        for (row, line) in logical_lines.iter().copied().enumerate() {
+            if line == usize::MAX || row >= syntax.len() {
+                continue;
+            }
+            cached.entry(line).or_insert_with(|| {
+                let text = self.document.line_text(line);
+                self.keywords.spans_for_line(&text, extension.as_deref())
+            });
+            let overrides = cached.get(&line).map(Vec::as_slice).unwrap_or_default();
+            if !overrides.is_empty() {
+                if counted.insert(line) {
+                    hits += overrides.len();
+                }
+                syntax[row] = overlay_spans(&syntax[row], overrides);
+            }
+        }
+        hits
     }
 
     fn poll_syntax(&mut self) -> Option<(usize, usize)> {
@@ -6328,7 +6479,7 @@ impl App {
             segment_starts.push(0);
             segment_last.push(true);
         }
-        let syntax = if self.syntax_language.is_some() {
+        let mut syntax = if self.syntax_language.is_some() {
             (0..visible_rows)
                 .map(|row| {
                     let line = logical_lines.get(row).copied().unwrap_or(usize::MAX);
@@ -6354,6 +6505,7 @@ impl App {
         } else {
             vec![Vec::new(); visible_rows]
         };
+        let _ = self.apply_keyword_highlights(&mut syntax, &logical_lines);
         let fold_markers = if self.fold.ranges.is_empty() {
             HashMap::new()
         } else {
@@ -8120,6 +8272,7 @@ impl App {
         let params = Params::new_window(self.settings.dark);
         let prefetched = Prefetched {
             settings: self.settings.clone(),
+            keywords: self.keywords.clone(),
             factory,
             renderer,
         };
@@ -8358,6 +8511,10 @@ impl App {
                     render::SettingsTarget::UpdateAction => {
                         self.trigger_update_action();
                     }
+                    render::SettingsTarget::KeywordImport => self.import_keyword_rules(),
+                    render::SettingsTarget::KeywordExport => self.export_keyword_rules(),
+                    render::SettingsTarget::KeywordEdit => self.edit_keyword_rules(),
+                    render::SettingsTarget::KeywordReload => self.reload_keyword_rules(true),
                 }
             } else if let Some(index) =
                 self.settings_hit_at(logical_x, logical_y, logical_width, logical_height)
@@ -9948,6 +10105,78 @@ fn pick_save_file(hwnd: HWND, initial: Option<&Path>) -> Option<PathBuf> {
     Some(PathBuf::from(wide_to_string(&file)))
 }
 
+fn keyword_rules_filter() -> Vec<u16> {
+    "Nib / Portix Keyword Rules (*.toml;*.json)\0*.toml;*.json\0All Files\0*.*\0\0"
+        .encode_utf16()
+        .collect()
+}
+
+fn keyword_rules_export_filter() -> Vec<u16> {
+    "Nib Keyword Rules (*.toml)\0*.toml\0Portix Keyword Rules (*.json)\0*.json\0All Files\0*.*\0\0"
+        .encode_utf16()
+        .collect()
+}
+
+fn pick_keyword_rules_open(hwnd: HWND) -> Option<PathBuf> {
+    let mut file = vec![0u16; 1024];
+    let filter = keyword_rules_filter();
+    let title: Vec<u16> = "导入关键词高亮规则\0".encode_utf16().collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return None;
+    }
+    Some(PathBuf::from(wide_to_string(&file)))
+}
+
+fn pick_keyword_rules_save(hwnd: HWND, initial: Option<&Path>) -> Option<PathBuf> {
+    let mut file = vec![0u16; 1024];
+    let name = initial
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or("keyword-highlights.toml");
+    for (slot, unit) in file.iter_mut().zip(name.encode_utf16()) {
+        *slot = unit;
+    }
+    let filter = keyword_rules_export_filter();
+    let title: Vec<u16> = "导出关键词高亮规则\0".encode_utf16().collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file.as_mut_ptr()),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        nFilterIndex: 1,
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        return None;
+    }
+    let mut path = PathBuf::from(wide_to_string(&file));
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| extension.is_empty())
+    {
+        path.set_extension(if dialog.nFilterIndex == 2 {
+            "json"
+        } else {
+            "toml"
+        });
+    }
+    Some(path)
+}
+
 fn kill_all_timers(hwnd: HWND) {
     for id in ALL_TIMERS {
         unsafe {
@@ -10244,6 +10473,7 @@ fn run_app(
     ));
     let shared = Rc::new(RefCell::new(SharedUi {
         settings: prefetched.settings.clone(),
+        keywords: prefetched.keywords.clone(),
         recent: Vec::new(),
         epoch: 0,
     }));
@@ -10940,6 +11170,8 @@ fn capture_model(params: &Params) -> Model {
             action_primary: false,
             busy: false,
         },
+        keyword_summary: "3 条规则 · 已启用".to_string(),
+        keyword_error: false,
     });
     Model {
         mode: Mode::Shell,
@@ -11485,6 +11717,7 @@ mod tests {
     fn shared_window_settings_have_one_writer_and_isolated_documents() {
         let shared = Rc::new(RefCell::new(SharedUi {
             settings: Settings::default(),
+            keywords: crate::keyword_rules::KeywordRules::default(),
             recent: Vec::new(),
             epoch: 0,
         }));

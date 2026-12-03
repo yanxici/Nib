@@ -685,13 +685,17 @@ pub fn normalize_line_width(width: usize) -> usize {
 }
 
 fn storage_path() -> Option<PathBuf> {
+    data_directory().map(|directory| directory.join("settings.toml"))
+}
+
+pub fn data_directory() -> Option<PathBuf> {
     if let Some(base) = portable_base() {
-        return Some(base.join("settings.toml"));
+        return Some(base);
     }
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
-    Some(base.join("Nib").join("settings.toml"))
+    Some(base.join("Nib"))
 }
 
 fn portable_base() -> Option<PathBuf> {
