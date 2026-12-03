@@ -2490,22 +2490,19 @@ impl Document {
     }
 
     /// Apply a single TSF-driven edit without copying the whole document.
-    /// Offsets are character offsets; cursor/anchor are the post-edit caret.
+    /// The range is in pre-edit UTF-16 units and the selection is in post-edit UTF-16 units.
     pub fn replace_range_from_external(
         &mut self,
-        start: usize,
-        end: usize,
+        range_utf16: Range<usize>,
         inserted: &str,
-        cursor: usize,
-        anchor: usize,
+        selection_utf16: (i32, i32),
         record_undo: bool,
     ) -> Option<TextChange> {
         if self.read_only {
             return None;
         }
-        let length = self.text_len_chars();
-        let start = start.min(length);
-        let end = end.clamp(start, length);
+        let start = self.char_offset_for_utf16(range_utf16.start);
+        let end = self.char_offset_for_utf16(range_utf16.end).max(start);
         let removed = self.text_slice(start, end);
         let before_cursor = self.cursor;
         let before_anchor = self.anchor;
@@ -2516,16 +2513,7 @@ impl Document {
             self.revision = self.revision.wrapping_add(1);
             self.last_change = None;
         }
-        let after_cursor = self
-            .text_char_to_position(cursor.min(self.text_len_chars()))
-            .unwrap_or(before_cursor);
-        let after_anchor = self
-            .text_char_to_position(anchor.min(self.text_len_chars()))
-            .unwrap_or(after_cursor);
-        self.cursor = after_cursor;
-        self.anchor = after_anchor;
-        self.extra_cursors.clear();
-        self.preferred_column = None;
+        self.set_selection_from_external(selection_utf16);
         if record_undo && removed != inserted {
             self.redo.clear();
             self.undo.push(Transaction {
@@ -2536,8 +2524,8 @@ impl Document {
                 }],
                 before_cursor,
                 before_anchor,
-                after_cursor,
-                after_anchor,
+                after_cursor: self.cursor,
+                after_anchor: self.anchor,
                 before_extra,
                 after_extra: Vec::new(),
                 external: true,
@@ -2555,11 +2543,13 @@ impl Document {
         })
     }
 
-    pub fn set_selection_from_external(&mut self, cursor: usize, anchor: usize) {
-        if let Some(position) = self.text_char_to_position(cursor.min(self.text_len_chars())) {
+    pub fn set_selection_from_external(&mut self, (anchor_utf16, cursor_utf16): (i32, i32)) {
+        let cursor = self.char_offset_for_utf16(cursor_utf16.max(0) as usize);
+        let anchor = self.char_offset_for_utf16(anchor_utf16.max(0) as usize);
+        if let Some(position) = self.text_char_to_position(cursor) {
             self.cursor = position;
         }
-        if let Some(position) = self.text_char_to_position(anchor.min(self.text_len_chars())) {
+        if let Some(position) = self.text_char_to_position(anchor) {
             self.anchor = position;
         } else {
             self.anchor = self.cursor;

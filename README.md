@@ -22,7 +22,7 @@
 
 Nib 是一个用 Rust 从零实现的 Windows 原生文本编辑器。没有 Electron，也没有 WebView：窗口、文本、光标和浮层直接由 Win32 / Direct2D / DirectWrite 绘制，中文输入走 TSF。它不试图成为 IDE，只专注于把「打开、编辑、保存」做得足够快、足够安静。
 
-v0.1.7 的便携包约 **3.4 MB**，安装包约 **4.1 MB**。支持多标签、文件树、正则替换、跨文件查找替换、软换行、代码折叠、20 种语言高亮、双 pane 分屏、多窗口、多光标、命令面板、亮暗主题和应用内更新；50 MB 以内的文档可编辑并保持中文输入，更大的文件自动切换为只读模式。
+v0.1.8 的便携包约 **3.5 MB**，安装包约 **4.1 MB**。支持多标签、文件树、正则替换、跨文件查找替换、软换行、代码折叠、20 种语言高亮、双 pane 分屏、多窗口、多光标、命令面板、亮暗主题和应用内更新；50 MB 以内的文档可编辑并保持中文输入，更大的文件自动切换为只读模式。
 
 <p align="center">
   <a href="#为什么是-nib">为什么是 Nib</a> ·
@@ -39,7 +39,7 @@ v0.1.7 的便携包约 **3.4 MB**，安装包约 **4.1 MB**。支持多标签、
 ## 为什么是 Nib
 
 - **原生，不是套壳。** 发布运行时是 Win32 + Direct2D + DirectWrite + TSF。Slint 与 winit 的早期 spike 只保留为 M0 设计验证，不参与发布；颜色、字号、间距等视觉 token 统一收敛在 `ui/tokens.slint`，由构建脚本生成给原生渲染器。
-- **小，但完整。** 3.4 MB 的便携版只靠一个 `Nib.exe` 就能运行，却包含 20 种内置语言高亮、多标签、文件树、跨文件正则查找替换、软换行、代码折叠、分屏多窗口、多光标、列选择、命令面板、设置页、亮暗主题和自更新。
+- **小，但完整。** 3.5 MB 的便携版只靠一个 `Nib.exe` 就能运行，却包含 20 种内置语言高亮、多标签、文件树、跨文件正则查找替换、软换行、代码折叠、分屏多窗口、多光标、列选择、命令面板、设置页、亮暗主题和自更新。
 - **对中文输入友好。** 50 MB 以内的文档通过 TSF 局部窗口保持微软拼音等 IME 可用；内联组合、候选、提交、退格和失焦提交都做过真实窗口验证。
 - **大文件不虚。** 超过 50 MB 自动以只读方式打开，UTF-8 路径使用 `CreateFileMappingW` 内存映射和稀疏行索引；100 MB 文件的应用内空闲 Private 约 19–21 MB，文档加载约 7–10 ms。
 
@@ -74,12 +74,12 @@ v0.1.7 的便携包约 **3.4 MB**，安装包约 **4.1 MB**。支持多标签、
 
 ## 下载
 
-[**下载最新版 v0.1.7 →**](https://github.com/yanxici/Nib/releases/latest)
+[**下载最新版 v0.1.8 →**](https://github.com/yanxici/Nib/releases/latest)
 
 | 方式 | 文件 | 说明 |
 | --- | --- | --- |
-| 便携版 | `Nib-0.1.7-portable.zip` | 解压即用。设置、会话与数据保存在程序旁的 `NibData\` |
-| 安装版 | `Nib-Setup-0.1.7.exe` | 安装到 `%LOCALAPPDATA%\Programs\Nib`，设置保存在 `%APPDATA%\Nib` |
+| 便携版 | `Nib-0.1.8-portable.zip` | 解压即用。设置、会话与数据保存在程序旁的 `NibData\` |
+| 安装版 | `Nib-Setup-0.1.8.exe` | 安装到 `%LOCALAPPDATA%\Programs\Nib`，设置保存在 `%APPDATA%\Nib` |
 | 校验 | `SHA256SUMS.txt` | 下载后可用 `Get-FileHash -Algorithm SHA256` 校验 |
 
 > [!WARNING]
@@ -132,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke_install.ps1
 ```
 
-`scripts\package.ps1` 会生成 `dist\Nib-0.1.7-portable.zip`、`dist\Nib-Setup-0.1.7.exe` 和 `dist\SHA256SUMS.txt`，并运行便携版冒烟测试。生成安装包需要安装 Inno Setup 6；找不到 `ISCC.exe` 时脚本只会生成便携包并给出警告。
+`scripts\package.ps1` 会生成 `dist\Nib-0.1.8-portable.zip`、`dist\Nib-Setup-0.1.8.exe` 和 `dist\SHA256SUMS.txt`，并运行便携版冒烟测试。生成安装包需要安装 Inno Setup 6；找不到 `ISCC.exe` 时脚本只会生成便携包并给出警告。
 
 ### 检查
 
@@ -148,7 +148,7 @@ cargo test --workspace
 
 | 场景 | 实测 | 说明 |
 | --- | ---: | --- |
-| 便携包 / 安装包 | 3.4 MB / 4.1 MB | v0.1.7 release（含 20 种内置语言语法） |
+| 便携包 / 安装包 | 3.5 MB / 4.1 MB | v0.1.8 release（含 20 种内置语言语法） |
 | 100 MB 只读文档加载 | 6.9–10.2 ms | mmap + 稀疏行索引；不含首帧 |
 | 100 MB 只读空闲 Private | 19.2–20.8 MB | 应用内采样 |
 | 10 万行连续输入 | render p95 5.3–7.8 ms；key p95 8.7–13.2 ms | 三次复测区间 |

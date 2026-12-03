@@ -832,6 +832,40 @@ fn tsf_selection_utf16(document: &Document) -> (i32, i32) {
     (anchor as i32, cursor as i32)
 }
 
+fn apply_tsf_edits(
+    document: &mut Document,
+    edits: Vec<tsf::StateEdit>,
+    selection: (i32, i32),
+    record_undo: bool,
+) -> bool {
+    if edits.is_empty() {
+        document.set_selection_from_external(selection);
+        return false;
+    }
+    let mut edits = edits.into_iter().peekable();
+    let mut changed = false;
+    while let Some(edit) = edits.next() {
+        let selection = if edits.peek().is_some() {
+            edit.selection
+        } else {
+            selection
+        };
+        let inserted = String::from_utf16_lossy(&edit.inserted);
+        if document
+            .replace_range_from_external(
+                edit.start..edit.old_end,
+                &inserted,
+                selection,
+                record_undo,
+            )
+            .is_some()
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn build_tsf_window(document: &Document, wrap_width: Option<usize>) -> TsfWindow {
     let cursor = document.cursor_char_offset();
     let (start, end, start_utf16) = tsf_window_bounds(document, cursor);
@@ -5153,12 +5187,11 @@ impl App {
             Some((
                 state.revision,
                 std::mem::take(&mut state.pending_edits),
-                state.pending_selection.take(),
                 state.composition,
                 state.selection,
             ))
         });
-        if let Some((revision, edits, pending_selection, composition, selection)) = tsf_snapshot {
+        if let Some((revision, edits, composition, selection)) = tsf_snapshot {
             let composition_active = composition.is_some();
             if composition_active && self.composition_before.is_none() {
                 self.composition_before = self.document.take_last_external_edit().or_else(|| {
@@ -5169,44 +5202,8 @@ impl App {
                     ))
                 });
             }
-            let mut changed = false;
-            for edit in edits {
-                let start = self.document.char_offset_for_utf16(edit.start);
-                let end = self.document.char_offset_for_utf16(edit.old_end);
-                let inserted = String::from_utf16_lossy(&edit.inserted);
-                let cursor = self
-                    .document
-                    .char_offset_for_utf16(edit.selection.1.max(0) as usize);
-                let anchor = self
-                    .document
-                    .char_offset_for_utf16(edit.selection.0.max(0) as usize);
-                if self
-                    .document
-                    .replace_range_from_external(
-                        start,
-                        end,
-                        &inserted,
-                        cursor,
-                        anchor,
-                        !composition_active,
-                    )
-                    .is_some()
-                {
-                    changed = true;
-                }
-            }
-            if changed {
+            if apply_tsf_edits(&mut self.document, edits, selection, !composition_active) {
                 self.welcome = false;
-            }
-            if !changed {
-                let target = pending_selection.unwrap_or(selection);
-                let cursor = self
-                    .document
-                    .char_offset_for_utf16(target.1.max(0) as usize);
-                let anchor = self
-                    .document
-                    .char_offset_for_utf16(target.0.max(0) as usize);
-                self.document.set_selection_from_external(cursor, anchor);
             }
             if !composition_active {
                 if let Some((before_text, before_cursor, before_anchor)) =
@@ -11609,6 +11606,55 @@ mod tests {
         assert!(!ime_commit_required(None));
         assert!(ime_commit_required(Some((0, 0))));
         assert!(ime_commit_required(Some((3, 5))));
+    }
+
+    #[test]
+    fn tsf_keeps_the_caret_after_the_first_insert_in_an_empty_document() {
+        let mut document = Document::new();
+        let edit = super::tsf::StateEdit {
+            start: 0,
+            old_end: 0,
+            new_end: 3,
+            inserted: "你😀".encode_utf16().collect(),
+            selection: (3, 3),
+        };
+        assert!(super::apply_tsf_edits(
+            &mut document,
+            vec![edit],
+            (3, 3),
+            true
+        ));
+        assert_eq!(document.cursor(), nib_core::Position::new(0, 2));
+        assert_eq!(document.text(), "你😀");
+
+        document.undo();
+        document.redo();
+        assert_eq!(document.cursor(), nib_core::Position::new(0, 2));
+    }
+
+    #[test]
+    fn tsf_applies_the_final_selection_after_batched_composition_edits() {
+        let mut document = Document::new();
+        let edits = vec![
+            super::tsf::StateEdit {
+                start: 0,
+                old_end: 0,
+                new_end: 2,
+                inserted: "ni".encode_utf16().collect(),
+                selection: (2, 2),
+            },
+            super::tsf::StateEdit {
+                start: 0,
+                old_end: 2,
+                new_end: 3,
+                inserted: "你😀".encode_utf16().collect(),
+                selection: (3, 3),
+            },
+        ];
+        assert!(super::apply_tsf_edits(&mut document, edits, (1, 1), false));
+        assert_eq!(document.text(), "你😀");
+        assert_eq!(document.cursor(), nib_core::Position::new(0, 1));
+        assert!(document.selection().is_none());
     }
 
     #[test]

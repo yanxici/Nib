@@ -78,7 +78,6 @@ pub struct TextState {
     pub caret_visual_row: usize,
     pub visual: Vec<VisualSegment>,
     pub pending_edits: Vec<StateEdit>,
-    pub pending_selection: Option<(i32, i32)>,
     pub revision: u64,
     pub hwnd: HWND,
     pub screen_origin: (i32, i32),
@@ -144,7 +143,6 @@ impl TextState {
             caret_visual_row: 0,
             visual: Vec::new(),
             pending_edits: Vec::new(),
-            pending_selection: None,
             revision: 0,
             hwnd,
             screen_origin: (0, 0),
@@ -718,7 +716,6 @@ impl ITextStoreACP_Impl for Store_Impl {
             let end = state.acp_to_doc(end_acp);
             state.selection = (start as i32, end as i32);
             state.notified_selection = state.selection;
-            state.pending_selection = Some((start as i32, end as i32));
             state.revision += 1;
             drop(state);
             log(&self.state, "SetSelection", &format!("doc={start}..{end}"));
