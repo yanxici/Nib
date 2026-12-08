@@ -71,16 +71,13 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, CF_UNICODETEXT};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
@@ -93,8 +90,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ActivateKeyboardLayout, GetKeyState, LoadKeyboardLayoutW, ReleaseCapture, SetCapture, SetFocus,
-    KLF_ACTIVATE, KLF_SETFORPROCESS, VK_CONTROL, VK_MENU, VK_SHIFT,
+    ActivateKeyboardLayout, GetFocus, GetKeyState, LoadKeyboardLayoutW, ReleaseCapture, SetCapture,
+    SetFocus, KLF_ACTIVATE, KLF_SETFORPROCESS, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, FileOpenDialog, IFileOpenDialog,
@@ -128,9 +125,6 @@ const SIDEBAR_DRAG_EDGE: f32 = 4.0;
 const GUTTER_WIDTH: f32 = 48.0;
 const TABBAR_HEIGHT: f32 = 0.0;
 const STATUS_HEIGHT: f32 = 26.0;
-const FINDBAR_WIDTH: f32 = 480.0;
-const FINDBAR_ROW_HEIGHT: f32 = 44.0;
-const FINDBAR_REPLACE_HEIGHT: f32 = 84.0;
 const TIMER_SCROLL: usize = 1;
 const TIMER_DEADLINE: usize = 2;
 const TIMER_IME: usize = 3;
@@ -645,19 +639,6 @@ const ENCODINGS: [Encoding; 6] = [
     Encoding::Gb18030,
 ];
 
-enum FindHit {
-    Query,
-    Replace,
-    Previous,
-    Next,
-    Close,
-    ToggleCase,
-    ToggleWord,
-    ToggleRegex,
-    ReplaceOne,
-    ReplaceAll,
-}
-
 struct SyntaxTextCache {
     revision: u64,
     base_line: usize,
@@ -830,6 +811,70 @@ fn tsf_selection_utf16(document: &Document) -> (i32, i32) {
     let cursor = document.utf16_offset_for_char(document.cursor_char_offset());
     let anchor = document.utf16_offset_for_char(document.anchor_char_offset());
     (anchor as i32, cursor as i32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desired_tsf_focus_for(
+    dialog_open: bool,
+    settings_open: bool,
+    command_open: bool,
+    project_search_open: bool,
+    tree_filter_focus: bool,
+    find_open: bool,
+    find_focus: bool,
+    goto_mode: bool,
+) -> tsf::TsfFocus {
+    if dialog_open || settings_open || (find_open && find_focus && goto_mode) {
+        tsf::TsfFocus::None
+    } else if (find_open && find_focus) || command_open || project_search_open || tree_filter_focus
+    {
+        tsf::TsfFocus::Overlay
+    } else {
+        tsf::TsfFocus::Editor
+    }
+}
+
+fn apply_tsf_edits_to_string(target: &mut String, edits: &[tsf::StateEdit]) -> bool {
+    if edits.is_empty() {
+        return false;
+    }
+    let mut units: Vec<u16> = target.encode_utf16().collect();
+    for edit in edits {
+        let start = edit.start.min(units.len());
+        let end = edit.old_end.clamp(start, units.len());
+        units.splice(
+            start..end,
+            edit.inserted
+                .iter()
+                .copied()
+                .filter(|c| !matches!(c, 10 | 13)),
+        );
+    }
+    let result = String::from_utf16_lossy(&units);
+    if *target == result {
+        return false;
+    }
+    *target = result;
+    true
+}
+
+fn utf16_range_to_char_range(text: &str, (start, end): (i32, i32)) -> Option<(usize, usize)> {
+    let start = start.max(0) as usize;
+    let end = end.max(0) as usize;
+    if end <= start {
+        return None;
+    }
+    let mut units = 0;
+    let (mut first, mut last) = (0, 0);
+    for ch in text.chars() {
+        if units >= end {
+            break;
+        }
+        units += ch.len_utf16();
+        first += usize::from(units <= start);
+        last += 1;
+    }
+    (last > first).then_some((first, last))
 }
 
 fn apply_tsf_edits(
@@ -1193,6 +1238,10 @@ struct App {
     session_owner: bool,
     session_enabled: bool,
     state: Option<Rc<RefCell<TextState>>>,
+    overlay_state: Option<Rc<RefCell<TextState>>>,
+    last_overlay_tsf_revision: u64,
+    overlay_composition: Option<(usize, usize)>,
+    window_focused: bool,
     tsf: Option<Tsf>,
     tsf_error: Option<String>,
     com_initialized: bool,
@@ -1232,6 +1281,8 @@ struct App {
     find_replace_mode: bool,
     replace_text: String,
     find_field: FindField,
+    find_hover: Option<render::FindBarTarget>,
+    find_pressed: Option<render::FindBarTarget>,
     find_focus: bool,
     goto_mode: bool,
     goto_text: String,
@@ -1760,6 +1811,8 @@ impl App {
             active_text: document.cursor_line_text(),
             composition: None,
             preedit: String::new(),
+            find_hover: None,
+            find_pressed: None,
             find_open: false,
             document: None,
             tabs: Vec::new(),
@@ -1895,6 +1948,10 @@ impl App {
             session_owner: !fresh_window,
             session_enabled,
             state,
+            overlay_state: None,
+            last_overlay_tsf_revision: 0,
+            overlay_composition: None,
+            window_focused: false,
             tsf,
             tsf_error,
             com_initialized: false,
@@ -1934,6 +1991,8 @@ impl App {
             find_replace_mode: false,
             replace_text: String::new(),
             find_field: FindField::Query,
+            find_hover: None,
+            find_pressed: None,
             find_focus: false,
             goto_mode: false,
             goto_text: String::new(),
@@ -2187,15 +2246,155 @@ impl App {
         self.backup_last_write.remove(key);
     }
 
-    fn focus_editor(&self) {
-        if let Some(tsf) = &self.tsf {
-            let _ = tsf.focus();
+    fn desired_tsf_focus(&self) -> tsf::TsfFocus {
+        use tsf::TsfFocus;
+        let target = desired_tsf_focus_for(
+            self.dialog.is_some(),
+            self.settings_open,
+            self.command_open,
+            self.project_search.is_some(),
+            self.tree_filter_focus,
+            self.model.find_open,
+            self.find_focus,
+            self.goto_mode,
+        );
+        if !self.window_focused || (target == TsfFocus::Editor && self.document.is_read_only()) {
+            TsfFocus::None
+        } else {
+            target
         }
     }
 
-    fn blur_editor(&self) {
+    fn active_overlay_text(&self) -> Option<&str> {
+        if self.command_open {
+            Some(&self.command_query)
+        } else if let Some(search) = &self.project_search {
+            Some(match search.focus {
+                ProjectSearchField::Query => &search.query,
+                ProjectSearchField::Replace => &search.replacement,
+                ProjectSearchField::Include => &search.include,
+                ProjectSearchField::Exclude => &search.exclude,
+            })
+        } else if self.tree_filter_focus {
+            Some(&self.tree_filter)
+        } else if self.model.find_open && self.find_focus && !self.goto_mode {
+            Some(
+                if self.find_replace_mode && self.find_field == FindField::Replace {
+                    &self.replace_text
+                } else {
+                    &self.find_query
+                },
+            )
+        } else {
+            None
+        }
+    }
+
+    fn sync_tsf_overlay(&mut self) {
+        let (Some(state), Some(text)) = (&self.overlay_state, self.active_overlay_text()) else {
+            return;
+        };
+        let mut store = state.borrow_mut();
+        let old_len = store.window_len() as i32;
+        store.set_single_line(text);
+        let new_len = store.window_len() as i32;
+        let revision = store.revision;
+        drop(store);
+        self.last_overlay_tsf_revision = revision;
+        self.overlay_composition = None;
+        self.update_overlay_geometry();
         if let Some(tsf) = &self.tsf {
-            let _ = tsf.blur();
+            tsf.notify_overlay_text_change(0, old_len, new_len);
+            tsf.notify_overlay_selection_change();
+        }
+    }
+
+    fn drain_overlay_edits(&mut self) {
+        let Some(state) = &self.overlay_state else {
+            return;
+        };
+        let mut store = state.borrow_mut();
+        if store.revision == self.last_overlay_tsf_revision {
+            return;
+        }
+        self.last_overlay_tsf_revision = store.revision;
+        let edits = std::mem::take(&mut store.pending_edits);
+        let composition = store.composition;
+        drop(store);
+        if self.command_open {
+            if apply_tsf_edits_to_string(&mut self.command_query, &edits) {
+                self.command_selected = 0;
+            }
+        } else if let Some(search) = &mut self.project_search {
+            let field = match search.focus {
+                ProjectSearchField::Query => &mut search.query,
+                ProjectSearchField::Replace => &mut search.replacement,
+                ProjectSearchField::Include => &mut search.include,
+                ProjectSearchField::Exclude => &mut search.exclude,
+            };
+            if apply_tsf_edits_to_string(field, &edits)
+                && search.focus != ProjectSearchField::Replace
+            {
+                self.restart_project_search();
+            }
+        } else if self.tree_filter_focus {
+            if apply_tsf_edits_to_string(&mut self.tree_filter, &edits) {
+                self.refresh_tree();
+            }
+        } else if self.model.find_open && self.find_focus && !self.goto_mode {
+            if self.find_replace_mode && self.find_field == FindField::Replace {
+                apply_tsf_edits_to_string(&mut self.replace_text, &edits);
+            } else if apply_tsf_edits_to_string(&mut self.find_query, &edits) {
+                self.refresh_find_matches();
+            }
+        }
+        self.overlay_composition = self
+            .active_overlay_text()
+            .and_then(|text| composition.and_then(|range| utf16_range_to_char_range(text, range)));
+        if edits
+            .iter()
+            .any(|edit| edit.inserted.iter().any(|unit| matches!(unit, 10 | 13)))
+        {
+            self.sync_tsf_overlay();
+        }
+    }
+
+    fn prepare_overlay_switch(&mut self) {
+        // Synchronous TSF callbacks can enqueue a final SetText for the old field.
+        if self
+            .tsf
+            .as_ref()
+            .is_some_and(|tsf| tsf.focus_target() == tsf::TsfFocus::Overlay)
+        {
+            self.commit_ime_before_blur();
+            self.drain_overlay_edits();
+        }
+        self.overlay_composition = None;
+    }
+
+    fn sync_tsf_focus(&mut self) {
+        use tsf::TsfFocus;
+        let desired = self.desired_tsf_focus();
+        let Some(current) = self.tsf.as_ref().map(Tsf::focus_target) else {
+            return;
+        };
+        if desired == current {
+            return;
+        }
+        match current {
+            TsfFocus::Editor => self.commit_ime_before_blur(),
+            TsfFocus::Overlay => self.prepare_overlay_switch(),
+            TsfFocus::None => (),
+        }
+        if desired == TsfFocus::Overlay {
+            self.sync_tsf_overlay();
+        }
+        if let Some(tsf) = &self.tsf {
+            let _ = match desired {
+                TsfFocus::Editor => tsf.focus(),
+                TsfFocus::Overlay => tsf.focus_overlay(),
+                TsfFocus::None => tsf.blur(),
+            };
         }
     }
 
@@ -2253,13 +2452,29 @@ impl App {
         let Some(tsf) = &self.tsf else {
             return;
         };
-        let active = self
-            .state
-            .as_ref()
-            .is_some_and(|state| ime_commit_required(state.borrow().composition));
-        if active {
+        let state = match tsf.focus_target() {
+            tsf::TsfFocus::Editor => &self.state,
+            tsf::TsfFocus::Overlay => &self.overlay_state,
+            tsf::TsfFocus::None => return,
+        };
+        let Some(state) = state else {
+            return;
+        };
+        if ime_commit_required(state.borrow().composition) {
             let _ = tsf.key_down(true, WPARAM(0x20), LPARAM(0x0039_0001));
             let _ = tsf.key_down(false, WPARAM(0x20), LPARAM(0xC039_0001u32 as i32 as isize));
+            // Some IMEs leave an active composition after Space (e.g. candidate paging).
+            let services = {
+                let state = state.borrow();
+                state
+                    .composition
+                    .and_then(|_| state.composition_services.clone())
+            };
+            if let Some(services) = services {
+                unsafe {
+                    let _ = services.TerminateComposition(None);
+                }
+            }
         }
     }
 
@@ -2342,7 +2557,11 @@ impl App {
     }
 
     fn open_command_palette(&mut self) {
+        self.prepare_overlay_switch();
+        self.tree_filter_focus = false;
         self.stop_project_search();
+        self.find_hover = None;
+        self.find_pressed = None;
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
@@ -2352,12 +2571,17 @@ impl App {
         self.command_mode = CommandMode::Actions;
         self.command_query.clear();
         self.command_selected = 0;
-        self.blur_editor();
+        self.sync_tsf_focus();
+        self.sync_tsf_overlay();
         self.render();
     }
 
     fn open_encoding_palette(&mut self) {
+        self.prepare_overlay_switch();
+        self.tree_filter_focus = false;
         self.stop_project_search();
+        self.find_hover = None;
+        self.find_pressed = None;
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
@@ -2367,21 +2591,27 @@ impl App {
         self.command_mode = CommandMode::Encoding;
         self.command_query.clear();
         self.command_selected = 0;
-        self.blur_editor();
+        self.sync_tsf_focus();
+        self.sync_tsf_overlay();
         self.render();
     }
 
     fn close_command_palette(&mut self) {
+        self.prepare_overlay_switch();
         self.command_open = false;
         self.command_mode = CommandMode::Actions;
         self.command_query.clear();
         self.command_selected = 0;
-        self.focus_editor();
+        self.sync_tsf_focus();
         self.render();
     }
 
     fn open_settings(&mut self) {
+        self.prepare_overlay_switch();
+        self.tree_filter_focus = false;
         self.stop_project_search();
+        self.find_hover = None;
+        self.find_pressed = None;
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
@@ -2391,7 +2621,7 @@ impl App {
         self.settings_selected = 0;
         self.settings_scroll = 0.0;
         self.shortcut_capture = None;
-        self.blur_editor();
+        self.sync_tsf_focus();
         self.render();
     }
 
@@ -2401,7 +2631,7 @@ impl App {
         self.settings_hover = None;
         self.settings_pressed = None;
         let _ = self.settings.save();
-        self.focus_editor();
+        self.sync_tsf_focus();
         self.render();
     }
 
@@ -2511,7 +2741,7 @@ impl App {
                 self.settings_hover = None;
                 self.settings_pressed = None;
                 self.open_path_in_tab(path);
-                self.focus_editor();
+                self.sync_tsf_focus();
                 self.render();
             }
             Err(error) => self.show_notice("无法打开规则文件", &error, dialog::Tone::Warning),
@@ -2619,6 +2849,9 @@ impl App {
     }
 
     fn execute_action(&mut self, action: Action) {
+        if self.command_open {
+            self.prepare_overlay_switch();
+        }
         self.command_open = false;
         self.command_query.clear();
         match action {
@@ -2834,12 +3067,11 @@ impl App {
                 self.close_split();
             }
         }
-        if !self.settings_open && !self.command_open && self.project_search.is_none() {
-            self.focus_editor();
-        }
+        self.sync_tsf_focus();
     }
 
     fn execute_encoding_command(&mut self, command: EncodingCommand) {
+        self.prepare_overlay_switch();
         self.command_open = false;
         self.command_mode = CommandMode::Actions;
         self.command_query.clear();
@@ -2874,7 +3106,7 @@ impl App {
                 if let Some(path) = pick_save_file(self.hwnd, self.document.path()) {
                     self.request_encoding_save(Some(path), encoding, self.document.line_ending());
                 } else {
-                    self.focus_editor();
+                    self.sync_tsf_focus();
                 }
             }
             EncodingCommand::ToggleBom => {
@@ -2949,7 +3181,7 @@ impl App {
             Some(path) => path,
             None => {
                 let Some(path) = pick_save_file(self.hwnd, None) else {
-                    self.focus_editor();
+                    self.sync_tsf_focus();
                     return;
                 };
                 path
@@ -2972,7 +3204,7 @@ impl App {
                 self.sync_tsf_from_document();
                 self.save_session();
                 self.damage = Damage::Full;
-                self.focus_editor();
+                self.sync_tsf_focus();
                 self.render();
             }
             Err(error) => self.show_notice("保存失败", &error, dialog::Tone::Danger),
@@ -2991,7 +3223,7 @@ impl App {
                 self.composition_before = None;
                 self.rebind_tsf_for_document();
                 self.damage = Damage::Full;
-                self.focus_editor();
+                self.sync_tsf_focus();
                 self.render();
             }
             Err(error) => self.show_notice("重新打开失败", &error, dialog::Tone::Danger),
@@ -3270,6 +3502,11 @@ impl App {
     }
 
     fn open_goto(&mut self) {
+        self.prepare_overlay_switch();
+        self.tree_filter_focus = false;
+        self.stop_project_search();
+        self.find_replace_mode = false;
+        self.find_field = FindField::Query;
         self.model.find_open = true;
         self.find_focus = true;
         self.goto_mode = true;
@@ -3277,7 +3514,7 @@ impl App {
         self.find_count.clear();
         self.find_matches.clear();
         self.find_index = 0;
-        self.blur_editor();
+        self.sync_tsf_focus();
         self.render();
     }
 
@@ -3285,20 +3522,25 @@ impl App {
         if self.params.probe == Probe::Virtual || self.tsf.is_some() {
             return;
         }
-        if self.document.is_read_only() {
-            self.mark_phase("tsf_skipped_read_only");
-            return;
+        // Large read-only documents still need a TSF store for their search fields.
+        let state = self
+            .state
+            .clone()
+            .unwrap_or_else(|| TextState::new(self.hwnd, ""));
+        let overlay = TextState::new(self.hwnd, "");
+        if !self.com_initialized {
+            let com = unsafe { OleInitialize(None) };
+            self.com_initialized = com.is_ok();
         }
-        let Some(state) = self.state.clone() else {
-            return;
-        };
-        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        self.com_initialized = com.is_ok();
-        match Tsf::initialize(self.hwnd, state) {
+        match Tsf::initialize(self.hwnd, state, overlay.clone()) {
             Ok(tsf) => {
-                let _ = tsf.focus();
+                self.overlay_state = Some(overlay);
                 self.tsf = Some(tsf);
                 self.tsf_error = None;
+                if unsafe { GetFocus() == self.hwnd } {
+                    self.window_focused = true;
+                }
+                self.sync_tsf_focus();
             }
             Err(error) => {
                 self.tsf_error = Some(format!("{error}"));
@@ -3315,12 +3557,16 @@ impl App {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_IME);
         }
+        self.prepare_overlay_switch();
         self.tsf = None;
+        self.overlay_state = None;
+        self.last_overlay_tsf_revision = 0;
         self.state = None;
         self.last_tsf_revision = 0;
         self.composition_before = None;
         if self.document.is_read_only() {
             self.model.active_text = self.document.cursor_line_text();
+            self.start_tsf();
             return;
         }
         let state = TextState::new(self.hwnd, "");
@@ -3336,6 +3582,13 @@ impl App {
         self.pending_key = None;
     }
 
+    fn focused_tsf(&self) -> Option<&Tsf> {
+        let desired = self.desired_tsf_focus();
+        self.tsf
+            .as_ref()
+            .filter(|tsf| desired != tsf::TsfFocus::None && tsf.focus_target() == desired)
+    }
+
     fn wants_global_key(&self, key: u32) -> bool {
         if self.dialog.is_some() {
             return true;
@@ -3346,7 +3599,17 @@ impl App {
         let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
-        self.settings.action_for(key, control, shift, alt).is_some()
+        self.wants_find_input_shortcut(key, control, shift, alt)
+            || self.settings.action_for(key, control, shift, alt).is_some()
+    }
+
+    fn wants_find_input_shortcut(&self, key: u32, control: bool, shift: bool, alt: bool) -> bool {
+        self.model.find_open
+            && self.find_focus
+            && control
+            && !shift
+            && !alt
+            && matches!(key, 0x08 | 0x43 | 0x56 | 0x58)
     }
 
     fn visible_rows(&self) -> usize {
@@ -4787,7 +5050,7 @@ impl App {
                         } => self.perform_encoding_save(path, encoding, line_ending, allow_lossy),
                     }
                 } else {
-                    self.focus_editor();
+                    self.sync_tsf_focus();
                     self.render();
                 }
             }
@@ -5179,6 +5442,7 @@ impl App {
         if self.params.probe == Probe::Virtual {
             return;
         }
+        self.drain_overlay_edits();
         let tsf_snapshot = self.state.as_ref().and_then(|state| {
             let mut state = state.borrow_mut();
             if state.revision == self.last_tsf_revision {
@@ -5518,14 +5782,25 @@ impl App {
             } else {
                 self.find_query.clone()
             },
-            find_query_focus: self.find_focus && self.find_field == FindField::Query,
+            find_query_focus: self.model.find_open
+                && self.find_focus
+                && (self.goto_mode || self.find_field == FindField::Query),
             find_count: self.find_count.clone(),
             replace_text: self.replace_text.clone(),
             find_replace: self.find_replace_mode,
             find_case: self.find_options.case_sensitive,
             find_word: self.find_options.whole_word,
             find_regex: self.find_options.regex,
-            find_replace_focus: self.find_field == FindField::Replace,
+            find_replace_focus: self.model.find_open
+                && self.find_focus
+                && !self.goto_mode
+                && self.find_replace_mode
+                && self.find_field == FindField::Replace,
+            find_composition: if self.model.find_open && self.find_focus && !self.goto_mode {
+                self.overlay_composition
+            } else {
+                None
+            },
             extra_cursors: self
                 .document
                 .extra_cursors()
@@ -5558,6 +5833,8 @@ impl App {
         self.model.sidebar_width = self.sidebar_width;
         self.model.sidebar_visible = self.sidebar_visible;
         self.model.tree_filter = self.tree_filter.clone();
+        self.model.find_hover = self.find_hover;
+        self.model.find_pressed = self.find_pressed;
         self.model.tree_filter_focus = self.tree_filter_focus;
         self.model.scrollbar_hover = self.scrollbar_hover;
         self.model.maximized =
@@ -5737,14 +6014,19 @@ impl App {
         }
     }
 
-    fn clear_composition(&mut self) {
-        if let Some(state) = &self.state {
+    fn lose_window_focus(&mut self) {
+        self.window_focused = false;
+        self.sync_tsf_focus();
+        for state in [&self.state, &self.overlay_state].into_iter().flatten() {
             let mut state = state.borrow_mut();
             if state.composition.take().is_some() {
                 state.revision += 1;
-                drop(state);
-                self.render();
             }
+        }
+        self.overlay_composition = None;
+        // Focus loss can arrive while Windows is tearing down the render target.
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -5796,7 +6078,83 @@ impl App {
         Ok(())
     }
 
+    fn update_overlay_geometry(&self) {
+        if self.desired_tsf_focus() != tsf::TsfFocus::Overlay {
+            return;
+        }
+        let Some(state) = &self.overlay_state else {
+            return;
+        };
+        let scale = self.scale.max(0.1);
+        let width = self.target_size.0 as f32 / scale;
+        let height = self.target_size.1 as f32 / scale;
+        let ((x, y, w, h), font_size) = if self.command_open {
+            let layout = self.command_layout(width, height);
+            (
+                (
+                    layout.x + 36.0,
+                    layout.y,
+                    layout.width - 60.0,
+                    layout.query_height,
+                ),
+                13.0,
+            )
+        } else if let Some(search) = &self.project_search {
+            let layout = render::project_search_layout(
+                ACTIVITY_WIDTH,
+                self.sidebar_width,
+                TITLE_HEIGHT,
+                height - STATUS_HEIGHT,
+                search.replace_mode,
+            );
+            let (x, y, w, h) = match search.focus {
+                ProjectSearchField::Query => layout.query,
+                ProjectSearchField::Replace => layout.replace.unwrap_or(layout.query),
+                ProjectSearchField::Include => layout.include,
+                ProjectSearchField::Exclude => layout.exclude,
+            };
+            ((x + 8.0, y, w - 16.0, h), 11.0)
+        } else if self.tree_filter_focus {
+            (
+                (
+                    ACTIVITY_WIDTH + 35.0,
+                    render::SIDEBAR_FILTER_Y,
+                    self.sidebar_width - 68.0,
+                    render::SIDEBAR_FILTER_H,
+                ),
+                11.5,
+            )
+        } else {
+            let layout = self.renderer.find_bar_layout(width, self.find_replace_mode);
+            let input = if self.find_field == FindField::Replace {
+                layout.replace_input.unwrap_or(layout.query_input)
+            } else {
+                layout.query_input
+            };
+            (input, 12.0)
+        };
+        let mut origin = POINT {
+            x: (x * scale).round() as i32,
+            y: (y * scale).round() as i32,
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut origin);
+        }
+        let mut state = state.borrow_mut();
+        state.screen_origin = (origin.x, origin.y);
+        state.line_height = (h * scale).round().max(1.0) as i32;
+        // doc_to_screen advances from the text origin in half-width and full-width cells.
+        state.advance = font_size * 0.5 * scale;
+        state.screen_ext = RECT {
+            left: origin.x,
+            top: origin.y,
+            right: origin.x + (w * scale).round().max(1.0) as i32,
+            bottom: origin.y + state.line_height,
+        };
+    }
+
     fn update_text_geometry(&mut self) {
+        self.update_overlay_geometry();
         let Some(state) = &self.state else {
             return;
         };
@@ -5857,6 +6215,7 @@ impl App {
     }
 
     fn reset_document_caches(&mut self, keep_fold: bool, keep_layout: bool) {
+        self.prepare_overlay_switch();
         self.reset_syntax();
         self.udl_path = None;
         self.udl_language = None;
@@ -5875,6 +6234,8 @@ impl App {
         self.completion_requested_revision = None;
         self.completion_scheduled_revision = 0;
         self.completion_in_flight = false;
+        self.find_hover = None;
+        self.find_pressed = None;
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
@@ -6178,6 +6539,7 @@ impl App {
         self.schedule_word_index();
         self.sync_wrap_index();
         self.update_udl_language();
+        self.sync_tsf_focus();
         self.schedule_fold_parse();
         let damage = if self.wrap_active() || self.split_active() {
             Damage::Full
@@ -6613,6 +6975,7 @@ impl App {
         view.cursor = (cursor.line, cursor.column);
         view.selection = selection;
         view.composition = None;
+        view.find_composition = None;
         view.selection_len = 0;
         view.extra_cursors = pane
             .view
@@ -6908,6 +7271,56 @@ impl App {
         );
     }
 
+    fn find_input_mut(&mut self) -> &mut String {
+        if self.goto_mode {
+            &mut self.goto_text
+        } else if self.find_replace_mode && self.find_field == FindField::Replace {
+            &mut self.replace_text
+        } else {
+            &mut self.find_query
+        }
+    }
+
+    fn finish_find_input(&mut self) {
+        if !self.goto_mode && !(self.find_replace_mode && self.find_field == FindField::Replace) {
+            self.refresh_find_matches();
+        }
+        self.sync_tsf_overlay();
+        self.render();
+    }
+
+    fn find_input_shortcut(&mut self, key: u32) {
+        self.prepare_overlay_switch();
+        match key {
+            0x56 => match get_clipboard_text(self.hwnd) {
+                Ok(clip) => {
+                    let text = sanitize_single_line_paste(&clip, self.goto_mode);
+                    if !text.is_empty() {
+                        self.find_input_mut().push_str(&text);
+                        self.finish_find_input();
+                    }
+                }
+                Err(error) => self.show_notice("粘贴失败", &error, dialog::Tone::Danger),
+            },
+            0x43 | 0x58 => {
+                let hwnd = self.hwnd;
+                let text = self.find_input_mut();
+                if !text.is_empty() {
+                    if let Err(error) = set_clipboard_text(hwnd, text) {
+                        self.show_notice("复制失败", &error, dialog::Tone::Danger);
+                    } else if key == 0x58 {
+                        text.clear();
+                        self.finish_find_input();
+                    }
+                }
+            }
+            _ => {
+                self.find_input_mut().clear();
+                self.finish_find_input();
+            }
+        }
+    }
+
     fn on_char(&mut self, code: u32) {
         if self.dialog.is_some() {
             return;
@@ -6925,8 +7338,10 @@ impl App {
             return;
         }
         if self.command_open {
+            self.prepare_overlay_switch();
             self.command_query.push(character);
             self.command_selected = 0;
+            self.sync_tsf_overlay();
             self.render();
             return;
         }
@@ -6938,24 +7353,18 @@ impl App {
             return;
         }
         if self.tree_filter_focus {
+            self.prepare_overlay_switch();
             self.tree_filter.push(character);
+            self.sync_tsf_overlay();
             self.refresh_tree();
             self.render();
             return;
         }
         if self.model.find_open && self.find_focus {
-            if self.goto_mode {
-                if character.is_ascii_digit() {
-                    self.goto_text.push(character);
-                    self.render();
-                }
-            } else if self.find_replace_mode && self.find_field == FindField::Replace {
-                self.replace_text.push(character);
-                self.render();
-            } else {
-                self.find_query.push(character);
-                self.refresh_find_matches();
-                self.render();
+            if !self.goto_mode || character.is_ascii_digit() {
+                self.prepare_overlay_switch();
+                self.find_input_mut().push(character);
+                self.finish_find_input();
             }
             return;
         }
@@ -7108,8 +7517,10 @@ impl App {
                     }
                 },
                 0x08 => {
+                    self.prepare_overlay_switch();
                     self.command_query.pop();
                     self.command_selected = 0;
+                    self.sync_tsf_overlay();
                     self.render();
                 }
                 _ => {}
@@ -7161,10 +7572,12 @@ impl App {
             return;
         }
         if control && !shift && !alt && key == 0x42 {
+            self.prepare_overlay_switch();
             if self.project_search.is_some() {
                 self.stop_project_search();
-                self.focus_editor();
             }
+            self.tree_filter_focus = false;
+            self.sync_tsf_focus();
             self.sidebar_visible = !self.sidebar_visible;
             self.sidebar_dragging = false;
             self.render();
@@ -7173,28 +7586,42 @@ impl App {
         if self.tree_filter_focus {
             match key {
                 0x1B => {
+                    self.prepare_overlay_switch();
                     self.tree_filter_focus = false;
                     self.tree_filter.clear();
                     self.refresh_tree();
+                    self.sync_tsf_focus();
                 }
                 0x08 => {
+                    self.prepare_overlay_switch();
                     self.tree_filter.pop();
                     self.refresh_tree();
+                    self.sync_tsf_overlay();
                 }
-                0x0D => self.tree_filter_focus = false,
+                0x0D => {
+                    self.prepare_overlay_switch();
+                    self.tree_filter_focus = false;
+                    self.sync_tsf_focus();
+                }
                 _ => {}
             }
             self.render();
             return;
         }
         if control && shift && !alt && key == 0x48 {
+            self.prepare_overlay_switch();
             if let Some(state) = self.project_search.as_mut() {
                 state.replace_mode = true;
                 state.focus = ProjectSearchField::Replace;
+                self.sync_tsf_overlay();
                 self.render();
             } else {
                 self.open_project_search(true);
             }
+            return;
+        }
+        if self.wants_find_input_shortcut(key, control, shift, alt) {
+            self.find_input_shortcut(key);
             return;
         }
         if let Some(action) = self.settings.action_for(key, control, shift, alt) {
@@ -7222,22 +7649,17 @@ impl App {
                     }
                 }
                 0x08 => {
-                    if self.goto_mode {
-                        self.goto_text.pop();
-                    } else if self.find_replace_mode && self.find_field == FindField::Replace {
-                        self.replace_text.pop();
-                    } else {
-                        self.find_query.pop();
-                        self.refresh_find_matches();
-                    }
-                    self.render();
+                    self.prepare_overlay_switch();
+                    self.find_input_mut().pop();
+                    self.finish_find_input();
                 }
                 0x09 if self.find_replace_mode => {
-                    self.find_field = if self.find_field == FindField::Query {
+                    let next = if self.find_field == FindField::Query {
                         FindField::Replace
                     } else {
                         FindField::Query
                     };
+                    self.focus_find_field(next);
                     self.render();
                 }
                 _ => {}
@@ -7251,8 +7673,7 @@ impl App {
                     self.document.clear_extra_cursors();
                     self.render();
                 } else if self.model.find_open {
-                    self.model.find_open = false;
-                    self.render();
+                    self.close_find();
                 } else if !(self.params.probe == Probe::Shell && self.params.seconds.is_none()) {
                     self.request_close();
                 }
@@ -7367,15 +7788,16 @@ impl App {
     }
 
     fn close_find(&mut self) {
+        self.prepare_overlay_switch();
+        self.find_hover = None;
+        self.find_pressed = None;
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
         self.find_matches.clear();
         self.find_index = 0;
         self.find_count = "0/0".to_string();
-        if let Some(tsf) = &self.tsf {
-            let _ = tsf.focus();
-        }
+        self.sync_tsf_focus();
         self.render();
     }
 
@@ -7391,6 +7813,8 @@ impl App {
     }
 
     fn open_project_search(&mut self, replace: bool) {
+        self.prepare_overlay_switch();
+        self.tree_filter_focus = false;
         let root = if self.tree_root.is_dir() {
             self.tree_root.clone()
         } else if let Some(parent) = self.document.path().and_then(Path::parent) {
@@ -7413,10 +7837,13 @@ impl App {
         if self.sidebar_width < 340.0 {
             self.sidebar_width = 340.0;
         }
+        self.find_hover = None;
+        self.find_pressed = None;
         self.model.find_open = false;
         self.find_focus = false;
         self.goto_mode = false;
-        self.blur_editor();
+        self.sync_tsf_focus();
+        self.sync_tsf_overlay();
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_SEARCH, 50, None);
         }
@@ -7428,6 +7855,10 @@ impl App {
     }
 
     fn stop_project_search(&mut self) {
+        if self.project_search.is_none() {
+            return;
+        }
+        self.prepare_overlay_switch();
         if let Some(state) = self.project_search.as_ref() {
             if let Some(service) = &self.project_search_service {
                 if state.running {
@@ -7439,6 +7870,7 @@ impl App {
             }
         }
         self.project_search = None;
+        self.sync_tsf_focus();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH);
         }
@@ -7446,11 +7878,16 @@ impl App {
 
     fn close_project_search(&mut self) {
         self.stop_project_search();
-        self.focus_editor();
+        self.sync_tsf_focus();
         self.render();
     }
 
     fn start_project_search(&mut self) {
+        self.restart_project_search();
+        self.render();
+    }
+
+    fn restart_project_search(&mut self) {
         let Some(request) = (|| {
             let state = self.project_search.as_mut()?;
             state.generation = state.generation.wrapping_add(1);
@@ -7483,7 +7920,6 @@ impl App {
                 max_results: PROJECT_SEARCH_LIMIT,
             })
         })() else {
-            self.render();
             return;
         };
         let service = self
@@ -7493,7 +7929,6 @@ impl App {
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_SEARCH, 50, None);
         }
-        self.render();
     }
 
     fn cancel_project_search(&mut self) -> bool {
@@ -7662,6 +8097,7 @@ impl App {
     }
 
     fn project_search_cycle_focus(&mut self, delta: isize) {
+        self.prepare_overlay_switch();
         let Some(state) = self.project_search.as_mut() else {
             return;
         };
@@ -7685,6 +8121,7 @@ impl App {
             .unwrap_or(0) as isize;
         let next = (current + delta).rem_euclid(fields.len() as isize) as usize;
         state.focus = fields[next];
+        self.sync_tsf_overlay();
     }
 
     fn project_search_backspace(&mut self) -> bool {
@@ -7712,6 +8149,7 @@ impl App {
     }
 
     fn project_search_type(&mut self, character: char) {
+        self.prepare_overlay_switch();
         let Some(state) = self.project_search.as_mut() else {
             return;
         };
@@ -7733,6 +8171,7 @@ impl App {
                 true
             }
         };
+        self.sync_tsf_overlay();
         if restart {
             self.start_project_search();
         } else {
@@ -7770,7 +8209,10 @@ impl App {
                 self.render();
             }
             0x08 => {
-                if self.project_search_backspace() {
+                self.prepare_overlay_switch();
+                let restart = self.project_search_backspace();
+                self.sync_tsf_overlay();
+                if restart {
                     self.start_project_search();
                 } else {
                     self.render();
@@ -7817,7 +8259,7 @@ impl App {
         self.expand_fold_for_line(self.document.cursor().line);
         self.follow_cursor_x = true;
         self.sync_tsf_from_document();
-        self.focus_editor();
+        self.sync_tsf_focus();
         self.render();
     }
 
@@ -7842,6 +8284,17 @@ impl App {
     }
 
     fn apply_project_search_target(&mut self, target: render::ProjectSearchTarget) {
+        use render::ProjectSearchTarget as Target;
+        if matches!(
+            target,
+            Target::Query
+                | Target::Replace
+                | Target::Include
+                | Target::Exclude
+                | Target::ToggleReplace
+        ) {
+            self.prepare_overlay_switch();
+        }
         match target {
             render::ProjectSearchTarget::Close => self.close_project_search(),
             render::ProjectSearchTarget::ToggleReplace => {
@@ -7853,30 +8306,35 @@ impl App {
                         ProjectSearchField::Query
                     };
                 }
+                self.sync_tsf_overlay();
                 self.render();
             }
             render::ProjectSearchTarget::Query => {
                 if let Some(state) = self.project_search.as_mut() {
                     state.focus = ProjectSearchField::Query;
                 }
+                self.sync_tsf_overlay();
                 self.render();
             }
             render::ProjectSearchTarget::Replace => {
                 if let Some(state) = self.project_search.as_mut() {
                     state.focus = ProjectSearchField::Replace;
                 }
+                self.sync_tsf_overlay();
                 self.render();
             }
             render::ProjectSearchTarget::Include => {
                 if let Some(state) = self.project_search.as_mut() {
                     state.focus = ProjectSearchField::Include;
                 }
+                self.sync_tsf_overlay();
                 self.render();
             }
             render::ProjectSearchTarget::Exclude => {
                 if let Some(state) = self.project_search.as_mut() {
                     state.focus = ProjectSearchField::Exclude;
                 }
+                self.sync_tsf_overlay();
                 self.render();
             }
             render::ProjectSearchTarget::Run => {
@@ -8002,6 +8460,8 @@ impl App {
     }
 
     fn open_find(&mut self, replace: bool) {
+        self.prepare_overlay_switch();
+        self.tree_filter_focus = false;
         self.stop_project_search();
         if !self.model.find_open {
             let selection = self.document.selection_text();
@@ -8018,9 +8478,8 @@ impl App {
         self.find_replace_mode = replace;
         self.find_field = FindField::Query;
         self.refresh_find_matches();
-        if let Some(tsf) = &self.tsf {
-            let _ = tsf.blur();
-        }
+        self.sync_tsf_focus();
+        self.sync_tsf_overlay();
         self.render();
     }
 
@@ -8393,10 +8852,13 @@ impl App {
         } else if id == TIMER_SCROLL && self.auto_scroll {
             self.render();
         } else if id == TIMER_IME {
-            if let Some(state) = &self.state {
-                if tsf::refresh_composition(state) {
-                    self.render();
-                }
+            let editor_changed = self.state.as_ref().is_some_and(tsf::refresh_composition);
+            let overlay_changed = self
+                .overlay_state
+                .as_ref()
+                .is_some_and(tsf::refresh_composition);
+            if editor_changed || overlay_changed {
+                self.render();
             }
         } else if id == TIMER_SNAPSHOT {
             self.save_snapshot();
@@ -8427,7 +8889,11 @@ impl App {
             self.maybe_request_syntax();
             if let Some((first, last)) = changed {
                 let top = self.model.top_line;
-                self.damage = Damage::Lines { top, first, last };
+                self.damage = if self.model.find_open || self.command_open || self.settings_open {
+                    Damage::Full
+                } else {
+                    Damage::Lines { top, first, last }
+                };
                 self.render();
             }
             if self.syntax_in_flight.is_none() {
@@ -8631,6 +9097,23 @@ impl App {
             }
             return;
         }
+        if let Some(layout) = self.find_layout_at(logical_x, logical_y) {
+            let target = layout.target_at(logical_x, logical_y);
+            self.find_hover = target;
+            self.find_pressed = target.filter(|target| {
+                !matches!(
+                    target,
+                    render::FindBarTarget::Query | render::FindBarTarget::Replace
+                )
+            });
+            if let Some(hit) = target {
+                self.apply_find_hit(hit);
+            } else {
+                self.focus_find_field(self.find_field);
+                self.render();
+            }
+            return;
+        }
         let sidebar_w = if self.sidebar_visible {
             self.sidebar_width
         } else {
@@ -8706,7 +9189,7 @@ impl App {
             }
             if logical_x >= sidebar_right && logical_y < status_top {
                 self.stop_project_search();
-                self.focus_editor();
+                self.sync_tsf_focus();
             }
         }
         if let Some(button) = render::ui_button_at(
@@ -8724,7 +9207,7 @@ impl App {
                 render::UiButton::Activity(0) | render::UiButton::Activity(2) => {
                     if self.project_search.is_some() {
                         self.stop_project_search();
-                        self.focus_editor();
+                        self.sync_tsf_focus();
                     }
                     self.sidebar_visible = !self.sidebar_visible;
                     self.render();
@@ -8772,17 +9255,29 @@ impl App {
                 && logical_x >= ACTIVITY_WIDTH + 8.0
                 && logical_x < sidebar_right - 8.0
             {
-                if logical_x > sidebar_right - 36.0 && !self.tree_filter.is_empty() {
+                let clear = logical_x > sidebar_right - 36.0 && !self.tree_filter.is_empty();
+                let field_changed = !self.tree_filter_focus;
+                if field_changed || clear {
+                    self.prepare_overlay_switch();
+                }
+                if clear {
                     self.tree_filter.clear();
                     self.refresh_tree();
                 }
                 self.tree_filter_focus = true;
-                self.blur_editor();
+                self.find_focus = false;
+                self.sync_tsf_focus();
+                if field_changed || clear {
+                    self.sync_tsf_overlay();
+                }
                 self.render();
                 return;
             }
             if (TITLE_HEIGHT..TITLE_HEIGHT + 32.0).contains(&logical_y) {
                 if logical_x >= sidebar_right - 34.0 {
+                    self.prepare_overlay_switch();
+                    self.tree_filter_focus = false;
+                    self.sync_tsf_focus();
                     self.sidebar_visible = false;
                     self.render();
                     return;
@@ -8815,7 +9310,11 @@ impl App {
                     return;
                 }
             }
-            self.tree_filter_focus = false;
+            if self.tree_filter_focus {
+                self.prepare_overlay_switch();
+                self.tree_filter_focus = false;
+                self.sync_tsf_focus();
+            }
             self.render();
             return;
         }
@@ -8823,10 +9322,6 @@ impl App {
             if let Some(path) = self.recent.get(index).cloned() {
                 self.open_path_in_tab(path);
             }
-            return;
-        }
-        if let Some(hit) = self.find_hit_at(logical_x, logical_y) {
-            self.apply_find_hit(hit);
             return;
         }
         if let Some(pane) = self.pane_at(logical_x, logical_y) {
@@ -8840,13 +9335,16 @@ impl App {
         }
         if let Some(position) = self.editor_position_at(x, y) {
             let alt = unsafe { GetKeyState(VK_MENU.0 as i32) < 0 };
-            if self.model.find_open {
+            if self.model.find_open || self.tree_filter_focus {
+                self.prepare_overlay_switch();
+                self.tree_filter_focus = false;
+                self.find_hover = None;
+                self.find_pressed = None;
                 self.model.find_open = false;
                 self.find_focus = false;
                 self.goto_mode = false;
-                if let Some(tsf) = &self.tsf {
-                    let _ = tsf.focus();
-                }
+                self.overlay_composition = None;
+                self.sync_tsf_focus();
             }
             if alt {
                 self.column_anchor = Some(position);
@@ -8887,7 +9385,7 @@ impl App {
         match target {
             render::StatusTarget::Position => self.open_goto(),
             render::StatusTarget::Selection => {
-                self.focus_editor();
+                self.sync_tsf_focus();
                 self.render();
             }
             render::StatusTarget::Update => self.trigger_update_action(),
@@ -8899,9 +9397,6 @@ impl App {
     }
 
     fn client_cursor_kind(&mut self) -> PCWSTR {
-        if self.sidebar_edge_screen() || self.sidebar_dragging {
-            return IDC_SIZEWE;
-        }
         let mut point = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut point);
@@ -8939,6 +9434,16 @@ impl App {
                 IDC_ARROW
             };
         }
+        if let Some(layout) = self.find_layout_at(x, y) {
+            return match layout.target_at(x, y) {
+                Some(render::FindBarTarget::Query | render::FindBarTarget::Replace) => IDC_IBEAM,
+                Some(_) => IDC_HAND,
+                None => IDC_ARROW,
+            };
+        }
+        if self.sidebar_dragging || self.sidebar_edge_screen() {
+            return IDC_SIZEWE;
+        }
         if render::title_action_at(width, TITLE_HEIGHT, x, y).is_some()
             || render::ui_button_at(
                 x,
@@ -8955,9 +9460,6 @@ impl App {
                 .renderer
                 .status_target_at(width, status_top, STATUS_HEIGHT, x, y, &self.model)
                 .is_some()
-            || self
-                .find_hit_at(x, y)
-                .is_some_and(|hit| !matches!(hit, FindHit::Query | FindHit::Replace))
             || self.recent_hit_at(x, y).is_some()
         {
             return IDC_HAND;
@@ -8972,12 +9474,6 @@ impl App {
             if index < self.tree_rows.len() {
                 return IDC_HAND;
             }
-        }
-        if self
-            .find_hit_at(x, y)
-            .is_some_and(|hit| matches!(hit, FindHit::Query | FindHit::Replace))
-        {
-            return IDC_IBEAM;
         }
         let pane = self
             .pane_at(x, y)
@@ -9189,7 +9685,13 @@ impl App {
             }
             return;
         }
-        let overlay = self.command_open || self.settings_open;
+        let find_layout = if self.command_open {
+            None
+        } else {
+            self.find_layout_at(logical_x, logical_y)
+        };
+        let find_hover = find_layout.and_then(|layout| layout.target_at(logical_x, logical_y));
+        let overlay = self.command_open || find_layout.is_some();
         let title_hover = if overlay {
             None
         } else {
@@ -9220,7 +9722,8 @@ impl App {
                 &self.model,
             )
         };
-        let scrollbar_hover = logical_x >= width - 12.0
+        let scrollbar_hover = !overlay
+            && logical_x >= width - 12.0
             && logical_y >= TITLE_HEIGHT + TABBAR_HEIGHT
             && logical_y < height - STATUS_HEIGHT;
         let sidebar_w = if self.sidebar_visible {
@@ -9228,7 +9731,8 @@ impl App {
         } else {
             0.0
         };
-        let hscrollbar_hover = self.model.max_scroll_x > 0.5
+        let hscrollbar_hover = !overlay
+            && self.model.max_scroll_x > 0.5
             && logical_y >= height - STATUS_HEIGHT - 12.0
             && logical_y < height - STATUS_HEIGHT
             && logical_x >= ACTIVITY_WIDTH + sidebar_w + self.gutter_width()
@@ -9238,7 +9742,8 @@ impl App {
             Some(TabHit::Close(index)) => (Some(index), true),
             Some(TabHit::Plus) | None => (None, false),
         };
-        if scrollbar_hover != self.scrollbar_hover
+        if find_hover != self.find_hover
+            || scrollbar_hover != self.scrollbar_hover
             || hscrollbar_hover != self.hscrollbar_hover
             || hovered != self.hover_tab
             || hovered_close != self.hover_tab_close
@@ -9246,6 +9751,7 @@ impl App {
             || ui_hover != self.ui_hover
             || status_hover != self.status_hover
         {
+            self.find_hover = find_hover;
             self.scrollbar_hover = scrollbar_hover;
             self.hscrollbar_hover = hscrollbar_hover;
             self.hover_tab = hovered;
@@ -9260,6 +9766,7 @@ impl App {
 
     fn finish_mouse_selection(&mut self) {
         self.mouse_selecting = false;
+        let find_pressed = self.find_pressed.take();
         if self.tab_drag.is_some() {
             self.finish_tab_drag();
             return;
@@ -9277,9 +9784,12 @@ impl App {
             return;
         }
         let pressed_settings = self.settings_pressed.take();
-        let had_press = pressed_settings.is_some()
-            || self.ui_pressed.take().is_some()
-            || self.title_pressed.take().is_some();
+        let ui_pressed = self.ui_pressed.take();
+        let title_pressed = self.title_pressed.take();
+        let had_press = find_pressed.is_some()
+            || pressed_settings.is_some()
+            || ui_pressed.is_some()
+            || title_pressed.is_some();
         if pressed_settings == Some(render::SettingsTarget::Close)
             && self.settings_open
             && self.settings_hover == Some(render::SettingsTarget::Close)
@@ -9465,60 +9975,13 @@ impl App {
         self.render();
     }
 
-    fn find_hit_at(&self, x: f32, y: f32) -> Option<FindHit> {
+    fn find_layout_at(&self, x: f32, y: f32) -> Option<render::FindBarLayout> {
         if !self.model.find_open {
             return None;
         }
         let width = self.target_size.0 as f32 / self.scale;
-        let left = width - FINDBAR_WIDTH - 12.0;
-        let top = TITLE_HEIGHT + TABBAR_HEIGHT + 12.0;
-        let height = if self.find_replace_mode {
-            FINDBAR_REPLACE_HEIGHT
-        } else {
-            FINDBAR_ROW_HEIGHT
-        };
-        if x < left || x >= left + FINDBAR_WIDTH || y < top || y >= top + height {
-            return None;
-        }
-        let local_x = x - left;
-        let local_y = y - top;
-        if local_y < FINDBAR_ROW_HEIGHT {
-            if (FINDBAR_WIDTH - 168.0..FINDBAR_WIDTH - 144.0).contains(&local_x) {
-                return Some(FindHit::ToggleCase);
-            }
-            if (FINDBAR_WIDTH - 140.0..FINDBAR_WIDTH - 116.0).contains(&local_x) {
-                return Some(FindHit::ToggleWord);
-            }
-            if (FINDBAR_WIDTH - 112.0..FINDBAR_WIDTH - 88.0).contains(&local_x) {
-                return Some(FindHit::ToggleRegex);
-            }
-            if (FINDBAR_WIDTH - 76.0..FINDBAR_WIDTH - 52.0).contains(&local_x) {
-                return Some(FindHit::Previous);
-            }
-            if (FINDBAR_WIDTH - 52.0..FINDBAR_WIDTH - 30.0).contains(&local_x) {
-                return Some(FindHit::Next);
-            }
-            if local_x >= FINDBAR_WIDTH - 30.0 {
-                return Some(FindHit::Close);
-            }
-            if local_x < 232.0 {
-                return Some(FindHit::Query);
-            }
-            return None;
-        }
-        if !self.find_replace_mode {
-            return None;
-        }
-        if (FINDBAR_WIDTH - 172.0..FINDBAR_WIDTH - 122.0).contains(&local_x) {
-            return Some(FindHit::ReplaceOne);
-        }
-        if (FINDBAR_WIDTH - 116.0..FINDBAR_WIDTH - 66.0).contains(&local_x) {
-            return Some(FindHit::ReplaceAll);
-        }
-        if local_x < 250.0 {
-            return Some(FindHit::Replace);
-        }
-        None
+        let layout = self.renderer.find_bar_layout(width, self.find_replace_mode);
+        layout.contains(x, y).then_some(layout)
     }
 
     fn command_layout(&self, width: f32, height: f32) -> render::CommandLayout {
@@ -9622,38 +10085,53 @@ impl App {
         }
     }
 
-    fn apply_find_hit(&mut self, hit: FindHit) {
+    fn focus_find_field(&mut self, field: FindField) {
+        let changed = !self.find_focus || self.find_field != field || self.tree_filter_focus;
+        if changed {
+            self.prepare_overlay_switch();
+            self.tree_filter_focus = false;
+            self.find_focus = true;
+            self.find_field = field;
+        }
+        self.sync_tsf_focus();
+        if changed {
+            self.sync_tsf_overlay();
+        }
+    }
+
+    fn apply_find_hit(&mut self, hit: render::FindBarTarget) {
+        if hit == render::FindBarTarget::Close {
+            self.close_find();
+            return;
+        }
+        let field = match hit {
+            render::FindBarTarget::Query => FindField::Query,
+            render::FindBarTarget::Replace => FindField::Replace,
+            _ => self.find_field,
+        };
+        self.focus_find_field(field);
         match hit {
-            FindHit::Query => {
-                self.find_focus = true;
-                self.find_field = FindField::Query;
-                self.render();
-            }
-            FindHit::Replace => {
-                self.find_focus = true;
-                self.find_field = FindField::Replace;
-                self.render();
-            }
-            FindHit::Previous => self.find_previous(),
-            FindHit::Next => self.find_next(),
-            FindHit::Close => self.close_find(),
-            FindHit::ToggleCase => {
+            render::FindBarTarget::Query | render::FindBarTarget::Replace => self.render(),
+            render::FindBarTarget::Previous => self.find_previous(),
+            render::FindBarTarget::Next => self.find_next(),
+            render::FindBarTarget::Close => unreachable!(),
+            render::FindBarTarget::ToggleCase => {
                 self.find_options.case_sensitive = !self.find_options.case_sensitive;
                 self.refresh_find_matches();
                 self.render();
             }
-            FindHit::ToggleWord => {
+            render::FindBarTarget::ToggleWord => {
                 self.find_options.whole_word = !self.find_options.whole_word;
                 self.refresh_find_matches();
                 self.render();
             }
-            FindHit::ToggleRegex => {
+            render::FindBarTarget::ToggleRegex => {
                 self.find_options.regex = !self.find_options.regex;
                 self.refresh_find_matches();
                 self.render();
             }
-            FindHit::ReplaceOne => self.replace_current(),
-            FindHit::ReplaceAll => self.replace_all(),
+            render::FindBarTarget::ReplaceOne => self.replace_current(),
+            render::FindBarTarget::ReplaceAll => self.replace_all(),
         }
     }
 
@@ -10019,6 +10497,12 @@ impl App {
     }
 }
 
+fn sanitize_single_line_paste(text: &str, goto: bool) -> String {
+    text.chars()
+        .filter(|&ch| ch != '\r' && ch != '\n' && (!goto || ch.is_ascii_digit()))
+        .collect()
+}
+
 fn set_clipboard_text(hwnd: HWND, text: &str) -> Result<(), String> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -10340,6 +10824,10 @@ unsafe extern "system" fn wndproc(
             unsafe {
                 let _ = SetFocus(Some(hwnd));
             }
+            if unsafe { GetFocus() == hwnd } {
+                app.window_focused = true;
+                app.sync_tsf_focus();
+            }
             app.on_click(x, y);
             LRESULT(0)
         }
@@ -10381,14 +10869,11 @@ unsafe extern "system" fn wndproc(
             app.hit_test(x, y)
         }
         WM_SETFOCUS | WM_ACTIVATE => {
-            if message != WM_ACTIVATE || (wparam.0 & 0xFFFF) != 0 {
-                if let Some(tsf) = &app.tsf {
-                    let _ = tsf.focus();
-                }
-            } else if let Some(tsf) = &app.tsf {
-                app.commit_ime_before_blur();
-                let _ = tsf.blur();
-                app.clear_composition();
+            if message == WM_SETFOCUS || (wparam.0 & 0xFFFF) != 0 {
+                app.window_focused = true;
+                app.sync_tsf_focus();
+            } else {
+                app.lose_window_focus();
             }
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -10396,11 +10881,7 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_KILLFOCUS => {
-            if let Some(tsf) = &app.tsf {
-                app.commit_ime_before_blur();
-                let _ = tsf.blur();
-            }
-            app.clear_composition();
+            app.lose_window_focus();
             LRESULT(0)
         }
         NIB_IME_DIRTY => {
@@ -10694,7 +11175,7 @@ fn run_app(
             if app.wants_global_key(message.wParam.0 as u32) {
                 app.on_key(message.wParam.0 as u32);
                 eaten = true;
-            } else if let Some(tsf) = &app.tsf {
+            } else if let Some(tsf) = app.focused_tsf() {
                 eaten = tsf
                     .key_down(true, message.wParam, message.lParam)
                     .unwrap_or(false);
@@ -10706,7 +11187,7 @@ fn run_app(
                 app.cancel_input();
             }
         } else if message.message == WM_KEYUP || message.message == WM_SYSKEYUP {
-            if let Some(tsf) = &app.tsf {
+            if let Some(tsf) = app.focused_tsf() {
                 eaten = tsf
                     .key_down(false, message.wParam, message.lParam)
                     .unwrap_or(false);
@@ -10730,7 +11211,7 @@ fn run_app(
         let com_initialized = app.com_initialized;
         drop(app);
         if com_initialized {
-            unsafe { CoUninitialize() };
+            unsafe { OleUninitialize() };
         }
     }
     unsafe { timeEndPeriod(1) };
@@ -11103,6 +11584,7 @@ fn capture_document(scene: CaptureScene, top_line: usize) -> DocumentView {
             find_case: false,
             find_word: false,
             find_regex: false,
+            find_composition: None,
             find_replace_focus: false,
             extra_cursors: Vec::new(),
             syntax: vec![Vec::new()],
@@ -11178,6 +11660,7 @@ fn capture_document(scene: CaptureScene, top_line: usize) -> DocumentView {
         find_case: false,
         find_word: scene == CaptureScene::Multitab,
         find_regex: false,
+        find_composition: None,
         find_replace_focus: false,
         extra_cursors: Vec::new(),
         syntax,
@@ -11289,6 +11772,8 @@ fn capture_model(params: &Params) -> Model {
         active_text,
         composition: None,
         preedit: String::new(),
+        find_hover: None,
+        find_pressed: None,
         find_open: params.scene == CaptureScene::Multitab,
         document,
         tabs,
@@ -11449,6 +11934,19 @@ mod tests {
     use std::rc::Rc;
 
     #[test]
+    fn single_line_paste_removes_breaks_and_restricts_goto_to_ascii_digits() {
+        assert_eq!(
+            super::sanitize_single_line_paste("你\r\n好\n😀\rx", false),
+            "你好😀x"
+        );
+        assert_eq!(
+            super::sanitize_single_line_paste("第１2\r\n3行", true),
+            "23"
+        );
+        assert_eq!(super::sanitize_single_line_paste("\r\n", false), "");
+    }
+
+    #[test]
     fn tab_hit_maps_merged_top_bar_tabs_close_and_plus() {
         let width = 1280.0;
         let y = TITLE_HEIGHT / 2.0;
@@ -11606,6 +12104,59 @@ mod tests {
         assert!(!ime_commit_required(None));
         assert!(ime_commit_required(Some((0, 0))));
         assert!(ime_commit_required(Some((3, 5))));
+    }
+
+    #[test]
+    fn tsf_focus_follows_the_topmost_input() {
+        use super::tsf::TsfFocus::{Editor, None, Overlay};
+        // Exercise every combination, including dialogs above a focused input.
+        for mask in 0..256 {
+            let [dialog, settings, command, project, tree, find, focused, goto] =
+                std::array::from_fn(|bit| mask & (1 << bit) != 0);
+            let expected = match (dialog || settings, find && focused, goto) {
+                (true, _, _) | (_, true, true) => None,
+                (_, true, _) => Overlay,
+                _ if command || project || tree => Overlay,
+                _ => Editor,
+            };
+            assert_eq!(
+                super::desired_tsf_focus_for(
+                    dialog, settings, command, project, tree, find, focused, goto
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_edits_replace_preedit_in_utf16_coordinates() {
+        let edit = |start, old_end, text: &str| super::tsf::StateEdit {
+            start,
+            old_end,
+            new_end: start + text.encode_utf16().count(),
+            inserted: text.encode_utf16().collect(),
+            selection: (0, 0),
+        };
+        let mut text = "A😀".to_owned();
+        assert!(super::apply_tsf_edits_to_string(
+            &mut text,
+            &[edit(3, 3, "ni"), edit(3, 5, "你"), edit(99, 99, "\r\n好"),]
+        ));
+        assert_eq!(text, "A😀你好");
+        assert!(!super::apply_tsf_edits_to_string(
+            &mut text,
+            &[edit(1, 3, "😀")]
+        ));
+    }
+
+    #[test]
+    fn overlay_composition_converts_utf16_extents_to_characters() {
+        let range = |a, b| super::utf16_range_to_char_range("a😀中", (a, b));
+        assert_eq!(range(1, 3), Some((1, 2)));
+        assert_eq!(range(2, 99), Some((1, 3)));
+        assert_eq!(range(-1, 1), Some((0, 1)));
+        assert_eq!(range(3, 2), None);
+        assert_eq!(range(4, 4), None);
     }
 
     #[test]

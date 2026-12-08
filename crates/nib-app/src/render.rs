@@ -122,6 +122,7 @@ pub struct DocumentView {
     pub find_word: bool,
     pub find_regex: bool,
     pub find_replace_focus: bool,
+    pub find_composition: Option<(usize, usize)>,
     pub extra_cursors: Vec<(usize, usize)>,
     pub syntax: Vec<Vec<StyleSpan>>,
     pub fold_markers: HashMap<usize, bool>,
@@ -173,6 +174,7 @@ struct EditorPaneView<'a> {
     line_width: usize,
     scrollbar_hover: bool,
     hscrollbar_hover: bool,
+    editor_focused: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -328,6 +330,8 @@ pub struct Model {
     pub composition: Option<(usize, usize)>,
     pub preedit: String,
     pub find_open: bool,
+    pub find_hover: Option<FindBarTarget>,
+    pub find_pressed: Option<FindBarTarget>,
     pub document: Option<DocumentView>,
     pub tabs: Vec<TabView>,
     pub hover_tab: Option<usize>,
@@ -552,6 +556,164 @@ impl SettingsLayout {
         }
         None
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FindBarTarget {
+    Query,
+    Replace,
+    Previous,
+    Next,
+    Close,
+    ToggleCase,
+    ToggleWord,
+    ToggleRegex,
+    ReplaceOne,
+    ReplaceAll,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FindBarLayout {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub row_height: f32,
+    pub replace_row_height: f32,
+    pub replace_mode: bool,
+    pub query_input: (f32, f32, f32, f32),
+    pub count_rect: (f32, f32, f32, f32),
+    pub toggle_case: (f32, f32, f32, f32),
+    pub toggle_word: (f32, f32, f32, f32),
+    pub toggle_regex: (f32, f32, f32, f32),
+    pub divider_x: f32,
+    pub previous: (f32, f32, f32, f32),
+    pub next: (f32, f32, f32, f32),
+    pub close: (f32, f32, f32, f32),
+    pub replace_input: Option<(f32, f32, f32, f32)>,
+    pub replace_one: Option<(f32, f32, f32, f32)>,
+    pub replace_all: Option<(f32, f32, f32, f32)>,
+}
+
+impl FindBarLayout {
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        px >= self.x && px < self.x + self.width && py >= self.y && py < self.y + self.height
+    }
+
+    pub fn target_at(&self, px: f32, py: f32) -> Option<FindBarTarget> {
+        if !self.contains(px, py) {
+            return None;
+        }
+        let in_rect = |(rx, ry, rw, rh): (f32, f32, f32, f32)| {
+            px >= rx && px < rx + rw && py >= ry && py < ry + rh
+        };
+        if py < self.y + self.row_height {
+            for (rect, target) in [
+                (self.toggle_case, FindBarTarget::ToggleCase),
+                (self.toggle_word, FindBarTarget::ToggleWord),
+                (self.toggle_regex, FindBarTarget::ToggleRegex),
+                (self.previous, FindBarTarget::Previous),
+                (self.next, FindBarTarget::Next),
+                (self.close, FindBarTarget::Close),
+            ] {
+                if in_rect(rect) {
+                    return Some(target);
+                }
+            }
+            if px < self.toggle_case.0 {
+                return Some(FindBarTarget::Query);
+            }
+            None
+        } else if self.replace_mode {
+            for (rect, target) in [
+                (self.replace_one, FindBarTarget::ReplaceOne),
+                (self.replace_all, FindBarTarget::ReplaceAll),
+            ] {
+                if rect.is_some_and(in_rect) {
+                    return Some(target);
+                }
+            }
+            if self.replace_one.is_some_and(|r| px < r.0) {
+                return Some(FindBarTarget::Replace);
+            }
+            None
+        } else {
+            None
+        }
+    }
+}
+
+pub fn find_bar_layout(
+    viewport_width: f32,
+    editor_top: f32,
+    find_w: f32,
+    row_h: f32,
+    replace_h: f32,
+    replace_mode: bool,
+) -> FindBarLayout {
+    let width = find_w.min((viewport_width - 24.0).max(320.0));
+    let height = if replace_mode { replace_h } else { row_h };
+    let replace_row_height = if replace_mode {
+        (height - row_h).max(32.0)
+    } else {
+        0.0
+    };
+    let x = (viewport_width - width - 12.0).max(12.0);
+    let y = editor_top + 12.0;
+    let option_y = y + (row_h - 24.0) / 2.0;
+    let right = x + width;
+    let (replace_input, replace_one, replace_all) = if replace_mode {
+        let replace_y = y + row_h;
+        let btn_y = replace_y + (replace_row_height - 24.0) / 2.0;
+        (
+            Some((
+                x + 46.0,
+                replace_y,
+                (width - 268.0).max(60.0),
+                replace_row_height,
+            )),
+            Some((right - 172.0, btn_y, 50.0, 24.0)),
+            Some((right - 116.0, btn_y, 50.0, 24.0)),
+        )
+    } else {
+        (None, None, None)
+    };
+    FindBarLayout {
+        x,
+        y,
+        width,
+        height,
+        row_height: row_h,
+        replace_row_height,
+        replace_mode,
+        query_input: (x + 30.0, y, (width - 274.0).max(60.0), row_h),
+        count_rect: (right - 240.0, y, 64.0, row_h),
+        toggle_case: (right - 168.0, option_y, 24.0, 24.0),
+        toggle_word: (right - 140.0, option_y, 24.0, 24.0),
+        toggle_regex: (right - 112.0, option_y, 24.0, 24.0),
+        divider_x: right - 83.0,
+        previous: (right - 78.0, option_y, 24.0, 24.0),
+        next: (right - 54.0, option_y, 24.0, 24.0),
+        close: (right - 30.0, option_y, 24.0, 24.0),
+        replace_input,
+        replace_one,
+        replace_all,
+    }
+}
+
+/// The main editor owns keyboard focus only when no overlay input does.
+fn editor_has_focus(model: &Model) -> bool {
+    let find_focus = model.find_open
+        && model
+            .document
+            .as_ref()
+            .is_some_and(|document| document.find_query_focus || document.find_replace_focus);
+    !(find_focus
+        || model.command_palette.is_some()
+        || model.settings_page.is_some()
+        || model.dialog.is_some()
+        || model.tree_filter_focus
+        || model.project_search.is_some())
 }
 
 pub fn ui_button_at(
@@ -986,6 +1148,17 @@ impl Renderer {
             dialog.buttons.len(),
             panel_width,
             panel_height,
+        )
+    }
+
+    pub fn find_bar_layout(&self, viewport_width: f32, replace_mode: bool) -> FindBarLayout {
+        find_bar_layout(
+            viewport_width,
+            self.tokens.px("titlebar-height") + self.tokens.px("tabbar-height"),
+            self.tokens.px("findbar-width"),
+            self.tokens.px("findbar-height"),
+            self.tokens.px("findbar-replace-height"),
+            replace_mode,
         )
     }
 
@@ -1793,7 +1966,8 @@ impl Renderer {
                 .document
                 .map(|document| document.cursor.1)
                 .unwrap_or_else(|| segment_start + line_chars);
-            let caret_here = !empty_row
+            let caret_here = view.editor_focused
+                && !empty_row
                 && active
                 && cursor_column >= segment_start
                 && (cursor_column < segment_start + line_chars
@@ -1879,7 +2053,7 @@ impl Renderer {
                     brand,
                 )?;
             }
-            if let Some(document) = view.document {
+            if let Some(document) = view.document.filter(|_| view.editor_focused) {
                 for (extra_line, extra_column) in &document.extra_cursors {
                     if *extra_line != logical_line
                         || *extra_column < segment_start
@@ -2043,6 +2217,7 @@ impl Renderer {
         let editor_top = title_h + tabbar_h;
         let editor_x = activity_w + sidebar_w;
         let sidebar_x = activity_w;
+        let editor_focused = editor_has_focus(model);
 
         let full_frame = self.damage_rows.is_none();
         if full_frame {
@@ -3101,7 +3276,8 @@ impl Renderer {
                     .as_ref()
                     .map(|document| document.cursor.1)
                     .unwrap_or_else(|| segment_start + line_chars);
-                let caret_here = !empty_row
+                let caret_here = editor_focused
+                    && !empty_row
                     && active
                     && cursor_column >= segment_start
                     && (cursor_column < segment_start + line_chars
@@ -3188,7 +3364,7 @@ impl Renderer {
                         brand,
                     )?;
                 }
-                if let Some(document) = &model.document {
+                if let Some(document) = model.document.as_ref().filter(|_| editor_focused) {
                     for (extra_line, extra_column) in &document.extra_cursors {
                         if *extra_line != logical_line
                             || *extra_column < segment_start
@@ -3334,6 +3510,7 @@ impl Renderer {
                     line_width: pane.line_width,
                     scrollbar_hover: pane.scrollbar_hover,
                     hscrollbar_hover: pane.hscrollbar_hover,
+                    editor_focused,
                 };
                 self.draw_editor_region(
                     target,
@@ -3384,20 +3561,27 @@ impl Renderer {
         }
 
         if full_frame && model.find_open {
-            let find_w = self.tokens.px("findbar-width");
-            let row_h = self.tokens.px("findbar-height");
-            let replace_mode = model
-                .document
-                .as_ref()
-                .map(|document| document.find_replace)
-                .unwrap_or(false);
-            let find_h = if replace_mode {
-                self.tokens.px("findbar-replace-height")
-            } else {
-                row_h
-            };
-            let find_x = width - find_w - 12.0;
-            let find_y = editor_top + 12.0;
+            let document = model.document.as_ref();
+            let replace_mode = document.is_some_and(|document| document.find_replace);
+            let layout = self.find_bar_layout(width, replace_mode);
+            let find_x = layout.x;
+            let find_y = layout.y;
+            let find_w = layout.width;
+            let find_h = layout.height;
+            let row_h = layout.row_height;
+            let find_hover = model.find_hover;
+            let find_pressed = model.find_pressed;
+            let find_query = document
+                .map(|document| document.find_query.as_str())
+                .unwrap_or("");
+            let replace_text = document
+                .map(|document| document.replace_text.as_str())
+                .unwrap_or("");
+            let query_focus = document.is_some_and(|document| document.find_query_focus);
+            let replace_focus =
+                replace_mode && document.is_some_and(|document| document.find_replace_focus);
+            let find_composition = document.and_then(|document| document.find_composition);
+
             let shadow = self.tokens.color("shadow-pop-color", model.dark);
             for offset in [8.0, 4.0] {
                 fill_round_rect(
@@ -3429,181 +3613,182 @@ impl Renderer {
                 find_x + 16.0,
                 find_y + row_h / 2.0,
                 14.0,
-                ink_3,
+                if query_focus { ink } else { ink_3 },
                 tokens_stroke(&self.tokens),
             )?;
-            let find_text = model
-                .document
-                .as_ref()
-                .map(|document| {
-                    if document.find_query.is_empty() {
-                        "查找"
-                    } else {
-                        document.find_query.as_str()
-                    }
-                })
-                .unwrap_or("查找");
+
+            // Row 1: query input.
+            let (query_x, query_y, query_w, query_h) = layout.query_input;
+            let (query_label, query_color) = if find_query.is_empty() {
+                ("查找", ink_3)
+            } else {
+                (find_query, ink)
+            };
             self.text_ellipsis_weight(
                 target,
                 &brush,
-                find_text,
-                find_x + 30.0,
-                find_y,
-                198.0,
-                row_h,
+                query_label,
+                query_x,
+                query_y,
+                query_w,
+                query_h,
                 12.0,
-                ink,
+                query_color,
                 false,
                 TextAlign::Leading,
                 400,
             )?;
-            if model
-                .document
-                .as_ref()
-                .is_some_and(|document| document.find_query_focus)
-            {
-                fill_rect(
+            if query_focus {
+                self.draw_find_input_focus(
                     target,
                     &brush,
-                    find_x + 29.0,
-                    find_y + row_h - 3.0,
-                    198.0,
-                    hair,
+                    layout.query_input,
+                    find_query,
+                    find_composition,
                     brand,
+                    hair,
                 )?;
             }
-            hairline_v(
-                target,
-                &brush,
-                find_x + find_w - 78.0,
-                find_y + 10.0,
-                row_h - 20.0,
-                hair,
-                edge_soft,
-            )?;
-            let find_count = model
-                .document
-                .as_ref()
+
+            // Row 1: match count. An empty query is neutral, not an error.
+            let find_count = document
                 .map(|document| document.find_count.as_str())
                 .unwrap_or("0/0");
-            let count_color = if find_count.starts_with("0/") {
+            let count_color = if !find_query.is_empty()
+                && (find_count.starts_with("0/")
+                    || matches!(find_count, "无结果" | "正则错误" | "行号无效"))
+            {
                 self.tokens.color("danger", model.dark)
             } else {
                 ink_3
             };
+            let (count_x, count_y, count_w, count_h) = layout.count_rect;
             self.text(
                 target,
                 &brush,
                 find_count,
-                find_x + 232.0,
-                find_y,
-                64.0,
-                row_h,
+                count_x,
+                count_y,
+                count_w,
+                count_h,
                 10.0,
                 count_color,
                 true,
                 TextAlign::Trailing,
             )?;
-            let option_y = find_y + (row_h - 24.0) / 2.0;
-            let (find_case, find_word, find_regex) = model
-                .document
-                .as_ref()
+
+            // Row 1: option toggles.
+            let (find_case, find_word, find_regex) = document
                 .map(|document| (document.find_case, document.find_word, document.find_regex))
                 .unwrap_or((false, false, false));
-            let option_x = find_x + find_w - 168.0;
-            self.chip(
-                target, &brush, option_x, option_y, 24.0, 24.0, "Aa", find_case, raised, select,
-                edge, brand, ink_3,
-            )?;
-            self.chip(
-                target,
-                &brush,
-                option_x + 28.0,
-                option_y,
-                24.0,
-                24.0,
-                "W",
-                find_word,
-                raised,
-                select,
-                edge,
-                brand,
-                ink_3,
-            )?;
-            self.chip(
-                target,
-                &brush,
-                option_x + 56.0,
-                option_y,
-                24.0,
-                24.0,
-                ".*",
-                find_regex,
-                raised,
-                select,
-                edge,
-                brand,
-                ink_3,
-            )?;
-            self.icon(
-                target,
-                &brush,
-                Icon::ChevronUp,
-                find_x + find_w - 56.0,
-                find_y + row_h / 2.0,
-                10.0,
-                ink_3,
-                tokens_stroke(&self.tokens),
-            )?;
-            self.icon(
-                target,
-                &brush,
-                Icon::ChevronDown,
-                find_x + find_w - 36.0,
-                find_y + row_h / 2.0,
-                10.0,
-                ink_3,
-                tokens_stroke(&self.tokens),
-            )?;
-            self.icon(
-                target,
-                &brush,
-                Icon::Close,
-                find_x + find_w - 16.0,
-                find_y + row_h / 2.0,
-                8.0,
-                ink_3,
-                tokens_stroke(&self.tokens),
-            )?;
-            let query_focus = !replace_mode
-                || !model
-                    .document
-                    .as_ref()
-                    .map(|document| document.find_replace_focus)
-                    .unwrap_or(false);
-            if query_focus {
-                set_color(&brush, brand)?;
-                fill_rect(
+            for (rect, label, active, option) in [
+                (
+                    layout.toggle_case,
+                    "Aa",
+                    find_case,
+                    FindBarTarget::ToggleCase,
+                ),
+                (
+                    layout.toggle_word,
+                    "W",
+                    find_word,
+                    FindBarTarget::ToggleWord,
+                ),
+                (
+                    layout.toggle_regex,
+                    ".*",
+                    find_regex,
+                    FindBarTarget::ToggleRegex,
+                ),
+            ] {
+                let pressed = find_pressed == Some(option);
+                let hovered = find_hover == Some(option);
+                let (x, y, w, h) = rect;
+                self.chip(
                     target,
                     &brush,
-                    find_x + 28.0,
-                    find_y + row_h - 2.0,
-                    202.0,
-                    hair,
+                    x,
+                    y + if pressed { 1.0 } else { 0.0 },
+                    w,
+                    h,
+                    label,
+                    active,
+                    if pressed {
+                        select
+                    } else if hovered {
+                        hover
+                    } else {
+                        raised
+                    },
+                    select,
+                    edge,
                     brand,
+                    if pressed || hovered { ink } else { ink_3 },
                 )?;
             }
-            if replace_mode {
+            hairline_v(
+                target,
+                &brush,
+                layout.divider_x,
+                find_y + 10.0,
+                row_h - 20.0,
+                hair,
+                edge_soft,
+            )?;
+
+            // Row 1: navigation and close buttons.
+            for (rect, icon, size, action) in [
+                (
+                    layout.previous,
+                    Icon::ChevronUp,
+                    10.0,
+                    FindBarTarget::Previous,
+                ),
+                (layout.next, Icon::ChevronDown, 10.0, FindBarTarget::Next),
+                (layout.close, Icon::Close, 8.0, FindBarTarget::Close),
+            ] {
+                let pressed = find_pressed == Some(action);
+                let hovered = find_hover == Some(action);
+                let (x, y, w, h) = rect;
+                if pressed || hovered {
+                    fill_round_rect(
+                        target,
+                        &brush,
+                        x + 1.0,
+                        y + 1.0,
+                        w - 2.0,
+                        h - 2.0,
+                        5.0,
+                        if pressed { select } else { hover },
+                    )?;
+                }
+                self.icon(
+                    target,
+                    &brush,
+                    icon,
+                    x + w / 2.0,
+                    y + h / 2.0 + if pressed { 1.0 } else { 0.0 },
+                    size,
+                    if pressed || hovered { ink } else { ink_3 },
+                    tokens_stroke(&self.tokens),
+                )?;
+            }
+
+            // Row 2: replace input and actions.
+            if let (Some(replace_input), Some(replace_one), Some(replace_all)) =
+                (layout.replace_input, layout.replace_one, layout.replace_all)
+            {
+                let replace_y = find_y + row_h;
+                let replace_h = layout.replace_row_height;
                 hairline_h(
                     target,
                     &brush,
                     find_x + 1.0,
-                    find_y + row_h,
+                    replace_y,
                     find_w - 2.0,
                     hair,
                     edge_soft,
                 )?;
-                let replace_y = find_y + row_h;
                 self.text(
                     target,
                     &brush,
@@ -3611,89 +3796,87 @@ impl Renderer {
                     find_x + 12.0,
                     replace_y,
                     30.0,
-                    row_h,
+                    replace_h,
                     10.0,
-                    ink_3,
+                    if replace_focus { ink } else { ink_3 },
                     false,
                     TextAlign::Leading,
                 )?;
-                let replace_text = model
-                    .document
-                    .as_ref()
-                    .map(|document| document.replace_text.as_str())
-                    .filter(|text| !text.is_empty())
-                    .unwrap_or("替换为");
-                self.text(
+                let (input_x, input_y, input_w, input_h) = replace_input;
+                let (replace_label, replace_color) = if replace_text.is_empty() {
+                    ("替换为", ink_3)
+                } else {
+                    (replace_text, ink)
+                };
+                self.text_ellipsis_weight(
                     target,
                     &brush,
-                    replace_text,
-                    find_x + 46.0,
-                    replace_y,
-                    200.0,
-                    row_h,
+                    replace_label,
+                    input_x,
+                    input_y,
+                    input_w,
+                    input_h,
                     12.0,
-                    ink_3,
+                    replace_color,
                     false,
                     TextAlign::Leading,
+                    400,
                 )?;
-                self.text(
-                    target,
-                    &brush,
-                    "Ctrl+Enter",
-                    find_x + find_w - 218.0,
-                    replace_y,
-                    40.0,
-                    row_h,
-                    10.0,
-                    ink_3,
-                    true,
-                    TextAlign::Trailing,
-                )?;
-                self.chip(
-                    target,
-                    &brush,
-                    find_x + find_w - 172.0,
-                    replace_y + 10.0,
-                    50.0,
-                    24.0,
-                    "替换",
-                    false,
-                    raised,
-                    select,
-                    edge,
-                    brand,
-                    ink_3,
-                )?;
-                self.chip(
-                    target,
-                    &brush,
-                    find_x + find_w - 116.0,
-                    replace_y + 10.0,
-                    50.0,
-                    24.0,
-                    "全部",
-                    false,
-                    raised,
-                    select,
-                    edge,
-                    brand,
-                    ink_3,
-                )?;
-                let replace_focus = model
-                    .document
-                    .as_ref()
-                    .map(|document| document.find_replace_focus)
-                    .unwrap_or(false);
                 if replace_focus {
-                    set_color(&brush, brand)?;
-                    fill_rect(
+                    self.draw_find_input_focus(
                         target,
                         &brush,
-                        find_x + 44.0,
-                        replace_y + row_h - 2.0,
-                        204.0,
-                        hair,
+                        replace_input,
+                        replace_text,
+                        find_composition,
                         brand,
+                        hair,
+                    )?;
+                }
+                let hint_x = input_x + input_w + 4.0;
+                let hint_w = replace_one.0 - 6.0 - hint_x;
+                if hint_w >= 40.0 {
+                    self.text(
+                        target,
+                        &brush,
+                        "Ctrl+Enter",
+                        hint_x,
+                        replace_y,
+                        hint_w,
+                        replace_h,
+                        10.0,
+                        ink_3,
+                        true,
+                        TextAlign::Trailing,
+                    )?;
+                }
+                for (rect, label, action) in [
+                    (replace_one, "替换", FindBarTarget::ReplaceOne),
+                    (replace_all, "全部", FindBarTarget::ReplaceAll),
+                ] {
+                    let pressed = find_pressed == Some(action);
+                    let hovered = find_hover == Some(action);
+                    let (x, y, w, h) = rect;
+                    self.chip(
+                        target,
+                        &brush,
+                        x,
+                        y + if pressed { 1.0 } else { 0.0 },
+                        w,
+                        h,
+                        label,
+                        false,
+                        if pressed {
+                            select
+                        } else if hovered {
+                            hover
+                        } else {
+                            raised
+                        },
+                        select,
+                        edge,
+                        brand,
+                        if pressed || hovered { ink } else { ink_3 },
                     )?;
                 }
             }
@@ -6139,6 +6322,62 @@ impl Renderer {
             TextAlign::Center,
         )
     }
+
+    /// Focus underline, inline IME composition underline and text caret for a
+    /// focused Find/Replace input. `rect` is the input box; text is drawn at
+    /// 12px sans, leading-aligned at `rect.0`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_find_input_focus(
+        &mut self,
+        target: &ID2D1RenderTarget,
+        brush: &Brush,
+        rect: (f32, f32, f32, f32),
+        text: &str,
+        composition: Option<(usize, usize)>,
+        brand: u32,
+        hair: f32,
+    ) -> windows::core::Result<()> {
+        let (x, y, w, h) = rect;
+        let limit = (w - 2.0).max(0.0);
+        fill_rect(target, brush, x - 1.0, y + h - 3.0, w + 2.0, hair, brand)?;
+        let text_w = if text.is_empty() {
+            0.0
+        } else {
+            self.measure(text, 12.0, false)?.clamp(0.0, limit)
+        };
+        if let Some((start, end)) = composition.filter(|_| !text.is_empty()) {
+            let count = text.chars().count();
+            let start = start.min(count);
+            let end = end.clamp(start, count);
+            if end > start {
+                let prefix_w = self
+                    .measure(&char_prefix(text, start), 12.0, false)?
+                    .clamp(0.0, limit);
+                let marked_w = self
+                    .measure(&char_slice(text, start, end), 12.0, false)?
+                    .clamp(0.0, (limit - prefix_w).max(0.0));
+                fill_rect(
+                    target,
+                    brush,
+                    x + prefix_w,
+                    y + h / 2.0 + 9.0,
+                    marked_w.max(hair),
+                    hair,
+                    brand,
+                )?;
+            }
+        }
+        let caret_h = 14.0;
+        fill_rect(
+            target,
+            brush,
+            x + text_w,
+            y + (h - caret_h) / 2.0,
+            self.tokens.px("caret-width"),
+            caret_h,
+            brand,
+        )
+    }
 }
 
 fn build_icon(factory: &ID2D1Factory, icon: Icon) -> windows::core::Result<ID2D1PathGeometry> {
@@ -7052,10 +7291,126 @@ impl ProjectSearchLayout {
 #[cfg(test)]
 mod tests {
     use super::{
-        gutter_width_for_lines, tab_plus_x, tab_strip_bounds, title_action_at, title_action_rect,
-        ui_button_at, visible_whole_rows, Renderer, SettingsTarget, TitleAction, UiButton,
-        EDITOR_PAD_BOTTOM, EDITOR_PAD_TOP,
+        find_bar_layout, gutter_width_for_lines, tab_plus_x, tab_strip_bounds, title_action_at,
+        title_action_rect, ui_button_at, visible_whole_rows, FindBarTarget, Renderer,
+        SettingsTarget, TitleAction, UiButton, EDITOR_PAD_BOTTOM, EDITOR_PAD_TOP,
     };
+
+    fn center((x, y, w, h): (f32, f32, f32, f32)) -> (f32, f32) {
+        (x + w / 2.0, y + h / 2.0)
+    }
+
+    #[test]
+    fn find_bar_button_centers_hit_their_targets() {
+        let layout = find_bar_layout(1280.0, 40.0, 480.0, 44.0, 84.0, true);
+        let mut cases = vec![
+            (center(layout.query_input), FindBarTarget::Query),
+            (center(layout.toggle_case), FindBarTarget::ToggleCase),
+            (center(layout.toggle_word), FindBarTarget::ToggleWord),
+            (center(layout.toggle_regex), FindBarTarget::ToggleRegex),
+            (center(layout.previous), FindBarTarget::Previous),
+            (center(layout.next), FindBarTarget::Next),
+            (center(layout.close), FindBarTarget::Close),
+        ];
+        for (rect, target) in [
+            (layout.replace_input, FindBarTarget::Replace),
+            (layout.replace_one, FindBarTarget::ReplaceOne),
+            (layout.replace_all, FindBarTarget::ReplaceAll),
+        ] {
+            let rect = rect.expect("replace-mode rect");
+            cases.push((center(rect), target));
+        }
+        for ((x, y), target) in cases {
+            assert!(layout.contains(x, y), "{target:?} center outside bar");
+            assert_eq!(layout.target_at(x, y), Some(target), "at ({x}, {y})");
+        }
+        // Row 2 stays inside the 84px container.
+        let (_, ry, _, rh) = layout.replace_input.expect("replace input");
+        assert!((ry + rh - (layout.y + layout.height)).abs() < 0.001);
+        assert!((layout.replace_row_height - 40.0).abs() < 0.001);
+        let (_, by, _, bh) = layout.replace_all.expect("replace all");
+        assert!(by + bh <= layout.y + layout.height);
+
+        let single = find_bar_layout(1280.0, 40.0, 480.0, 44.0, 84.0, false);
+        assert!(single.replace_input.is_none());
+        assert_eq!(single.height, 44.0);
+        let (x, y) = center(single.next);
+        assert_eq!(single.target_at(x, y), Some(FindBarTarget::Next));
+    }
+
+    #[test]
+    fn find_bar_smoke_click_points_hit_expected_targets() {
+        let renderer = Renderer::new().expect("DirectWrite factory");
+        let layout = renderer.find_bar_layout(1280.0, true);
+        assert_eq!(layout.width, 480.0);
+        assert_eq!(
+            layout.target_at(layout.x + 380.0, layout.y + 22.0),
+            Some(FindBarTarget::ToggleRegex)
+        );
+        assert_eq!(
+            layout.target_at(layout.x + 389.0, layout.y + 64.0),
+            Some(FindBarTarget::ReplaceAll)
+        );
+    }
+
+    #[test]
+    fn find_bar_gaps_are_consumed_and_outside_is_not() {
+        let layout = find_bar_layout(1280.0, 40.0, 480.0, 44.0, 84.0, true);
+        // Match-count area focuses the query input.
+        let (count_x, count_y) = center(layout.count_rect);
+        assert!(layout.contains(count_x, count_y));
+        assert_eq!(
+            layout.target_at(count_x, count_y),
+            Some(FindBarTarget::Query)
+        );
+        // Gap between query input and count.
+        let gap_x = layout.x + 238.0;
+        assert_eq!(
+            layout.target_at(gap_x, layout.y + 22.0),
+            Some(FindBarTarget::Query)
+        );
+        // Divider gap between `.*` and `^`: inside the bar but no target.
+        let divider_x = layout.divider_x;
+        assert!(layout.contains(divider_x, layout.y + 22.0));
+        assert_eq!(layout.target_at(divider_x, layout.y + 22.0), None);
+        // Row-1 vertical padding above a button.
+        let (close_x, _) = center(layout.close);
+        assert!(layout.contains(close_x, layout.y + 2.0));
+        assert_eq!(layout.target_at(close_x, layout.y + 2.0), None);
+        // Row-2 gap between the two replace buttons.
+        let replace_all = layout.replace_all.expect("replace all");
+        let gap = (replace_all.0 - 3.0, replace_all.1 + 12.0);
+        assert!(layout.contains(gap.0, gap.1));
+        assert_eq!(layout.target_at(gap.0, gap.1), None);
+        // Outside points.
+        for (x, y) in [
+            (layout.x - 1.0, layout.y + 10.0),
+            (layout.x + layout.width, layout.y + 10.0),
+            (layout.x + 100.0, layout.y - 1.0),
+            (layout.x + 100.0, layout.y + layout.height),
+        ] {
+            assert!(!layout.contains(x, y));
+            assert_eq!(layout.target_at(x, y), None);
+        }
+    }
+
+    #[test]
+    fn find_bar_clamps_to_narrow_viewports() {
+        for viewport in [320.0_f32, 344.0, 360.0, 400.0, 504.0, 800.0] {
+            let layout = find_bar_layout(viewport, 40.0, 480.0, 44.0, 84.0, true);
+            assert!(layout.x >= 12.0, "viewport={viewport} x={}", layout.x);
+            assert!((320.0..=480.0).contains(&layout.width));
+            if viewport >= 344.0 {
+                assert!(
+                    layout.x + layout.width <= viewport - 12.0 + 0.001,
+                    "viewport={viewport} right={}",
+                    layout.x + layout.width
+                );
+            }
+            let (x, y) = center(layout.close);
+            assert_eq!(layout.target_at(x, y), Some(FindBarTarget::Close));
+        }
+    }
 
     #[test]
     fn target_generation_invalidates_cached_brush() {

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -8,10 +8,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{implement, Interface, Ref, BOOL, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-};
-use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Input::KeyboardAndMouse::{LoadKeyboardLayoutW, KLF_ACTIVATE};
 use windows::Win32::UI::TextServices::{
     CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITextStoreACP, ITextStoreACPSink,
@@ -82,6 +79,7 @@ pub struct TextState {
     pub hwnd: HWND,
     pub screen_origin: (i32, i32),
     pub screen_ext: RECT,
+    clip_single_line: bool,
     pub line_height: i32,
     pub advance: f32,
     pub started: Instant,
@@ -147,6 +145,7 @@ impl TextState {
             hwnd,
             screen_origin: (0, 0),
             screen_ext: RECT::default(),
+            clip_single_line: false,
             line_height: 22,
             advance: 7.8,
             started: Instant::now(),
@@ -163,6 +162,31 @@ impl TextState {
         }));
         log(&state, "tsf_state_created", initial);
         state
+    }
+
+    /// Load a single-line field and place the caret after its last UTF-16 unit.
+    pub fn set_single_line(&mut self, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let len = units.len();
+        self.set_window(
+            0,
+            units,
+            (len, len),
+            LineLayout {
+                first: 0,
+                starts: vec![0],
+                ends: vec![len],
+                prefix_width: 0.0,
+                visual: Vec::new(),
+                caret_visual_row: 0,
+            },
+        );
+        self.notified_selection = self.selection;
+        self.clip_single_line = true;
+        self.composition = None;
+        self.caret_line = 0;
+        self.pending_edits.clear();
+        self.revision += 1;
     }
 
     /// Replace the TSF-visible window. `selection` is in document UTF-16 units.
@@ -1033,7 +1057,19 @@ impl ITextStoreACP_Impl for Store_Impl {
         let doc_end = state.acp_to_doc(end as i32);
         let (x0, y) = state.doc_to_screen(doc_start);
         let (x1, _) = state.doc_to_screen(doc_end);
-        let line_height = state.line_height;
+        let mut rect = RECT {
+            left: x0,
+            top: y,
+            right: x1.max(x0 + 1),
+            bottom: y + state.line_height,
+        };
+        let ext = state.screen_ext;
+        let mut clipped = false;
+        if state.clip_single_line && ext.left < ext.right {
+            clipped = rect.left < ext.left || rect.right > ext.right;
+            rect.left = rect.left.clamp(ext.left, ext.right - 1);
+            rect.right = rect.right.clamp(rect.left + 1, ext.right);
+        }
         drop(state);
         log(
             &self.state,
@@ -1042,15 +1078,10 @@ impl ITextStoreACP_Impl for Store_Impl {
         );
         unsafe {
             if !prc.is_null() {
-                *prc = RECT {
-                    left: x0,
-                    top: y,
-                    right: x1.max(x0 + 1),
-                    bottom: y + line_height,
-                };
+                *prc = rect;
             }
             if !pfclipped.is_null() {
-                *pfclipped = BOOL::from(false);
+                *pfclipped = BOOL::from(clipped);
             }
         }
         Ok(())
@@ -1150,28 +1181,28 @@ impl ITfContextOwnerCompositionSink_Impl for CompositionSink_Impl {
     }
 }
 
-pub struct Tsf {
-    manager: ITfThreadMgr,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TsfFocus {
+    Editor,
+    Overlay,
+    None,
+}
+
+struct TsfDocument {
     document: ITfDocumentMgr,
-    _context: ITfContext,
+    context: ITfContext,
     _store: ITextStoreACP,
-    keystroke: ITfKeystrokeMgr,
-    client_id: u32,
-    hwnd: HWND,
     composition_cookie: Option<u32>,
     state: Rc<RefCell<TextState>>,
 }
 
-impl Tsf {
-    pub fn initialize(hwnd: HWND, state: Rc<RefCell<TextState>>) -> windows::core::Result<Self> {
+impl TsfDocument {
+    fn create(
+        manager: &ITfThreadMgr,
+        client_id: u32,
+        state: Rc<RefCell<TextState>>,
+    ) -> windows::core::Result<Self> {
         unsafe {
-            let _ = OleInitialize(None);
-            let _coinit = COINIT_APARTMENTTHREADED;
-            log(&state, "tsf_step", "CoCreateInstance");
-            let manager: ITfThreadMgr =
-                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
-            log(&state, "tsf_step", "Activate");
-            let client_id = manager.Activate()?;
             log(&state, "tsf_step", "CreateDocumentMgr");
             let document = manager.CreateDocumentMgr()?;
             let store_object: ITextStoreACP = Store::new(state.clone()).into();
@@ -1186,30 +1217,10 @@ impl Tsf {
                     "CreateContext returned no context",
                 )
             })?;
-            log(&state, "tsf_step", "Push");
-            document.Push(&context)?;
-            log(&state, "tsf_step", "SetFocus");
-            manager.SetFocus(&document)?;
-            match manager.AssociateFocus(hwnd, &document) {
-                Ok(_) => log(&state, "associate_focus", "ok"),
-                Err(error) => {
-                    log(&state, "associate_focus_failed", &format!("{error}"));
-                }
-            }
-            activate_requested_profile(&state);
-            let focus_valid = manager.GetFocus().is_ok();
-            let thread_focus = manager
-                .IsThreadFocus()
-                .map(|value| value.as_bool())
-                .unwrap_or(false);
-            log(
-                &state,
-                "thread_state",
-                &format!("focus_valid={focus_valid} thread_focus={thread_focus}"),
-            );
-
             log(&state, "tsf_step", "cast ITfSource");
             let source: ITfSource = context.cast()?;
+            log(&state, "tsf_step", "Push");
+            document.Push(&context)?;
             let sink: ITfContextOwnerCompositionSink = CompositionSink {
                 state: state.clone(),
             }
@@ -1245,40 +1256,134 @@ impl Tsf {
                     );
                 }
             }
-            log(&state, "tsf_step", "cast ITfKeystrokeMgr");
-            let keystroke: ITfKeystrokeMgr = manager.cast()?;
-            log(
-                &state,
-                "tsf_ready",
-                &format!(
-                    "client_id={client_id} context_cookie={cookie} composition_cookie={composition_cookie:?} hwnd=0x{:X}",
-                    hwnd.0 as usize
-                ),
-            );
             Ok(Self {
-                manager,
                 document,
-                _context: context,
+                context,
                 _store: store_object,
-                keystroke,
-                client_id,
-                hwnd,
                 composition_cookie,
                 state,
             })
         }
     }
+}
 
-    pub fn focus(&self) -> windows::core::Result<()> {
+impl Drop for TsfDocument {
+    fn drop(&mut self) {
         unsafe {
-            self.manager.SetFocus(&self.document)?;
-            let _ = self.manager.AssociateFocus(self.hwnd, &self.document);
+            if let Some(cookie) = self.composition_cookie {
+                if let Ok(source) = self.context.cast::<ITfSource>() {
+                    let _ = source.UnadviseSink(cookie);
+                }
+            }
+            self.state.borrow_mut().composition_services = None;
+            let _ = self.document.Pop(0);
         }
+    }
+}
+
+struct ActiveThread(ITfThreadMgr);
+
+impl Drop for ActiveThread {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.0.Deactivate();
+        }
+    }
+}
+
+pub struct Tsf {
+    editor: TsfDocument,
+    overlay: TsfDocument,
+    keystroke: ITfKeystrokeMgr,
+    // Drop the document contexts before deactivating their thread manager.
+    manager: ActiveThread,
+    hwnd: HWND,
+    focus_target: Cell<TsfFocus>,
+}
+
+impl Tsf {
+    pub fn initialize(
+        hwnd: HWND,
+        state: Rc<RefCell<TextState>>,
+        overlay_state: Rc<RefCell<TextState>>,
+    ) -> windows::core::Result<Self> {
+        unsafe {
+            log(&state, "tsf_step", "CoCreateInstance");
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            log(&state, "tsf_step", "Activate");
+            let client_id = manager.Activate()?;
+            let manager = ActiveThread(manager);
+            let editor = TsfDocument::create(&manager.0, client_id, state.clone())?;
+            let overlay = TsfDocument::create(&manager.0, client_id, overlay_state)?;
+            let keystroke = manager.0.cast()?;
+            let tsf = Self {
+                editor,
+                overlay,
+                keystroke,
+                manager,
+                hwnd,
+                focus_target: Cell::new(TsfFocus::Editor),
+            };
+            tsf.focus()?;
+            activate_requested_profile(&state);
+            let focus_valid = tsf.manager.0.GetFocus().is_ok();
+            let thread_focus = tsf
+                .manager
+                .0
+                .IsThreadFocus()
+                .is_ok_and(|value| value.as_bool());
+            log(
+                &state,
+                "thread_state",
+                &format!("focus_valid={focus_valid} thread_focus={thread_focus}"),
+            );
+            log(
+                &state,
+                "tsf_ready",
+                &format!("client_id={client_id} hwnd=0x{:X}", hwnd.0 as usize),
+            );
+            Ok(tsf)
+        }
+    }
+
+    pub fn focus_target(&self) -> TsfFocus {
+        self.focus_target.get()
+    }
+
+    pub fn set_focus(&self, target: TsfFocus) -> windows::core::Result<()> {
+        let document = match target {
+            TsfFocus::Editor => Some(&self.editor.document),
+            TsfFocus::Overlay => Some(&self.overlay.document),
+            TsfFocus::None => None,
+        };
+        unsafe {
+            // The previous association can be null on the first call.
+            if document.is_none() {
+                let _ = self
+                    .manager
+                    .0
+                    .AssociateFocus(self.hwnd, None::<&ITfDocumentMgr>);
+                self.manager.0.SetFocus(None::<&ITfDocumentMgr>)?;
+            } else {
+                self.manager.0.SetFocus(document)?;
+                let _ = self.manager.0.AssociateFocus(self.hwnd, document);
+            }
+        }
+        self.focus_target.set(target);
         Ok(())
     }
 
+    pub fn focus(&self) -> windows::core::Result<()> {
+        self.set_focus(TsfFocus::Editor)
+    }
+
+    pub fn focus_overlay(&self) -> windows::core::Result<()> {
+        self.set_focus(TsfFocus::Overlay)
+    }
+
     pub fn blur(&self) -> windows::core::Result<()> {
-        unsafe { self.manager.SetFocus(None::<&ITfDocumentMgr>) }
+        self.set_focus(TsfFocus::None)
     }
 
     pub fn key_down(
@@ -1298,15 +1403,29 @@ impl Tsf {
     }
 
     pub fn notify_text_change(&self, start: i32, old_end: i32, new_end: i32) {
-        let sink = self.state.borrow().sink.clone();
+        Self::notify_store_text_change(&self.editor.state, start, old_end, new_end);
+    }
+
+    pub fn notify_overlay_text_change(&self, start: i32, old_end: i32, new_end: i32) {
+        Self::notify_store_text_change(&self.overlay.state, start, old_end, new_end);
+    }
+
+    fn notify_store_text_change(
+        state: &Rc<RefCell<TextState>>,
+        start: i32,
+        old_end: i32,
+        new_end: i32,
+    ) {
+        let sink = state.borrow().sink.clone();
         let Some(sink) = sink else {
             return;
         };
         let (start, old_end, new_end) = {
-            let state = self.state.borrow();
+            let state = state.borrow();
             (
                 state.doc_to_acp(start.max(0) as usize),
-                state.doc_to_acp(old_end.max(0) as usize),
+                // The old endpoint may be past the current window after a deletion.
+                (old_end.max(0) as usize).saturating_sub(state.window_start) as i32,
                 state.doc_to_acp(new_end.max(0) as usize),
             )
         };
@@ -1318,12 +1437,12 @@ impl Tsf {
         let result = unsafe { sink.OnTextChange(TEXT_STORE_TEXT_CHANGE_FLAGS(0), &change) };
         match result {
             Ok(()) => log(
-                &self.state,
+                state,
                 "OnTextChange_notify",
                 &format!("range={start}..{old_end} new_end={new_end}"),
             ),
             Err(error) => log(
-                &self.state,
+                state,
                 "OnTextChange_notify_failed",
                 &format!("range={start}..{old_end} new_end={new_end} error={error}"),
             ),
@@ -1331,19 +1450,27 @@ impl Tsf {
     }
 
     pub fn notify_selection_change(&self) {
-        let sink = self.state.borrow().sink.clone();
+        Self::notify_store_selection_change(&self.editor.state);
+    }
+
+    pub fn notify_overlay_selection_change(&self) {
+        Self::notify_store_selection_change(&self.overlay.state);
+    }
+
+    fn notify_store_selection_change(state: &Rc<RefCell<TextState>>) {
+        let sink = state.borrow().sink.clone();
         let Some(sink) = sink else {
             return;
         };
-        let selection = self.state.borrow().selection;
+        let selection = state.borrow().selection;
         match unsafe { sink.OnSelectionChange() } {
             Ok(()) => log(
-                &self.state,
+                state,
                 "OnSelectionChange_notify",
                 &format!("selection={selection:?}"),
             ),
             Err(error) => log(
-                &self.state,
+                state,
                 "OnSelectionChange_notify_failed",
                 &format!("{error}"),
             ),
@@ -1351,7 +1478,7 @@ impl Tsf {
     }
 
     pub fn notify_window_reset(&self, old_len: usize, new_len: usize) {
-        let sink = self.state.borrow().sink.clone();
+        let sink = self.editor.state.borrow().sink.clone();
         let Some(sink) = sink else {
             return;
         };
@@ -1363,12 +1490,12 @@ impl Tsf {
         let result = unsafe { sink.OnTextChange(TEXT_STORE_TEXT_CHANGE_FLAGS(0), &change) };
         match result {
             Ok(()) => log(
-                &self.state,
+                &self.editor.state,
                 "OnTextChange_window_reset",
                 &format!("old_len={old_len} new_len={new_len}"),
             ),
             Err(error) => log(
-                &self.state,
+                &self.editor.state,
                 "OnTextChange_window_reset_failed",
                 &format!("old_len={old_len} new_len={new_len} error={error}"),
             ),
@@ -1378,23 +1505,94 @@ impl Tsf {
 
 impl Drop for Tsf {
     fn drop(&mut self) {
-        unsafe {
-            let _ = self.manager.SetFocus(None::<&ITfDocumentMgr>);
-            let _ = self.document.Pop(0);
-            if let Some(cookie) = self.composition_cookie {
-                if let Ok(source) = self._context.cast::<ITfSource>() {
-                    let _ = source.UnadviseSink(cookie);
-                }
-            }
-            let _ = self.manager.Deactivate();
-        }
-        let _ = self.client_id;
+        let _ = self.blur();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_overlay_text_reports_caret_inside_input_bounds() {
+        let state = TextState::new(HWND::default(), "");
+        {
+            let mut state = state.borrow_mut();
+            state.set_single_line("甲乙丙丁📝");
+            state.screen_ext = RECT {
+                left: 100,
+                top: 20,
+                right: 150,
+                bottom: 40,
+            };
+            state.screen_origin = (100, 20);
+            state.advance = 10.0;
+            state.line_height = 20;
+        }
+        let store: ITextStoreACP = Store::new(state).into();
+        let mut rect = RECT::default();
+        let mut clipped = BOOL::default();
+        unsafe { store.GetTextExt(0, 6, 6, &mut rect, &mut clipped).unwrap() };
+        assert_eq!((rect.left, rect.right), (149, 150));
+        assert!(clipped.as_bool());
+        unsafe { store.GetTextExt(0, 1, 1, &mut rect, &mut clipped).unwrap() };
+        assert_eq!((rect.left, rect.right), (120, 121));
+        assert!(!clipped.as_bool());
+    }
+
+    #[test]
+    fn single_line_replaces_window_and_places_caret_after_utf16_text() {
+        let state = TextState::new(HWND::default(), "old");
+        let mut state = state.borrow_mut();
+        state.set_window(
+            10,
+            vec![65, 66],
+            (10, 11),
+            LineLayout {
+                first: 5,
+                starts: vec![7],
+                ends: vec![12],
+                prefix_width: 18.0,
+                visual: vec![VisualSegment {
+                    start: 10,
+                    end: 12,
+                    row: 7,
+                }],
+                caret_visual_row: 7,
+            },
+        );
+        state.caret_line = 5;
+        state.composition = Some((10, 11));
+        state.pending_edits.push(StateEdit {
+            start: 10,
+            old_end: 10,
+            new_end: 11,
+            inserted: vec![65],
+            selection: (11, 11),
+        });
+        let revision = state.revision;
+
+        state.set_single_line("中文📝");
+
+        assert_eq!(state.display(), "中文📝");
+        assert_eq!((state.window_start, state.window_end), (0, 4));
+        assert_eq!(state.selection, (4, 4));
+        assert_eq!(state.notified_selection, state.selection);
+        assert_eq!(state.composition, None);
+        assert_eq!(state.line_first, 0);
+        assert_eq!(state.line_starts, [0]);
+        assert_eq!(state.line_ends, [4]);
+        assert_eq!(state.line_prefix_width, 0.0);
+        assert_eq!((state.caret_line, state.caret_visual_row), (0, 0));
+        assert!(state.visual.is_empty());
+        assert!(state.pending_edits.is_empty());
+        assert_eq!(state.revision, revision + 1);
+
+        state.set_single_line("");
+        assert!(state.text.is_empty());
+        assert_eq!(state.selection, (0, 0));
+        assert_eq!(state.line_ends, [0]);
+    }
 
     #[test]
     fn query_insert_reports_the_extended_character_range() {
