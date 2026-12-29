@@ -170,18 +170,31 @@ pub fn render_title_bar(
             let is_active = Some(tab.id) == active_tab_id;
             let tab_id = tab.id;
             let is_loading = tab.is_loading();
+            let is_streaming = tab.is_streaming();
+            let is_extracted = tab.is_extracted_text();
             let loading_frac = match &tab.special_state {
                 TabSpecialState::Loading { progress, .. } => Some(progress.fraction()),
-                _ => None,
+                _ => tab.stream.as_ref().filter(|s| s.active).map(|s| {
+                    if s.total_bytes > 0 {
+                        (s.received_bytes as f64 / s.total_bytes as f64).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    }
+                }),
             };
-            let tone = if is_loading || tab.is_large_read_only() || tab.is_hex_inspect() {
+            let tone = if is_loading
+                || is_streaming
+                || tab.is_large_read_only()
+                || tab.is_hex_inspect()
+                || (is_extracted && !tab.dirty)
+            {
                 p.info
             } else if tab.is_unsupported() || tab.dirty {
                 p.warning
             } else {
                 p.success
             };
-            let ico = if is_loading {
+            let ico = if is_loading || is_streaming {
                 Ico::LoaderCircle
             } else if tab.is_unsupported() {
                 Ico::FileExclamationPoint
@@ -189,6 +202,8 @@ pub fn render_title_bar(
                 Ico::Binary
             } else if tab.is_large_read_only() {
                 Ico::Scroll
+            } else if is_extracted {
+                Ico::FileText
             } else if tab.is_markdown() {
                 Ico::BookOpen
             } else {
@@ -262,9 +277,11 @@ pub fn render_title_bar(
                         this.request_close_tab(idx, window, cx);
                     }),
                 )
-                .tooltip(move |window, cx| {
-                    nib_ui_kit::ui_kit::gpui_component::tooltip::Tooltip::new(tip.clone())
-                        .build(window, cx)
+                .when(view.context_menu.is_none(), |d| {
+                    d.tooltip(move |window, cx| {
+                        nib_ui_kit::ui_kit::gpui_component::tooltip::Tooltip::new(tip.clone())
+                            .build(window, cx)
+                    })
                 })
                 .when(is_active, |d| {
                     d.child(

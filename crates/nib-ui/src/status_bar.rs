@@ -15,7 +15,7 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
     let tab = view.active_tab();
 
     let left = if let Some(tab) = tab {
-        let (dot_color, status_label) = if tab.is_loading() {
+        let (dot_color, status_label) = if tab.is_loading() || tab.is_streaming() {
             (p.info, t(lang, Key::StatusLoading))
         } else if tab.is_unsupported() {
             (p.warning, t(lang, Key::StatusUnsupported))
@@ -23,6 +23,8 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
             (p.info, t(lang, Key::StatusHex))
         } else if tab.is_large_read_only() {
             (p.info, t(lang, Key::StatusReadOnly))
+        } else if tab.is_extracted_text() {
+            (p.info, t(lang, Key::StatusExtracted))
         } else if tab.dirty {
             (p.warning, t(lang, Key::StatusUnsaved))
         } else {
@@ -33,12 +35,14 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| tab.title.clone());
-        let left_ico = if tab.is_loading() {
+        let left_ico = if tab.is_loading() || tab.is_streaming() {
             Ico::LoaderCircle
         } else if tab.is_unsupported() {
             Ico::FileExclamationPoint
         } else if tab.is_hex_inspect() {
             Ico::Binary
+        } else if tab.is_extracted_text() {
+            Ico::FileText
         } else if tab.is_markdown() {
             Ico::BookOpen
         } else {
@@ -125,6 +129,21 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
                 _ => String::new(),
             };
             Some((format!("{} {}", t(lang, Key::StatusLoading), pct), true))
+        } else if tab.is_streaming() {
+            let pct = tab
+                .stream
+                .as_ref()
+                .map(|s| {
+                    if s.total_bytes > 0 {
+                        (s.received_bytes as f64 / s.total_bytes as f64 * 100.0).round() as i32
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0);
+            Some((format!("{} {}%", t(lang, Key::StatusLoading), pct), true))
+        } else if tab.is_extracted_text() {
+            Some((t(lang, Key::StatusExtracted).to_owned(), true))
         } else if tab.is_unsupported() {
             Some((t(lang, Key::StatusUnsupported).to_owned(), false))
         } else if tab.is_hex_inspect() {

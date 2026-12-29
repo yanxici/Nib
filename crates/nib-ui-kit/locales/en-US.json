@@ -223,5 +223,10 @@
   "HexBackToCard": "Back to Overview",
   "StatusUnsupported": "Unsupported",
   "StatusHex": "HEX",
-  "LargeFilePerfHint": "Large-File Fast Mode"
+  "StatusExtracted": "Extracted",
+  "LargeFilePerfHint": "Large-File Fast Mode",
+  "StreamLoadingBar": "Streaming content ({received} / {total}) — ready to read and scroll",
+  "StreamPartialNotice": "Streaming stopped; only the loaded prefix is shown",
+  "ExtractedTextBanner": "Converted \"{format}\" to plain text (Notepad mode; Save exports as .txt without touching the original)",
+  "ExtractedSaveAsTxt": "Save as .txt"
 }

@@ -1,23 +1,29 @@
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc;
 
 use anyhow::{Context, Result};
 use encoding_rs::GB18030;
 use memchr::memchr;
 
 use crate::format::{UnsupportedFileInfo, inspect_file};
+use crate::office_text::{ExtractedDocument, extract_office_text, is_extractable_document_kind};
 
-/// Files above 512 KB load asynchronously on a background thread with a progress indicator.
+/// Files above 512 KB load asynchronously / stream on a background thread with a progress indicator.
 pub const ASYNC_LOAD_THRESHOLD_BYTES: usize = 512 * 1024;
+/// Chunk size emitted by the Portix-style streaming text loader so the first screen paints in <5 ms.
+pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 /// Markdown files above 512 KB default to Source view to keep opening instantaneous.
 pub const LARGE_MARKDOWN_SOURCE_BYTES: usize = 512 * 1024;
 /// Editable files above 2 MB disable Tree-sitter syntax parsing for fast editor opening.
 pub const DISABLE_SYNTAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
-/// Files above 10 MB automatically open in zero-copy mmap read-only mode.
-pub const LARGE_FILE_READ_ONLY_BYTES: usize = 10 * 1024 * 1024;
+/// Files above 32 MB automatically open in zero-copy mmap read-only virtualized mode.
+/// Files between 512 KB and 32 MB stream directly into the editable editor in 256 KB chunks.
+pub const LARGE_FILE_READ_ONLY_BYTES: usize = 32 * 1024 * 1024;
 const SPARSE_STRIDE: usize = 64;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -162,9 +168,223 @@ pub enum LoadedFile {
         byte_len: usize,
         lossy: bool,
     },
+    ExtractedText(ExtractedDocument),
     LargeReadOnly(LargeMmapFile),
     Unsupported(UnsupportedFileInfo),
     Cancelled,
+}
+
+/// Portix-style streaming load events: the UI receives `Start` with the first 256 KB chunk
+/// immediately so the user can view/scroll/edit while subsequent `Chunk`s arrive.
+pub enum StreamEvent {
+    Start {
+        total_bytes: u64,
+        encoding: Encoding,
+        line_ending: LineEnding,
+        lossy: bool,
+        text: String,
+        received_bytes: u64,
+        done: bool,
+    },
+    Chunk {
+        text: String,
+        received_bytes: u64,
+        lossy: bool,
+        done: bool,
+    },
+    ExtractedText(ExtractedDocument),
+    LargeReadOnly(LargeMmapFile),
+    Unsupported(UnsupportedFileInfo),
+    Cancelled,
+    Error(String),
+}
+
+/// Normalizes line breaks (`\r\n` and lone `\r` -> `\n`) across streaming chunk boundaries.
+/// Ported directly from Portix `stream.rs`: zero-copy (`Cow::Borrowed`) when no `\r` is present
+/// and no trailing `\r` carry is pending; prevents DirectWrite lone-`\r` overpaint artifacts.
+pub fn normalize_stream_chunk<'a>(
+    text: &'a str,
+    carry: &mut bool,
+    last: bool,
+) -> (Cow<'a, str>, bool) {
+    let bytes = text.as_bytes();
+    if !*carry && memchr(b'\r', bytes).is_none() {
+        return (Cow::Borrowed(text), false);
+    }
+    if bytes.is_empty() {
+        if last {
+            *carry = false;
+            return (Cow::Owned("\n".to_owned()), false);
+        }
+        return (Cow::Borrowed(text), false);
+    }
+    let prev_carry = std::mem::take(carry);
+    let mut out = String::with_capacity(text.len() + usize::from(prev_carry));
+    let mut saw_crlf = false;
+    let mut start = 0usize;
+    if prev_carry {
+        out.push('\n');
+        if bytes[0] == b'\n' {
+            saw_crlf = true;
+            start = 1;
+        }
+    }
+    while let Some(rel) = memchr(b'\r', &bytes[start..]) {
+        let cr = start + rel;
+        out.push_str(&text[start..cr]);
+        if cr + 1 < bytes.len() {
+            out.push('\n');
+            if bytes[cr + 1] == b'\n' {
+                saw_crlf = true;
+                start = cr + 2;
+            } else {
+                start = cr + 1;
+            }
+        } else {
+            if last {
+                out.push('\n');
+            } else {
+                *carry = true;
+            }
+            return (Cow::Owned(out), saw_crlf);
+        }
+    }
+    out.push_str(&text[start..]);
+    (Cow::Owned(out), saw_crlf)
+}
+
+/// Sends the first decoded block as soon as it is available.
+pub fn spawn_file_stream(
+    path: PathBuf,
+    progress: Arc<LoadProgress>,
+) -> mpsc::Receiver<StreamEvent> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let result = stream_file(&path, &progress, &tx);
+        let event = match result {
+            _ if progress.is_cancelled() => StreamEvent::Cancelled,
+            Ok(None) => return,
+            Ok(Some(event)) => event,
+            Err(err) => StreamEvent::Error(err.to_string()),
+        };
+        let _ = tx.send(event);
+    });
+    rx
+}
+
+fn stream_file(
+    path: &Path,
+    progress: &LoadProgress,
+    tx: &mpsc::SyncSender<StreamEvent>,
+) -> Result<Option<StreamEvent>> {
+    let size = match prepare_file(path, Some(progress))? {
+        Prepared::Text(size) => size,
+        Prepared::Extracted(doc) => return Ok(Some(StreamEvent::ExtractedText(doc))),
+        Prepared::Unsupported(info) => return Ok(Some(StreamEvent::Unsupported(info))),
+        Prepared::Large(file) => return Ok(Some(StreamEvent::LargeReadOnly(file))),
+        Prepared::Cancelled => return Ok(Some(StreamEvent::Cancelled)),
+    };
+    let mut file = File::open(path)?;
+    let mut block = vec![0; size.min(STREAM_CHUNK_BYTES)];
+    file.read_exact(&mut block)?;
+    let (encoding, skip) = detect_encoding(&block, size == block.len());
+    // encoding_rs keeps odd UTF-16 bytes and pending high surrogates across calls.
+    let mut decoder = stream_decoder(encoding);
+    let mut undecided = encoding == Encoding::Utf8;
+    let mut pending = Vec::new();
+    let mut received = block.len();
+    let mut first = true;
+    let mut carry = false;
+    let mut lossy = false;
+    loop {
+        if report_cancelled(Some(progress), received) {
+            return Ok(Some(StreamEvent::Cancelled));
+        }
+        let done = received == size;
+        let bytes = if first { &block[skip..] } else { &block[..] };
+        // ASCII is identical in both encodings. Keep only an incomplete first
+        // character until the next block can distinguish UTF-8 from GB18030.
+        let joined;
+        let bytes = if pending.is_empty() {
+            bytes
+        } else {
+            pending.extend_from_slice(bytes);
+            joined = std::mem::take(&mut pending);
+            &joined
+        };
+        let mut input = bytes;
+        if undecided {
+            if let Some(split) = ascii_prefix(bytes, done) {
+                pending.extend_from_slice(&bytes[split..]);
+                input = &bytes[..split];
+            } else {
+                undecided = false;
+                if !first {
+                    decoder = stream_decoder(detect_narrow(bytes, done));
+                }
+            }
+        }
+        let (decoded, errors) = decode_block(&mut decoder, input, done);
+        lossy |= errors;
+        let ending = first.then(|| detect_line_ending(&decoded));
+        let text = match normalize_stream_chunk(&decoded, &mut carry, done).0 {
+            Cow::Borrowed(_) => decoded,
+            Cow::Owned(text) => text,
+        };
+        if progress.is_cancelled() {
+            return Ok(Some(StreamEvent::Cancelled));
+        }
+        let received_bytes = received as u64;
+        let event = if let Some(line_ending) = ending {
+            StreamEvent::Start {
+                total_bytes: size as u64,
+                encoding,
+                line_ending,
+                lossy,
+                text,
+                received_bytes,
+                done,
+            }
+        } else {
+            StreamEvent::Chunk {
+                text,
+                received_bytes,
+                lossy,
+                done,
+            }
+        };
+        if tx.send(event).is_err() {
+            return Ok(None);
+        }
+        if done {
+            progress.set_phase(LoadPhase::Done);
+            return Ok(None);
+        }
+        if progress.is_cancelled() {
+            return Ok(Some(StreamEvent::Cancelled));
+        }
+        first = false;
+        block.truncate(size - received);
+        file.read_exact(&mut block)?;
+        received += block.len();
+    }
+}
+
+fn stream_decoder(encoding: Encoding) -> encoding_rs::Decoder {
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom => encoding_rs::UTF_8,
+        Encoding::Gb18030 => GB18030,
+        Encoding::Utf16Le => encoding_rs::UTF_16LE,
+        Encoding::Utf16Be => encoding_rs::UTF_16BE,
+    }
+    .new_decoder_without_bom_handling()
+}
+
+fn decode_block(decoder: &mut encoding_rs::Decoder, bytes: &[u8], done: bool) -> (String, bool) {
+    let mut decoded = String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap());
+    let (_, consumed, errors) = decoder.decode_to_string(bytes, &mut decoded, done);
+    debug_assert_eq!(consumed, bytes.len());
+    (decoded, errors)
 }
 
 /// Memory-mapped read-only viewer for >50 MB text/log files with sparse line indexing.
@@ -409,6 +629,11 @@ fn report_cancelled(progress: Option<&LoadProgress>, bytes: usize) -> bool {
 }
 
 fn detect_large_encoding(slice: &[u8]) -> (Encoding, usize) {
+    let size = slice.len().min(65536);
+    detect_encoding(&slice[..size], size == slice.len())
+}
+
+fn detect_encoding(slice: &[u8], is_eof: bool) -> (Encoding, usize) {
     if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return (Encoding::Utf8Bom, 3);
     }
@@ -418,19 +643,32 @@ fn detect_large_encoding(slice: &[u8]) -> (Encoding, usize) {
     if slice.starts_with(&[0xFE, 0xFF]) {
         return (Encoding::Utf16Be, 2);
     }
-    let sample_len = slice.len().min(65536);
-    let sample = &slice[..sample_len];
-    let is_eof = slice.len() <= sample_len;
+    let sample = slice;
     if let Some(enc) = detect_bomless_utf16(sample, !is_eof) {
         return (enc, 0);
     }
-    if is_valid_utf8_prefix(sample, is_eof) {
-        return (Encoding::Utf8, 0);
+    (detect_narrow(sample, is_eof), 0)
+}
+
+fn ascii_prefix(bytes: &[u8], done: bool) -> Option<usize> {
+    if done {
+        return None;
     }
-    if is_valid_gb18030_prefix(sample, is_eof) {
-        return (Encoding::Gb18030, 0);
+    match std::str::from_utf8(bytes) {
+        Ok(text) if text.is_ascii() => Some(bytes.len()),
+        Err(e) if e.error_len().is_none() && bytes[..e.valid_up_to()].is_ascii() => {
+            Some(e.valid_up_to())
+        }
+        _ => None,
     }
-    (Encoding::Utf8, 0)
+}
+
+fn detect_narrow(sample: &[u8], is_eof: bool) -> Encoding {
+    if !is_valid_utf8_prefix(sample, is_eof) && is_valid_gb18030_prefix(sample, is_eof) {
+        Encoding::Gb18030
+    } else {
+        Encoding::Utf8
+    }
 }
 
 fn is_valid_utf8_prefix(sample: &[u8], is_eof: bool) -> bool {
@@ -442,7 +680,7 @@ fn is_valid_utf8_prefix(sample: &[u8], is_eof: bool) -> bool {
 
 fn is_valid_gb18030_prefix(sample: &[u8], is_eof: bool) -> bool {
     let mut dec = GB18030.new_decoder_without_bom_handling();
-    let mut dst = String::with_capacity(sample.len());
+    let mut dst = String::with_capacity(dec.max_utf8_buffer_length(sample.len()).unwrap());
     let (_, _, had_errors) = dec.decode_to_string(sample, &mut dst, is_eof);
     !had_errors
 }
@@ -605,10 +843,18 @@ pub fn load_file(path: &Path) -> Result<LoadedFile> {
     load_file_with_progress(path, None)
 }
 
-pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> Result<LoadedFile> {
+enum Prepared {
+    Text(usize),
+    Large(LargeMmapFile),
+    Extracted(ExtractedDocument),
+    Unsupported(UnsupportedFileInfo),
+    Cancelled,
+}
+
+fn prepare_file(path: &Path, progress: Option<&LoadProgress>) -> Result<Prepared> {
     if let Some(p) = progress {
         if p.is_cancelled() {
-            return Ok(LoadedFile::Cancelled);
+            return Ok(Prepared::Cancelled);
         }
         p.set_phase(LoadPhase::Inspecting);
     }
@@ -618,25 +864,54 @@ pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> 
         p.set_total(raw_len);
     }
     if let Some(info) = inspect_file(path)? {
+        if is_extractable_document_kind(info.kind) {
+            if let Some(p) = progress {
+                if p.is_cancelled() {
+                    return Ok(Prepared::Cancelled);
+                }
+                p.set_phase(LoadPhase::Decoding);
+            }
+            if let Some(extracted) = extract_office_text(path, info.kind, progress)? {
+                if let Some(p) = progress {
+                    p.set_processed(raw_len);
+                    p.set_phase(LoadPhase::Done);
+                }
+                return Ok(Prepared::Extracted(extracted));
+            }
+            if progress.is_some_and(LoadProgress::is_cancelled) {
+                return Ok(Prepared::Cancelled);
+            }
+        }
         if let Some(p) = progress {
             p.set_processed(raw_len);
             p.set_phase(LoadPhase::Done);
         }
-        return Ok(LoadedFile::Unsupported(info));
+        return Ok(Prepared::Unsupported(info));
     }
     let byte_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
     if byte_len > LARGE_FILE_READ_ONLY_BYTES {
         return match LargeMmapFile::open_with_progress(path, progress)? {
-            Some(mmap) => Ok(LoadedFile::LargeReadOnly(mmap)),
-            None => Ok(LoadedFile::Cancelled),
+            Some(mmap) => Ok(Prepared::Large(mmap)),
+            None => Ok(Prepared::Cancelled),
         };
     }
     if let Some(p) = progress {
         if p.is_cancelled() {
-            return Ok(LoadedFile::Cancelled);
+            return Ok(Prepared::Cancelled);
         }
         p.set_phase(LoadPhase::Reading);
     }
+    Ok(Prepared::Text(byte_len))
+}
+
+pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> Result<LoadedFile> {
+    let byte_len = match prepare_file(path, progress)? {
+        Prepared::Text(size) => size,
+        Prepared::Extracted(doc) => return Ok(LoadedFile::ExtractedText(doc)),
+        Prepared::Unsupported(info) => return Ok(LoadedFile::Unsupported(info)),
+        Prepared::Large(file) => return Ok(LoadedFile::LargeReadOnly(file)),
+        Prepared::Cancelled => return Ok(LoadedFile::Cancelled),
+    };
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut raw = Vec::with_capacity(byte_len);
     const CHUNK: usize = 256 * 1024;
@@ -659,12 +934,24 @@ pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> 
         p.set_total(raw.len() as u64);
         p.set_phase(LoadPhase::Decoding);
     }
-    let (decoded, encoding, lossy) = decode_bytes_checked(&raw);
+    let prefix = &raw[..raw.len().min(STREAM_CHUNK_BYTES)];
+    let (mut encoding, skip) = detect_encoding(prefix, prefix.len() == raw.len());
+    if encoding == Encoding::Utf8 {
+        let mut start = 0;
+        let mut end = prefix.len();
+        while let Some(len) = ascii_prefix(&raw[start..end], end == raw.len()) {
+            start += len;
+            end = (end + STREAM_CHUNK_BYTES).min(raw.len());
+        }
+        if start > 0 {
+            encoding = detect_narrow(&raw[start..end], end == raw.len());
+        }
+    }
+    let (decoded, lossy) = decode_block(&mut stream_decoder(encoding), &raw[skip..], true);
     let line_ending = detect_line_ending(&decoded);
-    let normalized = if decoded.contains('\r') {
-        decoded.replace("\r\n", "\n")
-    } else {
-        decoded
+    let normalized = match normalize_stream_chunk(&decoded, &mut false, true).0 {
+        Cow::Borrowed(_) => decoded,
+        Cow::Owned(text) => text,
     };
     if let Some(p) = progress {
         if p.is_cancelled() {
@@ -1332,6 +1619,157 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         fs::set_permissions(&ro, perms).unwrap();
+    }
+
+    #[test]
+    fn streaming_splits_characters_and_crlf() {
+        let dir = TempDir::new("stream");
+        let path = dir.path().join("stream.txt");
+        for encoding in Encoding::ALL {
+            let wide = matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+            let unit = if wide { 2 } else { 1 };
+            let mut source = String::from("中文\r\n");
+            for (index, suffix) in [if wide { "𠀀" } else { "汉" }, "\r\n", "𠀀"]
+                .into_iter()
+                .enumerate()
+            {
+                let used = encode_bytes(&source, encoding, LineEnding::CrLf).len();
+                let pad = ((index + 1) * STREAM_CHUNK_BYTES - used) / unit - 1;
+                source.extend(std::iter::repeat_n('a', pad));
+                source.push_str(suffix);
+            }
+            source.push_str("末尾\r下一行\r");
+            let bytes = encode_bytes(&source, encoding, LineEnding::CrLf);
+            fs::write(&path, &bytes).unwrap();
+            let LoadedFile::Editable { text, .. } = load_file(&path).unwrap() else {
+                panic!()
+            };
+            assert_eq!(text, source.replace("\r\n", "\n").replace('\r', "\n"));
+            let progress = LoadProgress::new(0);
+            let rx = spawn_file_stream(path.clone(), progress.clone());
+            let StreamEvent::Start {
+                text: mut actual,
+                encoding: found,
+                received_bytes,
+                done: false,
+                lossy: false,
+                ..
+            } = rx.recv().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(found, encoding);
+            assert_eq!(received_bytes as usize, STREAM_CHUNK_BYTES);
+            for part in 2..=4 {
+                let StreamEvent::Chunk {
+                    text,
+                    received_bytes,
+                    done,
+                    lossy: false,
+                } = rx.recv().unwrap()
+                else {
+                    panic!()
+                };
+                assert_eq!(
+                    received_bytes as usize,
+                    bytes.len().min(part * STREAM_CHUNK_BYTES)
+                );
+                assert_eq!(done, part == 4);
+                actual.push_str(&text);
+            }
+            assert!(rx.recv().is_err());
+            assert_eq!(progress.processed(), bytes.len() as u64);
+            assert_eq!(actual.as_bytes(), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn gb18030_after_ascii_prefix() {
+        let dir = TempDir::new("delayed_gb");
+        let path = dir.path().join("delayed.txt");
+        for prefix in [STREAM_CHUNK_BYTES - 1, STREAM_CHUNK_BYTES * 2] {
+            let expected = "x".repeat(prefix) + "中文𠀀";
+            fs::write(
+                &path,
+                encode_bytes(&expected, Encoding::Gb18030, LineEnding::Lf),
+            )
+            .unwrap();
+            let LoadedFile::Editable { text, encoding, .. } = load_file(&path).unwrap() else {
+                panic!()
+            };
+            assert_eq!(encoding, Encoding::Gb18030);
+            assert_eq!(text, expected);
+            let mut actual = String::new();
+            for event in spawn_file_stream(path.clone(), LoadProgress::new(0)) {
+                match event {
+                    StreamEvent::Start {
+                        text, lossy: false, ..
+                    }
+                    | StreamEvent::Chunk {
+                        text, lossy: false, ..
+                    } => actual.push_str(&text),
+                    _ => panic!("lossy stream"),
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn stream_routes_binary_and_threshold() {
+        let dir = TempDir::new("stream_route");
+        for name in ["x.png", "x.mp4", "x.exe", "x.unknown"] {
+            let path = dir.path().join(name);
+            fs::write(&path, [0; 512]).unwrap();
+            let rx = spawn_file_stream(path, LoadProgress::new(0));
+            assert!(matches!(rx.recv(), Ok(StreamEvent::Unsupported(_))));
+            assert!(rx.recv().is_err());
+        }
+        let path = dir.path().join("limit.txt");
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&vec![b'a'; STREAM_CHUNK_BYTES]).unwrap();
+        file.set_len(LARGE_FILE_READ_ONLY_BYTES as u64).unwrap();
+        let progress = LoadProgress::new(0);
+        let rx = spawn_file_stream(path.clone(), progress.clone());
+        assert!(matches!(
+            rx.recv(),
+            Ok(StreamEvent::Start { done: false, .. })
+        ));
+        progress.cancel();
+        assert!(matches!(
+            rx.into_iter().last(),
+            Some(StreamEvent::Cancelled)
+        ));
+        file.set_len(LARGE_FILE_READ_ONLY_BYTES as u64 + 1).unwrap();
+        drop(file);
+        let rx = spawn_file_stream(path, LoadProgress::new(0));
+        assert!(matches!(rx.recv(), Ok(StreamEvent::LargeReadOnly(_))));
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn cancel_after_first_stream_block() {
+        let dir = TempDir::new("cancel_stream");
+        let path = dir.path().join("cancel.txt");
+        fs::write(&path, vec![b'x'; STREAM_CHUNK_BYTES * 12]).unwrap();
+        let p = LoadProgress::new(0);
+        let rx = spawn_file_stream(path, p.clone());
+        assert!(matches!(
+            rx.recv(),
+            Ok(StreamEvent::Start { done: false, .. })
+        ));
+        p.cancel();
+        for event in rx {
+            match event {
+                StreamEvent::Cancelled => {
+                    assert!(p.processed() < p.total());
+                    return;
+                }
+                StreamEvent::Chunk { done: false, .. } => (),
+                _ => panic!("unexpected terminal event"),
+            }
+        }
+        panic!("missing cancellation")
     }
 
     #[test]

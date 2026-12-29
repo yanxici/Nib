@@ -15,7 +15,7 @@ use nib_ui_kit::{
     ui_kit::*,
 };
 
-use crate::{doc_tab::DocTab, workspace::WorkspaceView};
+use crate::{doc_tab::DocTab, hscroll, workspace::WorkspaceView};
 
 pub(crate) fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.;
@@ -453,6 +453,8 @@ pub fn render_hex_stage(
     let path = tab.path.clone().unwrap_or_default();
     let badge = info.kind.badge();
     let hex_for_list = Arc::clone(hex);
+    const ROW_H: f32 = 20.0;
+    const CONTENT_W: f32 = 760.0;
 
     let list = uniform_list(
         ("nib-hex-list", tab.id),
@@ -464,8 +466,9 @@ pub fn render_hex_stage(
                     div()
                         .flex()
                         .items_center()
-                        .w_full()
-                        .h(px(20.))
+                        .w(px(CONTENT_W))
+                        .flex_none()
+                        .h(px(ROW_H))
                         .px(px(12.))
                         .gap(px(12.))
                         .font_family(FONT_MONO)
@@ -498,9 +501,10 @@ pub fn render_hex_stage(
                 .collect()
         },
     )
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .track_scroll(scroll)
     .flex_1()
-    .w_full();
+    .min_h_0();
 
     let header = div()
         .flex()
@@ -566,5 +570,22 @@ pub fn render_hex_stage(
         .w_full()
         .min_h_0()
         .child(header)
-        .child(list)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(list)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(hscroll::uniform_list_scrollbar(
+                            scroll,
+                            size(px(CONTENT_W), px(rows as f32 * ROW_H)),
+                        )),
+                ),
+        )
 }

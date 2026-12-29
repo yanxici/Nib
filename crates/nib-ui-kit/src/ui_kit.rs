@@ -15,18 +15,19 @@ pub use gpui::{
     Div, DragMoveEvent, Edges, Element, ElementId, Empty, Entity, EntityId, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Font, FontFeatures, FontStyle, FontWeight, Global,
     HighlightStyle, Hsla, ImageSource, KeyBinding, KeyContext, KeyDownEvent, Keymap, Keystroke,
-    ListAlignment, ListOffset, ListSizingBehavior, ListState, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point,
-    RenderImage, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, SharedUri, Size,
-    Stateful, Style, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
-    TextRenderingMode, TextRun, TextStyle, TitlebarOptions, UniformListScrollHandle, WeakEntity,
-    Window, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowDecorations, WindowOptions, actions, anchored, black, bounds, canvas, deferred, div,
-    fill, font, hsla, img, linear_color_stop, linear_gradient, list, opaque_grey, point, px,
-    relative, rems, rgb, rgba, size, transparent_black, uniform_list, white,
+    ListAlignment, ListHorizontalSizingBehavior, ListOffset, ListSizingBehavior, ListState,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PathPromptOptions, Pixels, Point, RenderImage, ScrollEvent, ScrollHandle, ScrollStrategy,
+    SharedString, SharedUri, Size, Stateful, Style, StyleRefinement, StyledImage, StyledText,
+    Subscription, Task, TextAlign, TextRenderingMode, TextRun, TextStyle, TitlebarOptions,
+    UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, actions, anchored, black,
+    bounds, canvas, deferred, div, fill, font, hsla, img, linear_color_stop, linear_gradient, list,
+    opaque_grey, point, px, relative, rems, rgb, rgba, size, transparent_black, uniform_list,
+    white,
 };
 
-pub use gpui_base::input::{Rope, RopeExt};
+pub use gpui_base::input::{EditorScrollbarContext, Rope, RopeExt};
 pub use gpui_base::text::{RangeHighlight, SelectionFormat, SourceHit, TaskToggleEvent};
 pub use gpui_base::{
     Easing, MotionReveal, MotionStatus, Presence, PresencePhase, PresenceSample,
@@ -41,7 +42,7 @@ pub use gpui_component::{
         Editor, EditorState, Input, InputEvent, InputState, Position, Textarea, TextareaState,
     },
     progress::Progress,
-    scroll::{Scrollbar, ScrollbarMode},
+    scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode},
     set_locale,
     text::{FrontmatterPlugin, TextView, TextViewState, TextViewStyle},
     theme::MotionTokens,

@@ -14,7 +14,6 @@ use nib_ui_kit::{
 
 use crate::context_menu::{
     ContextMenuTarget, FileDialogState, MenuAction, TabBarCaps, context_menu_actions,
-    context_menu_size,
 };
 use crate::doc_tab::{TabSpecialState, resolve_markdown_image};
 use crate::shortcuts_state::commit_override;
@@ -799,41 +798,20 @@ fn track_b_context_menu_clamps_esc_and_file_dialogs(cx: &mut TestAppContext) {
             this.session.workspace_folder = Some(dir.path.clone());
             this.refresh_dir_cache(cx);
 
-            // Far bottom-right anchor must be clamped fully inside the viewport.
-            let vp = window.viewport_size();
+            // Raw click anchor is preserved; `anchored().snap_to_window()` keeps the
+            // floating menu inside the viewport at render time.
             this.open_context_menu(
                 ContextMenuTarget::Folder(dir.path.clone()),
-                point(px(9000.), px(9000.)),
+                point(px(320.), px(240.)),
                 window,
                 cx,
             );
             let menu = this.context_menu.as_ref().expect("menu must open");
-            let caps = TabBarCaps::from_tabs(&this.tabs, &menu.target);
-            let (mw, mh) = context_menu_size(&menu.target, this.locale(), &caps);
-            let mx = f32::from(menu.position.x);
-            let my = f32::from(menu.position.y);
-            assert!(
-                mx <= f32::from(vp.width) - mw - 8.0 + 0.01,
-                "menu x {mx} must stay inside viewport width {}",
-                f32::from(vp.width)
-            );
-            assert!(
-                my <= f32::from(vp.height) - mh - 8.0 + 0.01,
-                "menu y {my} must stay inside viewport height {}",
-                f32::from(vp.height)
-            );
-            assert!(mx >= 8.0 && my >= 8.0);
-
-            // Negative anchor clamps to the margin.
-            this.open_context_menu(
-                ContextMenuTarget::WorkspaceRoot(dir.path.clone()),
-                point(px(-40.), px(-20.)),
-                window,
-                cx,
-            );
-            let menu = this.context_menu.as_ref().unwrap();
-            assert_eq!(f32::from(menu.position.x), 8.0);
-            assert_eq!(f32::from(menu.position.y), 8.0);
+            assert_eq!(f32::from(menu.position.x), 320.0);
+            assert_eq!(f32::from(menu.position.y), 240.0);
+            let vp = window.viewport_size();
+            assert!(f32::from(menu.position.x) < f32::from(vp.width));
+            assert!(f32::from(menu.position.y) < f32::from(vp.height));
         });
     });
     draw(vcx);
@@ -1010,8 +988,22 @@ fn track_b_large_file_async_load_and_cancel_counterexample(cx: &mut TestAppConte
             tab.id
         })
     });
-    // Renders the animated loading stage without panicking.
+    // Renders the animated loading stage without panicking, then pumps all streaming chunks.
     draw(vcx);
+    for _ in 0..100 {
+        vcx.run_until_parked();
+        let done = ws.read_with(vcx, |this, _| {
+            this.tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .is_some_and(|t| !t.is_loading() && !t.is_streaming())
+        });
+        if done {
+            break;
+        }
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(20));
+    }
     vcx.run_until_parked();
     ws.read_with(vcx, |this, _| {
         assert_eq!(this.tabs.len(), 1);
@@ -1021,6 +1013,7 @@ fn track_b_large_file_async_load_and_cancel_counterexample(cx: &mut TestAppConte
             "background result must replace the tab in place"
         );
         assert!(!tab.is_loading());
+        assert!(!tab.is_streaming());
         assert!(matches!(tab.special_state, TabSpecialState::None));
         assert!(!tab.is_large_read_only());
         assert_eq!(tab.content.len(), content_len);
@@ -1270,4 +1263,355 @@ fn review_counterexamples_delete_failure_stale_load_and_exiting_dialog_guards(
             );
         });
     });
+}
+
+#[gpui::test]
+fn track_b_context_menu_real_right_click_visible_and_dismiss(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ctx_real_click");
+    let file = dir.path.join("note.md");
+    fs::write(&file, "# note").unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.session.workspace_folder = Some(dir.path.clone());
+            this.refresh_dir_cache(cx);
+            this.left_panel = Some(LeftPanel::Files);
+            this.focus_mode = false;
+            assert!(this.open_file_path(file.clone(), window, cx));
+        });
+    });
+    let vp = vcx.update(|window, _| window.viewport_size());
+    draw(vcx);
+    draw(vcx);
+
+    // Real right mouse-down on the first file tree row in the sidebar.
+    let mut opened = false;
+    for y in [150.0f32, 160.0, 170.0, 180.0, 190.0, 200.0, 210.0, 220.0] {
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position: point(px(110.), px(y)),
+            ..Default::default()
+        });
+        let has = ws.read_with(vcx, |this, _| {
+            matches!(
+                this.context_menu.as_ref().map(|m| &m.target),
+                Some(ContextMenuTarget::File(_))
+            )
+        });
+        if has {
+            opened = true;
+            break;
+        }
+        vcx.update(|_, cx| {
+            ws.update(cx, |this, cx| this.close_context_menu(cx));
+        });
+    }
+    assert!(
+        opened,
+        "real right-click on a tree row must open the file context menu"
+    );
+    draw(vcx);
+    ws.read_with(vcx, |this, _| {
+        let menu = this
+            .context_menu
+            .as_ref()
+            .expect("context menu must stay open");
+        let mx = f32::from(menu.position.x);
+        let my = f32::from(menu.position.y);
+        assert!(
+            (0.0..=f32::from(vp.width)).contains(&mx),
+            "menu x {mx} out of viewport"
+        );
+        assert!(
+            (0.0..=f32::from(vp.height)).contains(&my),
+            "menu y {my} out of viewport"
+        );
+    });
+    let menu_src = include_str!("context_menu.rs");
+    assert!(menu_src.contains("deferred("));
+    assert!(menu_src.contains("anchored()"));
+    assert!(menu_src.contains("snap_to_window()"));
+    assert!(menu_src.contains("on_mouse_down_out"));
+
+    // Clicking outside the floating card dismisses it.
+    vcx.simulate_click(
+        point(
+            px(f32::from(vp.width) - 24.),
+            px(f32::from(vp.height) - 48.),
+        ),
+        Modifiers::default(),
+    );
+    draw(vcx);
+    ws.read_with(vcx, |this, _| {
+        assert!(
+            this.context_menu.is_none(),
+            "outside click must dismiss the menu"
+        );
+    });
+
+    // Real right mouse-down on the first tab chip in the title bar.
+    let mut tab_opened = false;
+    for x in [90.0f32, 110.0, 130.0, 150.0, 170.0, 190.0, 210.0] {
+        vcx.simulate_event(MouseDownEvent {
+            button: MouseButton::Right,
+            position: point(px(x), px(19.)),
+            ..Default::default()
+        });
+        let is_tab = ws.read_with(vcx, |this, _| {
+            matches!(
+                this.context_menu.as_ref().map(|m| &m.target),
+                Some(ContextMenuTarget::Tab { .. })
+            )
+        });
+        if is_tab {
+            tab_opened = true;
+            break;
+        }
+        vcx.update(|_, cx| {
+            ws.update(cx, |this, cx| this.close_context_menu(cx));
+        });
+    }
+    assert!(
+        tab_opened,
+        "real right-click on a tab chip must open the tab context menu"
+    );
+    draw(vcx);
+    draw(vcx);
+    // Actually click the FIRST menu item ("Close Tab") at the anchored card coordinates
+    // to prove the menu is truly painted on-screen and interactive (not swallowed by card/titlebar)!
+    let menu_anchor = ws.read_with(vcx, |this, _| {
+        this.context_menu
+            .as_ref()
+            .expect("tab context menu open")
+            .position
+    });
+    let first_item_click = point(menu_anchor.x + px(40.), menu_anchor.y + px(20.));
+    vcx.simulate_click(first_item_click, Modifiers::default());
+    draw(vcx);
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| {
+        assert!(
+            this.context_menu.is_none(),
+            "clicking Close Tab menu item must dismiss the menu"
+        );
+        assert!(
+            this.tabs.is_empty(),
+            "clicking Close Tab in the painted context menu must actually close the tab!"
+        );
+    });
+}
+
+#[gpui::test]
+fn track_b_large_file_vertical_wheel_scrolls_down_without_horizontal_drift(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("large_mmap_wheel");
+    let path = dir.path.join("wide.log");
+    let long_line = "x".repeat(300);
+    let mut content = String::new();
+    for i in 0..400 {
+        content.push_str(&format!("{i:04} {long_line}\n"));
+    }
+    fs::write(&path, &content).unwrap();
+    let mmap = nib_app_core::LargeMmapFile::open(&path).unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    let vp = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.left_panel = None;
+            this.focus_mode = false;
+            let tab = crate::doc_tab::DocTab::from_loaded(
+                777,
+                path.clone(),
+                nib_app_core::LoadedFile::LargeReadOnly(mmap),
+                ViewMode::Source,
+                window,
+                cx,
+            );
+            this.tabs.push(tab);
+            this.active_tab = Some(0);
+            window.viewport_size()
+        })
+    });
+    draw(vcx);
+    draw(vcx);
+    vcx.update(|_, cx| {
+        ws.update(cx, |this, cx| {
+            this.tabs[0].large_scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    let wheel_at = point(
+        px(f32::from(vp.width) * 0.72),
+        px(f32::from(vp.height) * 0.55),
+    );
+    vcx.simulate_event(ScrollEvent {
+        position: wheel_at,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-240.))),
+        ..Default::default()
+    });
+    draw(vcx);
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| {
+        let offset = this.tabs[0].large_scroll.0.borrow().base_handle.offset();
+        assert!(
+            offset.y < px(-20.),
+            "vertical wheel must scroll the large-file view downward, got {offset:?}"
+        );
+        assert_eq!(
+            offset.x,
+            px(0.),
+            "vertical wheel must never drift horizontally: {offset:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn track_b_streaming_editor_loads_large_text_cleanly(cx: &mut TestAppContext) {
+    let dir = TempDir::new("stream_editor");
+    let mut content = String::new();
+    for i in 0..20_000 {
+        content.push_str(&format!("stream line {i} 中文 padding padding\n"));
+    }
+    assert!(content.len() > 600 * 1024);
+    let path = dir.path.join("stream.txt");
+    fs::write(&path, &content).unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    let tab_id = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            assert!(this.open_file_path(path.clone(), window, cx));
+            assert!(this.tabs[0].is_loading());
+            this.tabs[0].id
+        })
+    });
+    for _ in 0..100 {
+        vcx.run_until_parked();
+        let done = ws.read_with(vcx, |this, _| {
+            this.tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .is_some_and(|t| !t.is_loading() && !t.is_streaming())
+        });
+        if done {
+            break;
+        }
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(20));
+    }
+    vcx.run_until_parked();
+    let src = include_str!("workspace.rs");
+    assert!(src.contains("spawn_file_stream"));
+    ws.read_with(vcx, |this, cx| {
+        let tab = this
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .expect("streamed tab must stay open");
+        assert!(matches!(tab.special_state, TabSpecialState::None));
+        assert!(!tab.is_loading());
+        assert!(!tab.is_streaming());
+        assert!(tab.stream.is_none(), "stream state must finish cleanly");
+        assert!(!tab.dirty, "streaming load must never mark the tab dirty");
+        assert_eq!(tab.content.len(), content.len());
+        assert_eq!(tab.content, content);
+        assert_eq!(tab.editor_state.read(cx).value().to_string(), content);
+    });
+}
+
+#[gpui::test]
+fn track_b_extracted_text_notepad_saves_as_txt_and_pdf_stays_unsupported(cx: &mut TestAppContext) {
+    let dir = TempDir::new("extracted_mode");
+    let wps = dir.path.join("report.wps");
+    let original_bytes = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, b'x'];
+    fs::write(&wps, &original_bytes).unwrap();
+    let txt_target = dir.path.join("report.txt");
+    let pdf = dir.path.join("spec.pdf");
+    fs::write(&pdf, b"%PDF-1.4\nbinary-ish payload").unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            let doc = nib_app_core::ExtractedDocument {
+                text: "WPS 标题\n正文内容".into(),
+                source_kind: nib_app_core::UnsupportedKind::WpsWriter,
+                container: nib_app_core::ContainerHint::Ole2Compound,
+                extension: "wps".into(),
+                byte_len: original_bytes.len() as u64,
+            };
+            let tab = crate::doc_tab::DocTab::from_loaded(
+                501,
+                wps.clone(),
+                nib_app_core::LoadedFile::ExtractedText(doc),
+                ViewMode::Source,
+                window,
+                cx,
+            );
+            this.tabs.push(tab);
+            this.active_tab = Some(0);
+            let tab = &this.tabs[0];
+            assert!(matches!(
+                tab.special_state,
+                TabSpecialState::ExtractedText(_)
+            ));
+            assert!(!tab.is_read_only_surface());
+            assert!(!tab.is_markdown());
+            assert!(!tab.dirty);
+            assert_eq!(tab.content, "WPS 标题\n正文内容");
+
+            // PDF stays on the unsupported strategy card.
+            assert!(this.open_file_path(pdf.clone(), window, cx));
+            let pdf_tab = this
+                .tabs
+                .iter()
+                .find(|t| t.path.as_deref() == Some(pdf.as_path()))
+                .expect("pdf tab");
+            assert!(
+                matches!(
+                    &pdf_tab.special_state,
+                    TabSpecialState::Unsupported(info)
+                        if info.kind == nib_app_core::UnsupportedKind::Pdf
+                ),
+                "PDF must stay Unsupported(Pdf), never extracted text"
+            );
+            this.active_tab = Some(0);
+        });
+    });
+    let live_src = include_str!("live_view.rs");
+    assert!(live_src.contains("Key::ExtractedTextBanner"));
+    assert!(live_src.contains("Key::ExtractedSaveAsTxt"));
+    draw(vcx);
+
+    // Editing + Ctrl+S must route through Save-As and write a `.txt` copy.
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.active_tab = Some(0);
+            this.tabs[0].set_content("WPS 标题\n正文内容\n新增一行".into(), true, window, cx);
+            this.save_active_document(false, window, cx);
+        });
+    });
+    let txt_target_for_picker = txt_target.clone();
+    vcx.simulate_new_path_selection(move |_| Some(txt_target_for_picker.clone()));
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| {
+        let tab = &this.tabs[0];
+        assert!(
+            matches!(tab.special_state, TabSpecialState::None),
+            "saved extracted text must become a normal editable .txt tab"
+        );
+        assert_eq!(tab.path.as_deref(), Some(txt_target.as_path()));
+        assert_eq!(tab.title, "report.txt");
+        assert!(!tab.dirty);
+    });
+    assert_eq!(
+        fs::read(&wps).unwrap(),
+        original_bytes,
+        "original .wps bytes must never be overwritten"
+    );
+    assert_eq!(
+        fs::read_to_string(&txt_target).unwrap(),
+        "WPS 标题\n正文内容\n新增一行"
+    );
 }

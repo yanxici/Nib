@@ -18,6 +18,7 @@ pub enum UnsupportedKind {
     OfficeExcel,
     OfficePowerPoint,
     OpenDocument,
+    RtfDocument,
     Pdf,
     Ebook,
     Image,
@@ -40,6 +41,7 @@ impl UnsupportedKind {
             Self::OfficeExcel => "XLS",
             Self::OfficePowerPoint => "PPT",
             Self::OpenDocument => "ODF",
+            Self::RtfDocument => "RTF",
             Self::Pdf => "PDF",
             Self::Ebook => "BOOK",
             Self::Image => "IMG",
@@ -62,6 +64,7 @@ impl UnsupportedKind {
             Self::OfficeExcel => "Excel 表格",
             Self::OfficePowerPoint => "PowerPoint 演示文稿",
             Self::OpenDocument => "OpenDocument 文档",
+            Self::RtfDocument => "RTF 富文本文档",
             Self::Pdf => "PDF 文档",
             Self::Ebook => "电子书文件",
             Self::Image => "图像文件",
@@ -84,6 +87,7 @@ impl UnsupportedKind {
             Self::OfficeExcel => "Excel Spreadsheet",
             Self::OfficePowerPoint => "PowerPoint Presentation",
             Self::OpenDocument => "OpenDocument File",
+            Self::RtfDocument => "Rich Text Document",
             Self::Pdf => "PDF Document",
             Self::Ebook => "E-Book File",
             Self::Image => "Image File",
@@ -177,6 +181,7 @@ pub fn classify_extension(path: &Path) -> Option<UnsupportedKind> {
         "odt" | "ods" | "odp" | "odg" | "odb" | "odf" | "odm" | "ott" | "ots" | "otp" | "otg" => {
             Some(UnsupportedKind::OpenDocument)
         }
+        "rtf" => Some(UnsupportedKind::RtfDocument),
         "pdf" => Some(UnsupportedKind::Pdf),
         "epub" | "mobi" | "azw" | "azw3" | "kfx" | "djvu" => Some(UnsupportedKind::Ebook),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "psd"

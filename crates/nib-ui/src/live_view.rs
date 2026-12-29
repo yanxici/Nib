@@ -16,8 +16,9 @@ use nib_ui_kit::{
 };
 
 use crate::{
-    doc_tab::{DocTab, TabSpecialState, resolve_markdown_image},
-    file_views::{render_hex_stage, render_loading_stage, render_unsupported_stage},
+    doc_tab::{DocTab, ExtractedSourceMeta, TabSpecialState, resolve_markdown_image},
+    file_views::{format_bytes, render_hex_stage, render_loading_stage, render_unsupported_stage},
+    hscroll,
     workspace::WorkspaceView,
 };
 
@@ -48,9 +49,9 @@ pub fn render_editor_stage(
         TabSpecialState::HexInspect { info, hex, scroll } => {
             render_hex_stage(tab, info, hex, scroll, p, lang, cx).into_any_element()
         }
-        TabSpecialState::None => {
+        TabSpecialState::None | TabSpecialState::ExtractedText(_) => {
             if is_large {
-                render_large_file_view(tab, p, lang).into_any_element()
+                render_large_file_view(tab, p, lang, window).into_any_element()
             } else {
                 match mode {
                     ViewMode::Live if is_md => {
@@ -96,6 +97,7 @@ pub fn render_editor_stage(
         TabSpecialState::Loading { .. } => 1,
         TabSpecialState::Unsupported(_) => 2,
         TabSpecialState::HexInspect { .. } => 3,
+        TabSpecialState::ExtractedText(_) => 4,
     };
     let mode_key: u64 = match mode {
         ViewMode::Live => 0,
@@ -115,6 +117,17 @@ pub fn render_editor_stage(
         window,
         cx,
     );
+    let extracted_banner = match &tab.special_state {
+        TabSpecialState::ExtractedText(meta) => {
+            Some(render_extracted_banner(tab, meta, p, lang, cx))
+        }
+        _ => None,
+    };
+    let stream_bar = tab
+        .stream
+        .as_ref()
+        .filter(|s| s.active || s.partial)
+        .map(|_| render_stream_bar(tab, p, lang, window, cx));
 
     stage
         .when(show_toolbar, |d| {
@@ -136,6 +149,8 @@ pub fn render_editor_stage(
         .when(show_lossy_banner, |d| {
             d.child(render_lossy_banner(tab, p, lang))
         })
+        .when_some(extracted_banner, |d, banner| d.child(banner))
+        .when_some(stream_bar, |d, bar| d.child(bar))
         .child(
             div()
                 .relative()
@@ -172,6 +187,165 @@ fn render_lossy_banner(tab: &DocTab, p: Palette, lang: Locale) -> Div {
                 .font_weight(WEIGHT_UI_LABEL)
                 .text_color(p.text)
                 .child(text),
+        )
+}
+
+fn render_stream_bar(
+    tab: &DocTab,
+    p: Palette,
+    lang: Locale,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let Some(stream) = tab.stream.as_ref() else {
+        return div();
+    };
+    let tab_id = tab.id;
+    if stream.active {
+        let target = if stream.total_bytes > 0 {
+            (stream.received_bytes as f64 / stream.total_bytes as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let smooth =
+            motion::smooth_progress(format!("nib-stream-smooth-{}", tab.id), target, window, cx);
+        let pct = (smooth * 100.0).round() as i32;
+        let text = fill(
+            t(lang, Key::StreamLoadingBar),
+            &[
+                ("received", &format_bytes(stream.received_bytes)),
+                ("total", &format_bytes(stream.total_bytes)),
+            ],
+        );
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(6.))
+            .bg(alpha(p.accent, if p.dark { 0.12 } else { 0.08 }))
+            .border_b_1()
+            .border_color(alpha(p.accent, 0.30))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(glyph(Ico::LoaderCircle, ICON_XS, p.accent))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(TEXT_2XS))
+                            .line_height(px(LINE_2XS))
+                            .font_weight(WEIGHT_UI_LABEL)
+                            .text_color(p.text)
+                            .child(text),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(px(TEXT_2XS))
+                            .text_color(p.muted)
+                            .child(format!("{pct}%")),
+                    )
+                    .child(
+                        Button::new(("stream-cancel", tab.id))
+                            .ghost()
+                            .small()
+                            .label(t(lang, Key::LoadingCancel))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_stream(tab_id, cx);
+                            })),
+                    ),
+            )
+            .child(
+                Progress::new(("nib-stream-progress", tab.id))
+                    .value(smooth * 100.0)
+                    .color(p.accent)
+                    .small(),
+            )
+    } else {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(6.))
+            .bg(alpha(p.info, if p.dark { 0.14 } else { 0.08 }))
+            .border_b_1()
+            .border_color(alpha(p.info, 0.30))
+            .child(glyph(Ico::Info, ICON_XS, p.info))
+            .child(
+                div()
+                    .text_size(px(TEXT_2XS))
+                    .line_height(px(LINE_2XS))
+                    .font_weight(WEIGHT_UI_LABEL)
+                    .text_color(p.text)
+                    .child(t(lang, Key::StreamPartialNotice)),
+            )
+    }
+}
+
+fn render_extracted_banner(
+    tab: &DocTab,
+    meta: &ExtractedSourceMeta,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let format_label = match lang {
+        Locale::ZhCn => meta.kind.format_label_zh(),
+        Locale::EnUs => meta.kind.format_label_en(),
+    };
+    let text = fill(
+        t(lang, Key::ExtractedTextBanner),
+        &[("format", format_label)],
+    );
+    let tab_id = tab.id;
+    let path = tab.path.clone().unwrap_or_default();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(6.))
+        .bg(alpha(p.info, if p.dark { 0.14 } else { 0.08 }))
+        .border_b_1()
+        .border_color(alpha(p.info, 0.30))
+        .child(glyph(Ico::Info, ICON_XS, p.info))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .text_size(px(TEXT_2XS))
+                .line_height(px(LINE_2XS))
+                .font_weight(WEIGHT_UI_LABEL)
+                .text_color(p.text)
+                .child(text),
+        )
+        .child(
+            Button::new(("extracted-save-txt", tab.id))
+                .primary()
+                .small()
+                .label(t(lang, Key::ExtractedSaveAsTxt))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.save_extracted_as_txt(tab_id, window, cx);
+                })),
+        )
+        .child(
+            Button::new(("extracted-open-default", tab.id))
+                .ghost()
+                .small()
+                .label(t(lang, Key::UnsupportedOpenDefault))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_path_external(&path, cx);
+                })),
         )
 }
 
@@ -990,8 +1164,10 @@ fn render_source_editor(tab: &DocTab, _p: Palette, editor_font_size: f32) -> Div
         )
 }
 
-/// Zero-copy virtualized viewer for >50 MB files backed by Nib's Windows mmap sparse line index.
-fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale) -> Div {
+/// Zero-copy virtualized viewer for >32 MB files backed by Nib's Windows mmap sparse line index.
+/// Uses a dual-axis `uniform_list` (unconstrained horizontal sizing) with a viewport-level
+/// scrollbar so vertical wheel scrolling never leaks into horizontal drift.
+fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale, window: &mut Window) -> Div {
     let Some(mmap) = tab.large_file.clone() else {
         return div();
     };
@@ -1005,6 +1181,36 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale) -> Div {
         ],
     );
 
+    const LINE_H: f32 = 20.0;
+    let base = tab.large_scroll.0.borrow().base_handle.clone();
+    let bounds = base.bounds();
+    let vp_h = f32::from(bounds.size.height).max(1.0) as f64;
+    let vp_w_raw = f32::from(bounds.size.width);
+    let vp_w = if vp_w_raw > 1.0 {
+        vp_w_raw
+    } else {
+        (f32::from(window.viewport_size().width) * 0.6).max(1.0)
+    };
+    let scroll_top = (-f32::from(base.offset().y)).max(0.0) as f64;
+    let content_h = line_count as f64 * LINE_H as f64;
+    let visible = hscroll::visible_line_range(
+        scroll_top,
+        vp_h,
+        content_h,
+        0.0,
+        false,
+        line_count,
+        hscroll::VIS_PAD_LINES,
+    );
+    let (ascii_w, cjk_w) = hscroll::char_metrics(window, FONT_MONO.into(), px(TEXT_XS));
+    let mut max_line_px = 0.0f32;
+    for line_idx in visible {
+        let raw = mmap.line_text(line_idx);
+        let clean = hscroll::sanitize_display_line(&raw);
+        max_line_px = max_line_px.max(hscroll::line_display_px(&clean, ascii_w, cjk_w));
+    }
+    let width = (max_line_px + 64.0 + 12.0 + hscroll::H_PADDING_PX + 24.0).max(vp_w);
+
     let mmap_for_list = Arc::clone(&mmap);
     let list_el = uniform_list(
         ("nib-large-mmap", tab.id),
@@ -1012,13 +1218,15 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale) -> Div {
         move |range, _window, _cx| {
             range
                 .map(|line_idx| {
-                    let text = mmap_for_list.line_text(line_idx);
+                    let text = hscroll::sanitize_display_line(&mmap_for_list.line_text(line_idx));
                     div()
                         .flex()
                         .items_center()
-                        .w_full()
-                        .h(px(20.))
-                        .px(px(12.))
+                        .w(px(width))
+                        .flex_none()
+                        .h(px(LINE_H))
+                        .pl(px(12.))
+                        .pr(px(22.))
                         .gap(px(12.))
                         .font_family(FONT_MONO)
                         .text_size(px(TEXT_XS))
@@ -1043,30 +1251,10 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale) -> Div {
                 .collect()
         },
     )
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .track_scroll(&tab.large_scroll)
     .flex_1()
-    .w_full();
-
-    let list_container: AnyElement = if mmap.max_line_bytes() > 100 {
-        let min_content_w = ((mmap.max_line_bytes().min(8192) as f32) * 7.8 + 120.0).max(900.0);
-        div()
-            .id(("nib-large-hscroll", tab.id))
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .overflow_x_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .h_full()
-                    .min_w(px(min_content_w))
-                    .child(list_el),
-            )
-            .into_any_element()
-    } else {
-        list_el.into_any_element()
-    };
+    .min_h_0();
 
     div()
         .flex()
@@ -1095,7 +1283,25 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale) -> Div {
                         .child(banner_text),
                 ),
         )
-        .child(list_container)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(list_el)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(hscroll::uniform_list_scrollbar(
+                            &tab.large_scroll,
+                            size(px(width), px(content_h as f32)),
+                        )),
+                ),
+        )
 }
 
 fn block_kind_tag(kind: &BlockKind) -> SharedString {

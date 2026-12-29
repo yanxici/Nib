@@ -4466,7 +4466,9 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "encoding_rs",
+ "flate2",
  "memchr",
+ "quick-xml",
  "serde",
  "serde_json",
  "windows 0.62.2",
@@ -4510,6 +4512,7 @@ dependencies = [
  "nib-ui-kit",
  "serde",
  "serde_json",
+ "unicode-width",
 ]
 
 [[package]]

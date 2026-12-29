@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph},
-    motion,
     primitives::surface_card,
     theme::{
         ICON_MD, ICON_SM, LINE_XS, Palette, RADIUS_MD, RADIUS_XL, TEXT_2XS, TEXT_SM, TEXT_XS,
@@ -14,7 +13,6 @@ use nib_ui_kit::{
 
 use crate::{doc_tab::DocTab, workspace::WorkspaceView};
 
-pub(crate) const CONTEXT_MENU_W: f32 = 224.;
 pub(crate) const CONTEXT_MENU_ITEM_H: f32 = 30.;
 pub(crate) const CONTEXT_MENU_SEP_H: f32 = 9.;
 pub(crate) const CONTEXT_MENU_PAD: f32 = 5.;
@@ -388,39 +386,6 @@ fn context_menu_entries(
     }
 }
 
-/// Estimated menu footprint used for viewport clamping (and render sizing).
-pub(crate) fn context_menu_size(
-    target: &ContextMenuTarget,
-    lang: Locale,
-    caps: &TabBarCaps,
-) -> (f32, f32) {
-    let entries = context_menu_entries(target, lang, caps);
-    let mut height = CONTEXT_MENU_PAD * 2.;
-    for entry in &entries {
-        height += match entry {
-            MenuEntry::Item(_) => CONTEXT_MENU_ITEM_H,
-            MenuEntry::Separator => CONTEXT_MENU_SEP_H,
-        };
-    }
-    (CONTEXT_MENU_W, height)
-}
-
-/// Clamps the requested anchor point so the menu stays fully inside the viewport.
-pub(crate) fn clamp_menu_position(
-    position: Point<Pixels>,
-    menu_w: f32,
-    menu_h: f32,
-    viewport: Size<Pixels>,
-) -> Point<Pixels> {
-    let vw = f32::from(viewport.width);
-    let vh = f32::from(viewport.height);
-    let max_x = (vw - menu_w - CONTEXT_MENU_MARGIN).max(CONTEXT_MENU_MARGIN);
-    let max_y = (vh - menu_h - CONTEXT_MENU_MARGIN).max(CONTEXT_MENU_MARGIN);
-    let x = f32::from(position.x).clamp(CONTEXT_MENU_MARGIN, max_x);
-    let y = f32::from(position.y).clamp(CONTEXT_MENU_MARGIN, max_y);
-    point(px(x), px(y))
-}
-
 #[cfg(test)]
 pub(crate) fn context_menu_actions(
     target: &ContextMenuTarget,
@@ -436,40 +401,42 @@ pub(crate) fn context_menu_actions(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_context_menu(
     view: &WorkspaceView,
     menu: &ContextMenuState,
     p: Palette,
     lang: Locale,
+    progress: f32,
+    interactive: bool,
     window: &mut Window,
     cx: &mut Context<WorkspaceView>,
-) -> Div {
+) -> AnyElement {
     let caps = TabBarCaps::from_tabs(&view.tabs, &menu.target);
     let entries = context_menu_entries(&menu.target, lang, &caps);
     let viewport = window.viewport_size();
-    let (menu_w, menu_h) = context_menu_size(&menu.target, lang, &caps);
-    let clamped = clamp_menu_position(menu.position, menu_w, menu_h, viewport);
     let max_h = (f32::from(viewport.height) - CONTEXT_MENU_MARGIN * 2.).max(80.);
-    let max_w = (f32::from(viewport.width) - CONTEXT_MENU_MARGIN * 2.).max(140.);
-    let (opacity, dy) = motion::fade_in_on_key("nib-ctx-menu-fade", menu.seq, 4.0, window, cx);
+    let opacity = progress.clamp(0.0, 1.0);
+    let offset_y = px((1.0 - opacity) * 4.0);
 
-    let mut panel = surface_card(p, RADIUS_MD + 2.)
-        .id(("nib-ctx-menu-panel", menu.seq))
+    let mut card = surface_card(p, RADIUS_MD + 2.)
+        .id("nib-context-menu")
+        .relative()
+        .top(offset_y)
+        .opacity(opacity)
         .flex()
         .flex_col()
-        .w(px(CONTEXT_MENU_W.min(max_w)))
+        .min_w(px(216.))
+        .max_w(px(280.))
         .max_h(px(max_h))
         .overflow_y_scroll()
         .p(px(CONTEXT_MENU_PAD))
-        .shadow(p.shadow_elevated())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation());
+        .shadow(p.shadow_pop());
 
     for (idx, entry) in entries.into_iter().enumerate() {
         match entry {
             MenuEntry::Separator => {
-                panel = panel.child(
+                card = card.child(
                     div()
                         .flex_none()
                         .h(px(1.))
@@ -529,43 +496,39 @@ pub fn render_context_menu(
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.close_context_menu(cx);
-                            this.run_menu_action(action.clone(), window, cx);
+                            let weak = cx.entity().downgrade();
+                            let action = action.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.run_menu_action(action, window, cx);
+                                });
+                            });
                         }));
                 }
-                panel = panel.child(row.child(glyph(ico, 13., ico_color)).child(label));
+                card = card.child(row.child(glyph(ico, 13., ico_color)).child(label));
             }
         }
     }
 
-    let backdrop = div()
-        .id("nib-ctx-menu-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
-        )
-        .on_mouse_down(
-            MouseButton::Middle,
-            cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
-        );
-
-    div().child(backdrop).child(
-        div()
-            .absolute()
-            .left(px(f32::from(clamped.x)))
-            .top(px(f32::from(clamped.y) + f32::from(dy)))
-            .opacity(opacity)
+    if interactive {
+        card = card
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(panel),
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_context_menu(cx)))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+    }
+
+    deferred(
+        anchored()
+            .position(menu.position)
+            .snap_to_window()
+            .child(card),
     )
+    .with_priority(3)
+    .into_any_element()
 }
 
 fn dialog_error_row(p: Palette, msg: String) -> Div {

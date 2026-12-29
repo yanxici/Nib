@@ -223,5 +223,10 @@
   "HexBackToCard": "返回格式概览",
   "StatusUnsupported": "不支持格式",
   "StatusHex": "十六进制",
-  "LargeFilePerfHint": "大文件快速模式"
+  "StatusExtracted": "文本转换",
+  "LargeFilePerfHint": "大文件快速模式",
+  "StreamLoadingBar": "正在流式加载（{received} / {total}），已可先行浏览与滚动",
+  "StreamPartialNotice": "已停止流式加载，当前仅显示已加载的前半部分内容",
+  "ExtractedTextBanner": "已从「{format}」转为纯文本阅读（记事本模式，保存将另存为 .txt 不覆盖原文件）",
+  "ExtractedSaveAsTxt": "另存为 .txt"
 }

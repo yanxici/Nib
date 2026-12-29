@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use nib_app_core::{FileEntry, UnsupportedKind, classify_extension};
+use nib_app_core::{FileEntry, UnsupportedKind, classify_extension, is_extractable_document_kind};
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph, icon_button},
@@ -98,10 +98,26 @@ pub fn render_sidebar(
     };
     let (opacity, dy) =
         motion::fade_in_on_key("nib-sidebar-panel-fade", panel_key, 3.0, window, cx);
+    let files_scroll = window
+        .use_keyed_state("nib-file-tree-scroll-handle", cx, |_, _| {
+            ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
+    let outline_scroll = window
+        .use_keyed_state("nib-outline-scroll-handle", cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    let search_scroll = window
+        .use_keyed_state("nib-folder-search-scroll-handle", cx, |_, _| {
+            ScrollHandle::new()
+        })
+        .read(cx)
+        .clone();
     let inner = match panel {
-        LeftPanel::Files => render_files_panel(view, p, lang, cx),
-        LeftPanel::Outline => render_outline_panel(view, p, lang, cx),
-        LeftPanel::Search => render_search_panel(view, p, lang, cx),
+        LeftPanel::Files => render_files_panel(view, p, lang, &files_scroll, cx),
+        LeftPanel::Outline => render_outline_panel(view, p, lang, &outline_scroll, cx),
+        LeftPanel::Search => render_search_panel(view, p, lang, &search_scroll, cx),
     };
 
     let mut shell = div()
@@ -152,6 +168,7 @@ fn render_files_panel(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
+    scroll: &ScrollHandle,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
     let root_opt = view.session.workspace_folder.clone();
@@ -263,6 +280,7 @@ fn render_files_panel(
 
     let mut list_body = div()
         .id("nib-file-tree-scroll")
+        .track_scroll(scroll)
         .flex()
         .flex_col()
         .flex_1()
@@ -298,6 +316,7 @@ fn render_files_panel(
         } else {
             None
         };
+        let extractable = kind.is_some_and(is_extractable_document_kind);
 
         let item = div()
             .id(("tree-row", i))
@@ -385,7 +404,10 @@ fn render_files_panel(
                 let (ico, color) = if row.entry.is_markdown {
                     (Ico::BookOpen, p.brand)
                 } else if let Some(kind) = kind {
-                    (unsupported_icon(kind), p.muted)
+                    (
+                        unsupported_icon(kind),
+                        if extractable { p.info } else { p.muted },
+                    )
                 } else {
                     (Ico::FileText, p.muted)
                 };
@@ -394,7 +416,12 @@ fn render_files_panel(
             })
             .child(div().min_w_0().flex_1().truncate().child(row.entry.name))
             .when_some(kind, |d, kind| {
-                d.child(badge_pill(p, BadgeTone::Subtle, kind.badge()))
+                let tone = if extractable {
+                    BadgeTone::Accent
+                } else {
+                    BadgeTone::Subtle
+                };
+                d.child(badge_pill(p, tone, kind.badge()))
             });
 
         list_body = list_body.child(item);
@@ -447,13 +474,28 @@ fn render_files_panel(
                 .pb(px(4.))
                 .child(Input::new(&view.file_filter_input).small()),
         )
-        .child(list_body)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(list_body)
+                .child(
+                    Scrollbar::vertical(scroll)
+                        .id("nib-file-tree-scrollbar")
+                        .mode(ScrollbarMode::Always),
+                ),
+        )
 }
 
 fn render_outline_panel(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
+    scroll: &ScrollHandle,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
     let headings = view
@@ -484,6 +526,7 @@ fn render_outline_panel(
 
     let mut body = div()
         .id("nib-outline-scroll")
+        .track_scroll(scroll)
         .flex()
         .flex_col()
         .flex_1()
@@ -546,13 +589,28 @@ fn render_outline_panel(
         .flex_1()
         .min_h_0()
         .child(header)
-        .child(body)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(body)
+                .child(
+                    Scrollbar::vertical(scroll)
+                        .id("nib-outline-scrollbar")
+                        .mode(ScrollbarMode::Always),
+                ),
+        )
 }
 
 fn render_search_panel(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
+    scroll: &ScrollHandle,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
     let query = view.folder_search_input.read(cx).value().to_string();
@@ -588,6 +646,7 @@ fn render_search_panel(
     } else {
         let mut list = div()
             .id("nib-folder-search-scroll")
+            .track_scroll(scroll)
             .flex()
             .flex_col()
             .flex_1()
@@ -670,7 +729,20 @@ fn render_search_panel(
                     ),
             );
         }
-        list.into_any_element()
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(list)
+            .child(
+                Scrollbar::vertical(scroll)
+                    .id("nib-folder-search-scrollbar")
+                    .mode(ScrollbarMode::Always),
+            )
+            .into_any_element()
     };
 
     div()

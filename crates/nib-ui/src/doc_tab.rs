@@ -3,15 +3,37 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nib_app_core::{
-    DISABLE_SYNTAX_HIGHLIGHT_BYTES, Encoding, HexInspector, LARGE_MARKDOWN_SOURCE_BYTES,
-    LargeMmapFile, LineEnding, LoadProgress, LoadedFile, UnsupportedFileInfo, ViewMode,
-    detect_language, is_markdown_path,
+    ContainerHint, DISABLE_SYNTAX_HIGHLIGHT_BYTES, Encoding, ExtractedDocument, HexInspector,
+    LARGE_MARKDOWN_SOURCE_BYTES, LargeMmapFile, LineEnding, LoadProgress, LoadedFile,
+    UnsupportedFileInfo, UnsupportedKind, ViewMode, detect_language, is_markdown_path,
 };
 use nib_markdown::{
     DocStats, HeadingItem, MdBlock, apply_task_toggle, block_index_for_offset, compute_stats,
     extract_outline, replace_block, split_blocks,
 };
 use nib_ui_kit::ui_kit::*;
+
+use crate::hscroll::{self, SoftWrapFlag};
+
+/// Metadata for a WPS / Office / RTF document opened as Notepad-style extracted plain text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedSourceMeta {
+    pub kind: UnsupportedKind,
+    pub container: ContainerHint,
+    pub extension: String,
+    pub byte_len: u64,
+}
+
+/// Active Portix-style chunked streaming state on a `DocTab`.
+pub struct TabStreamState {
+    pub progress: Arc<LoadProgress>,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub active: bool,
+    pub partial: bool,
+    pub user_edited_during_stream: bool,
+    pub pending_append: String,
+}
 
 /// Non-standard document stage states encapsulated outside `WorkspaceView`.
 pub enum TabSpecialState {
@@ -20,6 +42,7 @@ pub enum TabSpecialState {
         byte_len: u64,
         progress: Arc<LoadProgress>,
     },
+    ExtractedText(ExtractedSourceMeta),
     Unsupported(UnsupportedFileInfo),
     HexInspect {
         info: UnsupportedFileInfo,
@@ -41,6 +64,8 @@ pub struct DocTab {
     pub content: String,
     pub large_file: Option<Arc<LargeMmapFile>>,
     pub special_state: TabSpecialState,
+    pub stream: Option<TabStreamState>,
+    pub soft_wrap_flag: SoftWrapFlag,
     pub editor_state: Entity<EditorState>,
     pub preview_state: Entity<TextViewState>,
     pub blocks: Vec<MdBlock>,
@@ -74,6 +99,8 @@ impl DocTab {
             st.set_value(initial_content.clone(), window, cx);
             st
         });
+        let soft_wrap_flag = hscroll::new_soft_wrap_flag();
+        hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
         let preview_state = cx.new(|cx| {
             TextViewState::markdown(&initial_content, cx)
                 .selectable(true)
@@ -95,6 +122,8 @@ impl DocTab {
             content: initial_content,
             large_file: None,
             special_state: TabSpecialState::None,
+            stream: None,
+            soft_wrap_flag,
             editor_state,
             preview_state,
             blocks,
@@ -128,6 +157,8 @@ impl DocTab {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         let editor_state = cx.new(|cx| EditorState::new(window, cx));
+        let soft_wrap_flag = hscroll::new_soft_wrap_flag();
+        hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
         let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
         Self {
             id,
@@ -142,6 +173,8 @@ impl DocTab {
             content: String::new(),
             large_file: None,
             special_state: TabSpecialState::Loading { byte_len, progress },
+            stream: None,
+            soft_wrap_flag,
             editor_state,
             preview_state,
             blocks: Vec::new(),
@@ -197,6 +230,8 @@ impl DocTab {
                     st.set_value(text.clone(), window, cx);
                     st
                 });
+                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
+                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
                 let preview_state = cx.new(|cx| {
                     if is_md && view_mode != ViewMode::Source {
                         TextViewState::markdown(&text, cx)
@@ -237,6 +272,8 @@ impl DocTab {
                     content: text,
                     large_file: None,
                     special_state: TabSpecialState::None,
+                    stream: None,
+                    soft_wrap_flag,
                     editor_state,
                     preview_state,
                     blocks,
@@ -261,6 +298,8 @@ impl DocTab {
                 let line_ending = mmap.line_ending();
                 let total_lines = mmap.line_count();
                 let editor_state = cx.new(|cx| EditorState::new(window, cx));
+                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
+                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
                 let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
                 Self {
                     id,
@@ -275,6 +314,8 @@ impl DocTab {
                     content: String::new(),
                     large_file: Some(Arc::new(mmap)),
                     special_state: TabSpecialState::None,
+                    stream: None,
+                    soft_wrap_flag,
                     editor_state,
                     preview_state,
                     blocks: Vec::new(),
@@ -297,8 +338,66 @@ impl DocTab {
                     suppressing_editor_sync: false,
                 }
             }
+            LoadedFile::ExtractedText(ExtractedDocument {
+                text,
+                source_kind,
+                container,
+                extension,
+                byte_len,
+            }) => {
+                let fast_mode = text.len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
+                let editor_state = cx.new(|cx| {
+                    let mut st = EditorState::new(window, cx).language("plain");
+                    st.set_value(text.clone(), window, cx);
+                    st
+                });
+                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
+                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
+                let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
+                let stats = compute_stats(&text);
+                Self {
+                    id,
+                    path: Some(path),
+                    title,
+                    dirty: false,
+                    decode_lossy: false,
+                    fast_mode,
+                    encoding: Encoding::Utf8,
+                    line_ending: LineEnding::Lf,
+                    view_mode: ViewMode::Source,
+                    content: text,
+                    large_file: None,
+                    special_state: TabSpecialState::ExtractedText(ExtractedSourceMeta {
+                        kind: source_kind,
+                        container,
+                        extension,
+                        byte_len,
+                    }),
+                    stream: None,
+                    soft_wrap_flag,
+                    editor_state,
+                    preview_state,
+                    blocks: Vec::new(),
+                    outline: Vec::new(),
+                    stats,
+                    active_block: None,
+                    block_editor: None,
+                    live_scroll: ScrollHandle::new(),
+                    read_scroll: ScrollHandle::new(),
+                    split_scroll: ScrollHandle::new(),
+                    large_scroll: UniformListScrollHandle::new(),
+                    find_matches: Vec::new(),
+                    find_current: 0,
+                    revision: 0,
+                    derived_revision: 0,
+                    blocks_synced_revision: 0,
+                    suppressing_editor_sync: false,
+                }
+            }
             LoadedFile::Unsupported(info) => {
                 let editor_state = cx.new(|cx| EditorState::new(window, cx));
+                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
+                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
                 let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
                 Self {
                     id,
@@ -313,6 +412,8 @@ impl DocTab {
                     content: String::new(),
                     large_file: None,
                     special_state: TabSpecialState::Unsupported(info),
+                    stream: None,
+                    soft_wrap_flag,
                     editor_state,
                     preview_state,
                     blocks: Vec::new(),
@@ -334,6 +435,8 @@ impl DocTab {
             }
             LoadedFile::Cancelled => {
                 let editor_state = cx.new(|cx| EditorState::new(window, cx));
+                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
+                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
                 let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
                 Self {
                     id,
@@ -348,6 +451,8 @@ impl DocTab {
                     content: String::new(),
                     large_file: None,
                     special_state: TabSpecialState::None,
+                    stream: None,
+                    soft_wrap_flag,
                     editor_state,
                     preview_state,
                     blocks: Vec::new(),
@@ -386,17 +491,95 @@ impl DocTab {
         matches!(self.special_state, TabSpecialState::HexInspect { .. })
     }
 
+    pub fn is_extracted_text(&self) -> bool {
+        matches!(self.special_state, TabSpecialState::ExtractedText(_))
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| s.active)
+    }
+
+    /// True when `progress` belongs to the current load/stream generation of this tab.
+    pub fn matches_generation(&self, progress: &Arc<LoadProgress>) -> bool {
+        match &self.special_state {
+            TabSpecialState::Loading { progress: cur, .. } if Arc::ptr_eq(cur, progress) => true,
+            _ => self
+                .stream
+                .as_ref()
+                .is_some_and(|s| Arc::ptr_eq(&s.progress, progress)),
+        }
+    }
+
+    /// Appends a streamed chunk to both `content` and the live `EditorState` without
+    /// marking the tab dirty or disturbing the user's scroll position / selection.
+    pub fn append_stream_text(&mut self, chunk: &str, window: &mut Window, cx: &mut App) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.content.push_str(chunk);
+        self.revision = self.revision.wrapping_add(1);
+        self.suppressing_editor_sync = true;
+        let chunk_owned = chunk.to_owned();
+        self.editor_state.update(cx, |ed, cx| {
+            let scroll = ed.scroll_offset();
+            let sel = ed.selected_range();
+            let end = ed.text().len();
+            ed.set_selected_range(end..end, cx);
+            ed.insert(chunk_owned, window, cx);
+            let new_len = ed.text().len();
+            ed.set_selected_range(sel.start.min(new_len)..sel.end.min(new_len), cx);
+            ed.set_scroll_offset(scroll, cx);
+        });
+        self.suppressing_editor_sync = false;
+        if self.content.len() <= 4 * 1024 * 1024 {
+            self.stats = compute_stats(&self.content);
+        } else {
+            self.stats.lines = self.content.lines().count();
+        }
+    }
+
+    /// Replaces the editor value once with the complete streamed content while preserving
+    /// cursor/scroll, leaving a clean native undo stack.
+    pub fn reset_editor_from_content(&mut self, window: &mut Window, cx: &mut App) {
+        let content = self.content.clone();
+        self.suppressing_editor_sync = true;
+        self.editor_state.update(cx, |ed, cx| {
+            let scroll = ed.scroll_offset();
+            let sel = ed.selected_range();
+            ed.set_value(content, window, cx);
+            let len = ed.text().len();
+            ed.set_selected_range(sel.start.min(len)..sel.end.min(len), cx);
+            ed.set_scroll_offset(scroll, cx);
+        });
+        self.suppressing_editor_sync = false;
+    }
+
     pub fn is_read_only_surface(&self) -> bool {
-        self.is_large_read_only() || !matches!(self.special_state, TabSpecialState::None)
+        self.is_large_read_only()
+            || matches!(
+                self.special_state,
+                TabSpecialState::Loading { .. }
+                    | TabSpecialState::Unsupported(_)
+                    | TabSpecialState::HexInspect { .. }
+            )
     }
 
     pub fn is_markdown(&self) -> bool {
-        !self.is_read_only_surface() && is_markdown_path(self.path.as_deref())
+        !self.is_read_only_surface()
+            && !self.is_extracted_text()
+            && is_markdown_path(self.path.as_deref())
     }
 
-    pub fn cancel_loading(&self) {
+    pub fn cancel_loading(&mut self) {
         if let TabSpecialState::Loading { progress, .. } = &self.special_state {
             progress.cancel();
+        }
+        if let Some(stream) = &mut self.stream
+            && stream.active
+        {
+            stream.progress.cancel();
+            stream.active = false;
+            stream.partial = true;
         }
     }
 
@@ -520,6 +703,11 @@ impl DocTab {
         }
         self.content = text;
         self.dirty = true;
+        if let Some(stream) = &mut self.stream
+            && stream.active
+        {
+            stream.user_edited_during_stream = true;
+        }
         self.revision = self.revision.wrapping_add(1);
         self.find_matches.clear();
         self.find_current = 0;

@@ -2,6 +2,7 @@ mod activity_bar;
 mod context_menu;
 mod doc_tab;
 mod file_views;
+mod hscroll;
 mod live_view;
 mod overlays;
 mod sample;
