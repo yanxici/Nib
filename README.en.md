@@ -2,7 +2,7 @@
 
 **A minimal, restrained Markdown and large-text workbench**
 
-`v0.2.1` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.2.2` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 [简体中文](README.md) · English
 
@@ -14,7 +14,8 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 
 - **Native GPU rendering, not a wrapper.** Pure Rust + GPUI (`gpui 0.3` / `gpui-component 1.0`) on Direct3D 11. No Electron, no WebView.
 - **Markdown-first and quiet.** Typora-inspired block-level live preview, split preview, centered reading paper, and a Tree-sitter-highlighted source editor. Write in one view, proofread in another.
-- **Serious about large files.** Files above 50 MB open read-only via zero-copy memory mapping with a sparse line index and `uniform_list` virtual scrolling, so 100 MB-class text opens and scrolls instantly.
+- **Serious about large files.** Files between 512 KB and 32 MB stream in 256 KB chunks straight into the editable editor with viewport-scoped dual-axis scrollbars; files above 32 MB open read-only via zero-copy memory mapping with a sparse line index and dual-axis `uniform_list` virtual scrolling.
+- **WPS & Office plain-text reading.** Pure-Rust extraction opens `.wps/.et/.dps/.ofd/.doc/.docx/.xls/.xlsx/.ppt/.pptx/.odt/.rtf` directly as clean Notepad-style plain text (Save exports as `.txt` without touching the original binary), while PDF and binary files open cleanly on a guard card with system-app launch and virtualized Hex inspection.
 - **Polished Windows CJK typography.** Minimal `vendor/` patches add DirectWrite 2D symmetric antialiasing, ClearType contrast clamping, a modern CJK fallback chain, and preserved 500/600 font weights.
 
 ## Features
@@ -22,8 +23,8 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | Area | What you get |
 | --- | --- |
 | **Markdown writing** | Four views (Live / Split / Read / Source); YAML Frontmatter cards; local relative-path images; clickable task-list checkboxes that write back to the source file; live outline; word count and reading-time stats |
-| **Workspace** | Multi-tab editing (unsaved / read-only / saved status dots, with horizontal tab scrolling and middle-click close); left activity bar and draggable sidebar; file tree with live filtering; live document outline navigation; folder-wide full-text search |
-| **Large files** | Files above 50 MB open read-only via zero-copy mmap (Windows `CreateFileMappingW` + sparse line index + `uniform_list` virtual scrolling); UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030; CRLF/LF preserved |
+| **Workspace** | Multi-tab editing (status dots, horizontal tab scrolling, middle-click close, and full tab-bar context menu: close left/right/others/saved/all); left activity bar and draggable sidebar; spacious file tree with indent guides and full context menu (create, rename, move to Recycle Bin, reveal, open with default app); live document outline navigation; folder-wide full-text search |
+| **Large files & formats** | 512 KB–32 MB 256 KB streaming editor with viewport-scoped dual-axis scrollbars; >32 MB zero-copy mmap (`CreateFileMappingW` + sparse line index + dual-axis `uniform_list`); pure-Rust WPS / Office / ODF / OFD / RTF plain-text reader; PDF/binary guard card & virtualized Hex viewer; UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030; CRLF/LF preserved |
 | **Appearance and themes** | 4×2 light/dark palettes (Emerald, Mono, Solarized, Dracula); optional Liquid Glass shell; live `zh-CN` / `en-US` switching |
 | **Editing and tools** | In-document find and replace, focus mode, standalone HTML export, customizable shortcuts, drag-and-drop file opening, built-in writing guide (`--sample`) |
 | **Rendering and performance** | GPUI + Direct3D 11; Tree-sitter syntax highlighting; DirectWrite 2D symmetric antialiasing and CJK font fallback; DXGI GPU memory trim on minimize |
