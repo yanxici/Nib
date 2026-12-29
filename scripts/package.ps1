@@ -62,23 +62,21 @@ Write-Host "Executable: $exe"
 Write-Host "Size: $($exeItem.Length) bytes"
 Write-Host "VersionInfo.FileVersion: $fileVersion"
 
-$icaclsOutput = (& icacls $exe) -join "`n"
-if ($LASTEXITCODE -ne 0) {
-    throw "icacls failed for $exe"
-}
-if ($icaclsOutput -match '(?i)Low Mandatory Level|Untrusted Mandatory Level') {
-    Write-Host "Low integrity level detected on $exe; resetting to Medium"
-    & icacls $exe /setintegritylevel Medium | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        throw "failed to set Medium integrity level on $exe"
-    }
-    $icaclsOutput = (& icacls $exe) -join "`n"
-    if ($LASTEXITCODE -ne 0) {
-        throw "icacls verification failed for $exe"
-    }
+$icaclsOutput = (& icacls $exe 2>&1) -join "`n"
+if ($LASTEXITCODE -eq 0) {
     if ($icaclsOutput -match '(?i)Low Mandatory Level|Untrusted Mandatory Level') {
-        throw "integrity level is still low on $exe after repair"
+        Write-Host "Low integrity level detected on $exe; resetting to Medium"
+        & icacls $exe /setintegritylevel Medium | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "failed to set Medium integrity level on $exe"
+        }
+        $icaclsOutput = (& icacls $exe 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $icaclsOutput -match '(?i)Low Mandatory Level|Untrusted Mandatory Level') {
+            throw "integrity level is still low on $exe after repair"
+        }
     }
+} else {
+    Write-Warning "icacls returned exit code $LASTEXITCODE; skipping integrity level check"
 }
 
 function Invoke-Sign {

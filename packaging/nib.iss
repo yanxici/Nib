@@ -1,8 +1,10 @@
 #define MyAppName "Nib"
 #ifdef AppVersion
   #define MyAppVersion AppVersion
-#elifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+#else
+  #ifndef MyAppVersion
+    #define MyAppVersion "0.2.0"
+  #endif
 #endif
 #ifndef ExeSource
   #define ExeSource "..\target\dist\Nib.exe"
