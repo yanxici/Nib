@@ -1,0 +1,16 @@
+[package]
+name = "nib-ui-kit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nib-app-core.workspace = true
+anyhow.workspace = true
+gpui.workspace = true
+gpui-base.workspace = true
+gpui-component.workspace = true
+
+[build-dependencies]
+serde_json.workspace = true

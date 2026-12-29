@@ -1,0 +1,178 @@
+use nib_app_core::ViewMode;
+use nib_ui_kit::{
+    i18n::{Key, Locale, fill, t},
+    icons::{Ico, glyph},
+    theme::{
+        FONT_MONO, ICON_2XS, LINE_2XS, Palette, RADIUS_SM, STATUS_BAR_H, TEXT_2XS, TEXT_3XS,
+        WEIGHT_UI_LABEL, alpha,
+    },
+    ui_kit::*,
+};
+
+use crate::workspace::WorkspaceView;
+
+pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div {
+    let tab = view.active_tab();
+
+    let left = if let Some(tab) = tab {
+        let (dot_color, status_label) = if tab.is_large_read_only() {
+            (p.info, t(lang, Key::StatusReadOnly))
+        } else if tab.dirty {
+            (p.warning, t(lang, Key::StatusUnsaved))
+        } else {
+            (p.success, t(lang, Key::StatusSaved))
+        };
+        let path_str = tab
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| tab.title.clone());
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(7.))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(alpha(dot_color, if p.dark { 0.14 } else { 0.10 }))
+                    .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_2XS))
+                            .line_height(px(LINE_2XS))
+                            .font_weight(WEIGHT_UI_LABEL)
+                            .text_color(dot_color)
+                            .whitespace_nowrap()
+                            .child(status_label),
+                    ),
+            )
+            .child(div().w(px(1.)).h(px(10.)).bg(p.hairline()))
+            .child(glyph(
+                if tab.is_markdown() {
+                    Ico::BookOpen
+                } else {
+                    Ico::FileText
+                },
+                ICON_2XS,
+                p.muted,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(420.))
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(px(TEXT_2XS))
+                    .line_height(px(LINE_2XS))
+                    .text_color(p.muted)
+                    .child(path_str),
+            )
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(TEXT_2XS))
+            .line_height(px(LINE_2XS))
+            .text_color(p.muted)
+            .whitespace_nowrap()
+            .child(t(lang, Key::StatusNoDoc))
+    };
+
+    let right = if let Some(tab) = tab {
+        let mode_label = match tab.view_mode {
+            ViewMode::Live => t(lang, Key::ModeLive),
+            ViewMode::Split => t(lang, Key::ModeSplit),
+            ViewMode::Read => t(lang, Key::ModeRead),
+            ViewMode::Source => t(lang, Key::ModeSource),
+        };
+        let words = fill(
+            t(lang, Key::StatusWords),
+            &[("n", &tab.stats.total_words().to_string())],
+        );
+        let read_min = fill(
+            t(lang, Key::StatusReadMin),
+            &[("n", &tab.stats.reading_minutes.to_string())],
+        );
+        let lines = fill(
+            t(lang, Key::StatusLines),
+            &[("n", &tab.stats.lines.to_string())],
+        );
+
+        let badge = |text: String, accent: bool| {
+            div()
+                .flex_none()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(RADIUS_SM - 1.))
+                .bg(if accent {
+                    alpha(p.accent, if p.dark { 0.16 } else { 0.10 })
+                } else {
+                    alpha(p.chrome, 0.9)
+                })
+                .border_1()
+                .border_color(if accent {
+                    alpha(p.accent, 0.30)
+                } else {
+                    p.hairline()
+                })
+                .font_family(FONT_MONO)
+                .text_size(px(TEXT_3XS))
+                .line_height(px(LINE_2XS))
+                .text_color(if accent { p.accent } else { p.muted })
+                .whitespace_nowrap()
+                .child(text)
+        };
+
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_2XS))
+            .line_height(px(LINE_2XS))
+            .text_color(p.muted)
+            .whitespace_nowrap()
+            .when(!tab.is_large_read_only(), |d| {
+                d.child(words)
+                    .when(tab.stats.reading_minutes > 0, |d| d.child(read_min))
+            })
+            .child(lines)
+            .child(badge(tab.encoding.label().into(), false))
+            .child(badge(tab.line_ending.label().into(), false))
+            .child(badge(mode_label.into(), true))
+    } else {
+        div()
+            .flex_none()
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_3XS))
+            .line_height(px(LINE_2XS))
+            .text_color(p.faint)
+            .whitespace_nowrap()
+            .child("Nib v0.2.0 · GPUI")
+    };
+
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .h(px(STATUS_BAR_H))
+        .px(px(12.))
+        .bg(p.glass_rail)
+        .border_t_1()
+        .border_color(p.hairline())
+        .child(left)
+        .child(right)
+}

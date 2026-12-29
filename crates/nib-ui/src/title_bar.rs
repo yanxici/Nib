@@ -1,0 +1,531 @@
+use nib_app_core::ViewMode;
+use nib_ui_kit::{
+    brand_mark::{BrandVariant, brand_mark},
+    i18n::{Key, Locale, t},
+    icons::{Ico, glyph},
+    primitives::{seg_item, seg_track, top_highlight},
+    shortcuts::{ActionId, effective},
+    theme::{
+        ICON_LG, ICON_XS, LINE_XS, Palette, RADIUS_MD, TAB_H, TAB_MAX_W, TAB_MIN_W, TEXT_SM,
+        TEXT_XS, TITLE_BAR_H, TITLEBAR_BTN, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
+    },
+    ui_kit::*,
+};
+
+use crate::workspace::WorkspaceView;
+
+/// Left inset applied on non-macOS so the brand aligns with the 48px activity rail's
+/// 36px active block at x = 6px without touching the window edge. macOS keeps the
+/// system traffic-light inset from `TitleBar`.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const TITLE_BAR_LEFT_INSET: f32 = 6.0;
+
+fn controls() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_none()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+}
+
+fn title_btn(
+    id: &'static str,
+    ico: Ico,
+    tip: impl Into<SharedString>,
+    color: Hsla,
+) -> Button {
+    let tip = tip.into();
+    Button::new(id)
+        .ghost()
+        .size(px(TITLEBAR_BTN))
+        .p_0()
+        .child(glyph(ico, ICON_LG, color))
+        .accessibility_label(tip.clone())
+        .tooltip(tip)
+}
+
+fn shortcut_tip(lang: Locale, label: Key, overrides: &std::collections::BTreeMap<String, String>, id: ActionId) -> String {
+    format!("{}  {}", t(lang, label), effective(overrides, id))
+}
+
+fn tab_scrollbar(scroll: &ScrollHandle, p: Palette) -> Scrollbar {
+    let thumb_idle = alpha(p.muted, if p.dark { 0.50 } else { 0.44 });
+    let thumb_hover = alpha(p.text, if p.dark { 0.62 } else { 0.52 });
+    let thumb_active = alpha(p.accent, 0.85);
+    let track_hover = alpha(p.border, if p.dark { 0.36 } else { 0.42 });
+    let track_active = alpha(p.border, if p.dark { 0.46 } else { 0.52 });
+    // Title bar is 38px and tab chips are 28px centered (y = 5..33). Keep the
+    // track in the bottom 5px band and the resting thumb 3px tall so it stays
+    // visible while overflowing without overlapping tab labels.
+    Scrollbar::horizontal(scroll)
+        .id("tb-tabs-scrollbar")
+        .mode(ScrollbarMode::Always)
+        .styles(move |s| {
+            s.track(|t| t.bg(transparent_black()).width(px(5.)))
+                .track_hover(move |t| t.bg(track_hover).width(px(5.)))
+                .track_active(move |t| t.bg(track_active).width(px(5.)))
+                .thumb(move |t| {
+                    t.bg(thumb_idle)
+                        .width(px(3.))
+                        .inset(px(1.))
+                        .radius(px(999.))
+                        .min_length(px(36.))
+                })
+                .thumb_hover(move |t| {
+                    t.bg(thumb_hover)
+                        .width(px(4.))
+                        .inset(px(1.))
+                        .radius(px(999.))
+                        .min_length(px(36.))
+                })
+                .thumb_active(move |t| {
+                    t.bg(thumb_active)
+                        .width(px(4.))
+                        .inset(px(1.))
+                        .radius(px(999.))
+                        .min_length(px(36.))
+                })
+        })
+}
+
+fn build_title_bar() -> TitleBar {
+    let bar = TitleBar::new();
+    #[cfg(not(target_os = "macos"))]
+    let bar = bar.pl(px(TITLE_BAR_LEFT_INSET));
+    bar
+}
+
+#[allow(deprecated)]
+pub fn render_title_bar(
+    view: &WorkspaceView,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let active_tab_id = view.active_tab().map(|t| t.id);
+    let active_is_md = view.active_tab().is_some_and(|t| t.is_markdown());
+    let active_mode = view.active_tab().map(|t| t.view_mode);
+    let active_dirty = view.active_tab().is_some_and(|t| t.dirty);
+    let has_doc = view.active_tab().is_some();
+    let shortcuts = &view.settings.shortcuts;
+
+    // Brand mark, app name and separator: never shrink or truncate.
+    let brand = controls()
+        .gap(px(7.))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            this.active_tab = None;
+            cx.notify();
+        }))
+        .child(brand_mark(p, 20., BrandVariant::Subtle))
+        .child(
+            div()
+                .text_size(px(TEXT_SM))
+                .line_height(px(20.))
+                .font_weight(WEIGHT_SEMIBOLD)
+                .text_color(p.text)
+                .whitespace_nowrap()
+                .child(t(lang, Key::AppName)),
+        )
+        .child(div().flex_none().w(px(1.)).h(px(14.)).bg(p.hairline()));
+
+    // Tab strip + bottom horizontal scrollbar. Omit the strip entirely when
+    // there are no tabs: an empty `overflow_x_scroll` div with horizontal
+    // padding triggers GPUI's padding double-count and paints a stray
+    // scrollbar dot on Welcome.
+    let strip = (!view.tabs.is_empty()).then(|| {
+        let mut tab_strip = div()
+            .id("nib-tab-strip")
+            .track_scroll(&view.tab_scroll)
+            .flex_initial()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(2.))
+            .overflow_x_scroll()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            });
+
+        for (idx, tab) in view.tabs.iter().enumerate() {
+            let is_active = Some(tab.id) == active_tab_id;
+            let tab_id = tab.id;
+            let tone = if tab.is_large_read_only() {
+                p.info
+            } else if tab.dirty {
+                p.warning
+            } else {
+                p.success
+            };
+            let ico = if tab.is_large_read_only() {
+                Ico::Scroll
+            } else if tab.is_markdown() {
+                Ico::BookOpen
+            } else {
+                Ico::FileCode
+            };
+            let tip: SharedString = tab
+                .path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| tab.title.clone())
+                .into();
+
+            let chip = div()
+                .id(("nib-tab", tab_id))
+                .group("tab")
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .h(px(TAB_H))
+                .min_w(px(TAB_MIN_W))
+                .max_w(px(TAB_MAX_W))
+                .px(px(8.))
+                .rounded(px(RADIUS_MD))
+                .cursor_pointer()
+                .text_size(px(TEXT_XS))
+                .line_height(px(LINE_XS))
+                .font_weight(if is_active {
+                    WEIGHT_UI_LABEL
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_active { p.text } else { p.muted })
+                .when(is_active, |d| {
+                    d.bg(p.surface)
+                        .border_1()
+                        .border_color(alpha(p.border, 0.85))
+                        .shadow(p.shadow_card())
+                })
+                .when(!is_active, |d| {
+                    d.hover(move |s| s.bg(alpha(p.hover, 0.72)).text_color(p.body))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_tab(idx, window, cx);
+                }))
+                .on_mouse_down(MouseButton::Middle, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+                    this.request_close_tab(idx, window, cx);
+                }))
+                .tooltip(move |window, cx| {
+                    nib_ui_kit::ui_kit::gpui_component::tooltip::Tooltip::new(tip.clone())
+                        .build(window, cx)
+                })
+                .when(is_active, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .w(px(2.))
+                            .h(px(14.))
+                            .rounded_full()
+                            .bg(p.brand),
+                    )
+                })
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
+                .child(glyph(ico, ICON_XS, if is_active { p.accent } else { p.muted }))
+                .child(div().min_w_0().flex_1().truncate().child(tab.title.clone()))
+                .child(
+                    div()
+                        .id(("nib-tab-close", tab_id))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(18.))
+                        .rounded(px(4.))
+                        .when(!is_active, |d| d.invisible().group_hover("tab", |s| s.visible()))
+                        .hover(move |s| s.bg(p.hover))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.request_close_tab(idx, window, cx);
+                        }))
+                        .child(glyph(Ico::X, 11.5, p.muted)),
+                );
+
+            tab_strip = tab_strip.child(chip);
+        }
+
+        // Keep the scrollbar inside an `occlude()`d wrapper matching the
+        // strip's width so dragging the thumb never triggers window dragging.
+        div()
+            .relative()
+            .flex_initial()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .occlude()
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let delta = ev.delta.pixel_delta(px(40.));
+                let dx = f32::from(delta.x);
+                let dy = f32::from(delta.y);
+                let max_x = f32::from(this.tab_scroll.max_offset().x);
+                if dx.abs() < 0.01 && dy.abs() > 0.01 && max_x > 0.0 {
+                    let cur = this.tab_scroll.offset();
+                    let next_x = (f32::from(cur.x) + dy).clamp(-max_x, 0.0);
+                    this.tab_scroll.set_offset(point(px(next_x), cur.y));
+                    cx.stop_propagation();
+                }
+            }))
+            .child(tab_strip)
+            .child(tab_scrollbar(&view.tab_scroll, p))
+    });
+
+    // New / open tools: fixed, never compressed.
+    let tools = controls()
+        .gap(px(2.))
+        .child(
+            title_btn(
+                "tb-new",
+                Ico::Plus,
+                shortcut_tip(lang, Key::TipNewDoc, shortcuts, ActionId::NewDoc),
+                p.muted,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.new_document(window, cx);
+            })),
+        )
+        .child(
+            title_btn(
+                "tb-open",
+                Ico::FolderOpen,
+                shortcut_tip(lang, Key::TipOpenFile, shortcuts, ActionId::OpenFile),
+                p.muted,
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.prompt_open_file(window, cx);
+            })),
+        );
+
+    let lead = div()
+        .flex_1()
+        .flex_basis(px(0.))
+        .min_w_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .overflow_hidden()
+        .child(brand)
+        .children(strip)
+        .child(tools)
+        .child(div().flex_1().min_w(px(24.)).h_full());
+
+    let mode_switcher = active_is_md.then(|| {
+        let cur = active_mode.unwrap_or(ViewMode::Live);
+        controls().mr(px(6.)).child(
+            seg_track(p)
+                .child(
+                    seg_item("mode-live", p, cur == ViewMode::Live, t(lang, Key::ModeLive))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_active_view_mode(ViewMode::Live, window, cx);
+                        })),
+                )
+                .child(
+                    seg_item("mode-split", p, cur == ViewMode::Split, t(lang, Key::ModeSplit))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_active_view_mode(ViewMode::Split, window, cx);
+                        })),
+                )
+                .child(
+                    seg_item("mode-read", p, cur == ViewMode::Read, t(lang, Key::ModeRead))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_active_view_mode(ViewMode::Read, window, cx);
+                        })),
+                )
+                .child(
+                    seg_item(
+                        "mode-source",
+                        p,
+                        cur == ViewMode::Source,
+                        t(lang, Key::ModeSource),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_active_view_mode(ViewMode::Source, window, cx);
+                    })),
+                ),
+        )
+    });
+
+    let right_cluster = div()
+        .flex()
+        .items_center()
+        .flex_none()
+        .gap(px(2.))
+        .pr(px(6.))
+        .when_some(mode_switcher, |d, sw| d.child(sw))
+        .when(has_doc, |d| {
+            d.child(
+                controls().child(
+                    title_btn(
+                        "tb-save",
+                        Ico::Save,
+                        shortcut_tip(lang, Key::TipSave, shortcuts, ActionId::Save),
+                        if active_dirty { p.accent } else { p.muted },
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.save_active_document(false, window, cx);
+                    })),
+                ),
+            )
+            .when(active_is_md, |d| {
+                d.child(
+                    controls().child(
+                        title_btn(
+                            "tb-export",
+                            Ico::Download,
+                            shortcut_tip(lang, Key::TipExportHtml, shortcuts, ActionId::ExportHtml),
+                            p.muted,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.export_active_html(window, cx);
+                        })),
+                    ),
+                )
+            })
+        })
+        .child(
+            controls().child(
+                title_btn(
+                    "tb-theme",
+                    if p.dark { Ico::Sun } else { Ico::Moon },
+                    shortcut_tip(lang, Key::TipToggleTheme, shortcuts, ActionId::ToggleTheme),
+                    p.muted,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_dark_mode(window, cx);
+                })),
+            ),
+        )
+        .child(
+            controls().child(
+                title_btn(
+                    "tb-focus",
+                    if view.focus_mode {
+                        Ico::Minimize2
+                    } else {
+                        Ico::Maximize2
+                    },
+                    shortcut_tip(lang, Key::TipFocusMode, shortcuts, ActionId::ToggleFocus),
+                    if view.focus_mode { p.accent } else { p.muted },
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.focus_mode = !this.focus_mode;
+                    cx.notify();
+                })),
+            ),
+        )
+        .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(p.hairline()));
+
+    div()
+        .relative()
+        .flex_none()
+        .w_full()
+        .h(px(TITLE_BAR_H))
+        .bg(p.glass_chrome)
+        .border_b_1()
+        .border_color(if p.glass {
+            p.glass_edge
+        } else {
+            alpha(p.border, 0.72)
+        })
+        .when(p.glass, |d| d.child(top_highlight(p)))
+        .child(
+            build_title_bar()
+                .w_full()
+                .h(px(TITLE_BAR_H))
+                .bg(transparent_black())
+                .border_b_0()
+                .child(lead)
+                .child(right_cluster),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn title_bar_has_no_inline_glass_button() {
+        let src = include_str!("title_bar.rs");
+        let forbidden = concat!("tb-", "glass");
+        assert!(
+            !src.contains(forbidden),
+            "liquid glass toggle must stay in settings and command palette only"
+        );
+    }
+
+    #[test]
+    fn title_bar_has_no_command_palette_button() {
+        let src = include_str!("title_bar.rs");
+        let forbidden = concat!("tb-", "palette");
+        assert!(
+            !src.contains(forbidden),
+            "command palette entry was removed from the title bar"
+        );
+    }
+
+    #[test]
+    fn left_cluster_does_not_double_titlebar_padding() {
+        let src = include_str!("title_bar.rs");
+        let doubled = concat!(".pl(px(12.", "))");
+        assert!(
+            !src.contains(doubled),
+            "left cluster must not add its own 12px padding on top of TitleBar's inset"
+        );
+    }
+
+    #[test]
+    fn lead_uses_zero_flex_basis_and_hidden_overflow() {
+        let src = include_str!("title_bar.rs");
+        assert!(
+            src.contains(".flex_basis(px(0.))"),
+            "lead must use a definite zero flex basis so tabs cannot push right controls off-screen"
+        );
+        assert!(
+            src.contains(".overflow_hidden()"),
+            "lead must clip overflowing tabs instead of truncating the brand"
+        );
+    }
+
+    #[test]
+    fn title_bar_has_horizontal_scrollbar_and_wheel_scroll() {
+        let src = include_str!("title_bar.rs");
+        assert!(src.contains(concat!("tb-tabs-", "scrollbar")));
+        assert!(src.contains("on_scroll_wheel"));
+        assert!(src.contains("set_offset"));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_title_bar_aligns_brand_to_activity_rail() {
+        use nib_ui_kit::ui_kit::gpui::{AbsoluteLength, DefiniteLength};
+        use nib_ui_kit::ui_kit::{Styled, px};
+
+        assert_eq!(super::TITLE_BAR_LEFT_INSET, 6.0);
+        let mut bar = super::build_title_bar();
+        let style = bar.style();
+        assert_eq!(
+            style.padding.left,
+            Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(6.0)))),
+            "build_title_bar must apply .pl(px(TITLE_BAR_LEFT_INSET)) on non-macOS"
+        );
+    }
+}

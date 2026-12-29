@@ -1,0 +1,253 @@
+--- a/src/direct_write.rs
++++ b/src/direct_write.rs
+@@ -88,6 +88,59 @@
+         DEFAULT_SUBPIXEL_CONTRAST
+     }
+ }
++
++/// Preferred modern multi-weight CJK sans-serif fallbacks checked in priority order before
++/// Windows' built-in Microsoft YaHei UI fallback. Optical scale harmonizes CJK cap height
++/// with Segoe UI / Segoe UI Variable Latin glyphs.
++const PREFERRED_CJK_FALLBACKS: &[(&str, f32)] = &[
++    ("PingFang SC", 1.0),
++    ("HarmonyOS Sans SC", 1.0),
++    ("MiSans", 1.0),
++    ("Noto Sans SC", 1.0),
++    ("Source Han Sans SC", 1.0),
++    ("Source Han Sans CN", 1.0),
++];
++
++/// Strict CJK & fullwidth Unicode blocks so Latin, arrows, box-drawing, and emoji stay on
++/// primary UI/mono/symbol fonts instead of being hijacked by a CJK fallback family.
++const CJK_UNICODE_RANGES: &[DWRITE_UNICODE_RANGE] = &[
++    DWRITE_UNICODE_RANGE {
++        first: 0x2E80,
++        last: 0x2EFF,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0x3000,
++        last: 0x303F,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0x31C0,
++        last: 0x31EF,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0x3400,
++        last: 0x4DBF,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0x4E00,
++        last: 0x9FFF,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0xF900,
++        last: 0xFAFF,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0xFE30,
++        last: 0xFE4F,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0xFF00,
++        last: 0xFFEF,
++    },
++    DWRITE_UNICODE_RANGE {
++        first: 0x20000,
++        last: 0x2FA1F,
++    },
++];
+ 
+ /// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
+ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
+@@ -113,6 +166,7 @@
+ struct FontInfo {
+     font_family_h: HSTRING,
+     font_face: IDWriteFontFace3,
++    requested_weight: DWRITE_FONT_WEIGHT,
+     features: IDWriteTypography,
+     fallbacks: Option<IDWriteFontFallback>,
+     font_collection: IDWriteFontCollection1,
+@@ -146,6 +200,7 @@
+ struct DirectWriteState {
+     system_font_collection: IDWriteFontCollection1,
+     custom_font_collection: IDWriteFontCollection1,
++    default_cjk_fallback: Option<IDWriteFontFallback>,
+     fonts: Vec<FontInfo>,
+     font_to_font_id: FxHashMap<Font, FontId>,
+     font_info_cache: FxHashMap<usize, FontId>,
+@@ -195,12 +250,15 @@
+                 .factory
+                 .CreateFontCollectionFromFontSet(&custom_font_set)?
+         };
++        let default_cjk_fallback =
++            build_default_cjk_fallback(&components.factory, &system_font_collection);
+ 
+         Ok(Self {
+             components,
+             state: RwLock::new(DirectWriteState {
+                 system_font_collection,
+                 custom_font_collection,
++                default_cjk_fallback,
+                 fonts: Vec::new(),
+                 font_to_font_id: FxHashMap::default(),
+                 font_info_cache: FxHashMap::default(),
+@@ -307,6 +365,7 @@
+                         &components.factory,
+                         &this.system_font_collection,
+                         &components.system_ui_font_name,
++                        this.default_cjk_fallback.as_ref(),
+                     )
+                 })?;
+ 
+@@ -329,6 +388,8 @@
+             .log_err()
+             .is_some();
+             if font_collection_updated && let Some(collection) = collection {
++                self.default_cjk_fallback =
++                    build_default_cjk_fallback(&components.factory, &collection);
+                 self.system_font_collection = collection;
+             }
+             font_id = select_font(self, font);
+@@ -455,6 +516,7 @@
+         factory: &IDWriteFactory5,
+         system_font_collection: &IDWriteFontCollection1,
+         system_ui_font_name: &SharedString,
++        default_cjk_fallback: Option<&IDWriteFontFallback>,
+     ) -> Option<FontInfo> {
+         const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
+         let family = if family == SYSTEM_UI_FONT_NAME {
+@@ -462,13 +524,14 @@
+         } else {
+             gpui::font_name_with_fallbacks_shared(&family, &system_ui_font_name)
+         };
++        let requested_weight = font_weight_to_dwrite(weight);
+         let fontset = unsafe { collection.GetFontSet().log_err()? };
+         let font_family_h = HSTRING::from(family.as_str());
+         let font = unsafe {
+             fontset
+                 .GetMatchingFonts(
+                     &font_family_h,
+-                    font_weight_to_dwrite(weight),
++                    requested_weight,
+                     DWRITE_FONT_STRETCH_NORMAL,
+                     font_style_to_dwrite(style),
+                 )
+@@ -481,14 +544,18 @@
+                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
+                 let direct_write_features =
+                     unsafe { Self::generate_font_features(factory, features).log_err()? };
+-                let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
+-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
+-                        .log_err()
+-                        .flatten()
+-                });
++                let fallbacks = fallbacks
++                    .as_ref()
++                    .and_then(|fallbacks| {
++                        Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
++                            .log_err()
++                            .flatten()
++                    })
++                    .or_else(|| default_cjk_fallback.cloned());
+                 let font_info = FontInfo {
+                     font_family_h: font_family_h.clone(),
+                     font_face,
++                    requested_weight,
+                     features: direct_write_features,
+                     fallbacks,
+                     font_collection: collection.clone(),
+@@ -626,7 +693,7 @@
+                     .CreateTextFormat(
+                         &font_info.font_family_h,
+                         collection,
+-                        font_info.font_face.GetWeight(),
++                        font_info.requested_weight,
+                         font_info.font_face.GetStyle(),
+                         DWRITE_FONT_STRETCH_NORMAL,
+                         font_size.as_f32(),
+@@ -690,7 +757,7 @@
+                 };
+                 text_layout.SetFontSize(font_size, text_range)?;
+                 text_layout.SetFontStyle(font_info.font_face.GetStyle(), text_range)?;
+-                text_layout.SetFontWeight(font_info.font_face.GetWeight(), text_range)?;
++                text_layout.SetFontWeight(font_info.requested_weight, text_range)?;
+                 text_layout.SetTypography(&font_info.features, text_range)?;
+ 
+                 break_ligatures = !break_ligatures;
+@@ -1871,6 +1938,41 @@
+         value == FE_FONTSMOOTHINGCLEARTYPE
+     } else {
+         true
++    }
++}
++
++fn build_default_cjk_fallback(
++    factory: &IDWriteFactory5,
++    system_font_collection: &IDWriteFontCollection1,
++) -> Option<IDWriteFontFallback> {
++    unsafe {
++        let font_set = system_font_collection.GetFontSet().log_err()?;
++        let (family_name, scale) = PREFERRED_CJK_FALLBACKS.iter().find_map(|&(name, scale)| {
++            let hname = HSTRING::from(name);
++            let fonts = font_set
++                .GetMatchingFonts(
++                    &hname,
++                    DWRITE_FONT_WEIGHT_NORMAL,
++                    DWRITE_FONT_STRETCH_NORMAL,
++                    DWRITE_FONT_STYLE_NORMAL,
++                )
++                .ok()?;
++            (fonts.GetFontCount() > 0).then_some((hname, scale))
++        })?;
++        let builder = factory.CreateFontFallbackBuilder().log_err()?;
++        builder
++            .AddMapping(
++                CJK_UNICODE_RANGES,
++                &[family_name.as_ptr()],
++                None,
++                None,
++                None,
++                scale,
++            )
++            .log_err()?;
++        let system_fallbacks = factory.GetSystemFontFallback().log_err()?;
++        builder.AddMappings(&system_fallbacks).log_err()?;
++        builder.CreateFontFallback().log_err()
+     }
+ }
+ 
+@@ -2540,4 +2642,32 @@
+         assert_eq!(super::clamp_subpixel_contrast(0.42), 0.42);
+         assert_eq!(super::clamp_subpixel_contrast(f32::INFINITY), 0.45);
+     }
+-}
++
++    #[test]
++    fn test_cjk_fallback_ranges_exclude_ascii_and_layout_mixed_cjk_weights() -> Result<()> {
++        for range in super::CJK_UNICODE_RANGES {
++            assert!(range.first <= range.last);
++            assert!(range.first >= 0x2E80, "CJK range must never hijack ASCII/Latin");
++        }
++        let system = DirectWriteTextSystem::new()?;
++        for weight in [FontWeight::NORMAL, FontWeight::MEDIUM, FontWeight::SEMIBOLD] {
++            let font_id = system.font_id(&Font {
++                family: "Segoe UI".into(),
++                weight,
++                ..Default::default()
++            })?;
++            let text = "新建 SSH · 兆南1场";
++            let layout = system.layout_line(
++                text,
++                px(13.0),
++                &[FontRun {
++                    len: text.len(),
++                    font_id,
++                }],
++            );
++            assert!(layout.width > px(40.0), "mixed CJK+Latin layout should measure non-empty");
++            assert!(!layout.runs.is_empty());
++        }
++        Ok(())
++    }
++}

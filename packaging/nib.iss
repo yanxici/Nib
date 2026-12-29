@@ -1,5 +1,12 @@
 #define MyAppName "Nib"
-#define MyAppVersion "0.1.3"
+#ifdef AppVersion
+  #define MyAppVersion AppVersion
+#elifndef MyAppVersion
+  #define MyAppVersion "0.2.0"
+#endif
+#ifndef ExeSource
+  #define ExeSource "..\target\dist\Nib.exe"
+#endif
 #define MyAppPublisher "Nib Contributors"
 #define MyAppExeName "Nib.exe"
 
@@ -33,7 +40,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
 
 [Files]
-Source: "..\target\release\nib-app.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
+Source: "{#ExeSource}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion

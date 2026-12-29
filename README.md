@@ -1,138 +1,121 @@
-<div align="center">
-  <img src="docs/ui/nib-logo.png" width="96" height="96" alt="Nib logo">
-  <h1>Nib</h1>
-  <p><strong>轻量、克制的 Windows 原生文本编辑器</strong></p>
-  <p><code>Rust</code> · <code>Win32</code> · <code>Direct2D</code> · <code>DirectWrite</code> · <code>TSF</code> · <code>tree-sitter</code></p>
-  <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
-  <p>
-    <a href="https://github.com/yanxici/Nib/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/yanxici/Nib?style=flat-square&color=34d399&label=release"></a>
-    <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2011-0078D4?style=flat-square">
-    <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-000000?style=flat-square&logo=rust&logoColor=white">
-    <img alt="License" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square">
-  </p>
-</div>
+# Nib
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/ui/nib-dark-100.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/ui/nib-light-100.png">
-    <img src="docs/ui/nib-light-100.png" alt="Nib 编辑器界面" width="900">
-  </picture>
-</p>
+**极简、克制的 Markdown 与大文本工作台**
 
-Nib 是一个用 Rust 从零实现的 Windows 原生文本编辑器。没有 Electron，也没有 WebView：窗口、文本、光标和浮层直接由 Win32 / Direct2D / DirectWrite 绘制，中文输入走 TSF。它不试图成为 IDE，只专注于把「打开、编辑、保存」做得足够快、足够安静。
+`v0.2.0` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
-v0.1.3 的便携包约 **1.9 MB**，安装包约 **3.2 MB**。支持多标签、文件树、正则替换、多光标、命令面板、亮暗主题和应用内更新；50 MB 以内的文档可编辑并保持中文输入，更大的文件自动切换为只读模式。
+简体中文 · [English](README.en.md)
 
-<p align="center">
-  <a href="#为什么是-nib">为什么是 Nib</a> ·
-  <a href="#功能">功能</a> ·
-  <a href="#截图">截图</a> ·
-  <a href="#下载">下载</a> ·
-  <a href="#快捷键">快捷键</a> ·
-  <a href="#从源码构建">从源码构建</a> ·
-  <a href="#性能">性能</a> ·
-  <a href="#项目结构">项目结构</a> ·
-  <a href="#已知限制">已知限制</a>
-</p>
+Nib 是一个用纯 Rust 编写、基于 GPUI 原生 GPU 渲染的 Windows 桌面工作台，专注于 Markdown 写作与大文本阅读。没有 Electron，也没有 WebView：窗口、排版、滚动与动效全部由 Rust 直接驱动 GPU 完成，并针对 Windows 上的中文与代码渲染做了底层优化。
+
+v0.2.0 围绕「安静的写作体验」重构：Markdown 提供即时、分栏、阅读、源码四种视图；内置 4×2 明暗配色主题与可选液态玻璃外壳；超过 50 MB 的文件自动切换为只读零拷贝内存映射，秒开即可流畅浏览。
 
 ## 为什么是 Nib
 
-- **原生，不是套壳。** 发布运行时是 Win32 + Direct2D + DirectWrite + TSF。Slint 与 winit 的早期 spike 只保留为 M0 设计验证，不参与发布；颜色、字号、间距等视觉 token 统一收敛在 `ui/tokens.slint`，由构建脚本生成给原生渲染器。
-- **小，但完整。** 1.9 MB 的便携版只靠一个 `Nib.exe` 就能运行，却包含标签页、文件树、正则查找替换、多光标、列选择、命令面板、设置页、亮暗主题和自更新。
-- **对中文输入友好。** 50 MB 以内的文档通过 TSF 局部窗口保持微软拼音等 IME 可用；内联组合、候选、提交、退格和失焦提交都做过真实窗口验证。
-- **大文件不虚。** 超过 50 MB 自动以只读方式打开，UTF-8 路径使用 `CreateFileMappingW` 内存映射和稀疏行索引；100 MB 文件的应用内空闲 Private 约 19–21 MB，文档加载约 7–10 ms。
+- **原生 GPU 渲染，不是套壳。** 纯 Rust + GPUI（`gpui 0.3` / `gpui-component 1.0`），基于 Direct3D 11 直接绘制，无 Electron、无 WebView。
+- **Markdown 优先，克制安静。** Typora 风格块级即时渲染、分栏对照、居中阅读纸面与 Tree-sitter 语法高亮源码编辑器，写作用一种视图，校对换另一种视图。
+- **大文件不虚。** 超过 50 MB 自动以只读零拷贝内存映射打开，配合稀疏行索引与 `uniform_list` 虚拟滚动，100 MB 级文本也能秒开浏览。
+- **Windows 中文排版打磨。** 通过 `vendor/` 最小补丁实现 DirectWrite 2D 对称抗锯齿、ClearType 对比度钳制、现代中文字体回退链与 500/600 字重保留。
 
-## 功能
+## 核心特性
 
 | 模块 | 能力 |
 | --- | --- |
-| **文件与编码** | 打开、保存、另存为；UTF-8、UTF-8 BOM、UTF-16 LE/BE；保留 CRLF/LF；拖放打开；外部修改检测；最近文件与会话恢复 |
-| **编辑** | 撤销/重做（最多 10,000 步）、剪贴板、行号、当前行高亮、括号匹配、自动缩进、4 空格缩进、跳转行、水平滚动 |
-| **查找与替换** | 字面量 / 正则查找替换、区分大小写、全词匹配、`$1` 捕获组；最多 10,000 条高亮 |
-| **多光标** | `Alt+点击` 添加/取消光标，`Alt+拖动` 列选择；插入、删除、移动和撤销作为单个事务 |
-| **工作区** | 标签页、脏标记、标签溢出提示、可拖拽侧栏（160–420 px）、文件树（懒加载 / 过滤 / 当前文件高亮） |
-| **语法与主题** | Rust、JavaScript、TypeScript、TSX、Python、JSON、TOML、Markdown、C、C++；tree-sitter 后台解析；浅色/暗色主题、10/11/12/13/15 px 字号、60/80/100/120/160 列行宽参考线 |
-| **大文件** | ≤50 MB 可编辑并保持 TSF/IME；>50 MB 自动只读，UTF-8 走 mmap + 稀疏行索引；100 MB 实测可用 |
-| **界面与更新** | 原生标题栏、统一应用内对话框、命令面板、可重绑快捷键；应用内检查/下载/SHA-256 校验/安装更新 |
-| **分发** | 便携 zip、Inno Setup 安装包、`SHA256SUMS.txt`；支持安装版与便携版分别自更新 |
+| **Markdown 写作** | 即时 / 分栏 / 阅读 / 源码四种视图；YAML Frontmatter 卡片；本地相对路径图片；可点击任务列表复选框（写回源文件）；实时大纲；字数与阅读时长统计 |
+| **工作区** | 多标签页（未保存 / 只读 / 已保存状态点，标签栏支持横向滚动与中键关闭）；左侧活动栏与可拖拽侧栏；文件目录树与实时筛选；实时文档大纲跳转；文件夹全文检索 |
+| **大文件** | 超过 50 MB 自动只读零拷贝 mmap（Windows `CreateFileMappingW` + 稀疏行索引 + `uniform_list` 虚拟滚动）；UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030；保留 CRLF/LF |
+| **外观与主题** | 4×2 明暗配色（翡翠绿 Emerald、极简黑白 Mono、护眼纸感 Solarized、暗夜紫粉 Dracula）；可选液态玻璃外壳；中/英双语实时切换 |
+| **编辑器与工具** | 文档内查找与替换、专注模式、导出独立 HTML、可自定义快捷键、拖放文件打开、内置写作指南（`--sample`） |
+| **渲染与性能** | GPUI + Direct3D 11；Tree-sitter 语法高亮；DirectWrite 2D 对称抗锯齿与中文字体回退；最小化时 DXGI 显存回收 |
 
-## 截图
+## Markdown 视图模式
 
-<table>
-  <tr>
-    <td width="50%" align="center"><img src="docs/ui/nib-dark-tree-100.png" alt="文件树与多标签"><br><sub>文件树、过滤与多标签</sub></td>
-    <td width="50%" align="center"><img src="docs/ui/nib-dark-multitab-100.png" alt="正则查找替换"><br><sub>字面量 / 正则查找替换</sub></td>
-  </tr>
-  <tr>
-    <td width="50%" align="center"><img src="docs/ui/nib-light-welcome-100.png" alt="欢迎页"><br><sub>欢迎页、最近文件与快捷键提示</sub></td>
-    <td width="50%" align="center"><img src="docs/ui/nib-dark-unsaved-100.png" alt="未保存确认对话框"><br><sub>统一的应用内对话框与未保存确认</sub></td>
-  </tr>
-</table>
+| 模式 | 说明 |
+| --- | --- |
+| **即时（Live）** | Typora 风格块级即时渲染。点击任意段落、标题、表格或代码块即可原地编辑，按 `Esc` 返回渲染态；支持 YAML Frontmatter 卡片、本地相对路径图片与可点击任务列表复选框（写回源文件）。 |
+| **分栏（Split）** | 左侧语法高亮源码，右侧实时渲染预览。 |
+| **阅读（Read）** | 居中阅读纸面，支持划词复制与任务复选框交互。 |
+| **源码（Source）** | 纯文本 / 代码编辑器，Tree-sitter 语法高亮。 |
 
-## 下载
+## 外观、主题与设置
 
-[**下载最新版 v0.1.3 →**](https://github.com/yanxici/Nib/releases/latest)
+- **4×2 明暗配色**：翡翠绿（Emerald）、极简黑白（Mono）、护眼纸感（Solarized）、暗夜紫粉（Dracula），每套主题均支持浅色 / 暗色切换。
+- **液态玻璃外壳（Liquid Glass Shell）**：在「设置 → 外观与主题」中开关。开启后标题栏与侧栏启用半透明玻璃与双角环境光晕，正文画布始终保持不透明、清晰可读。
+- **文字渲染与动效**：文字渲染可选柔和灰度 / 锐利次像素；界面动效可选跟随系统 / 流畅弹簧 / 减少动效。
+- **排版与编辑参数**：阅读字号、源码字号、阅读最大宽度、Markdown 默认模式、自动换行、源码模式显示行号。
+- **自定义快捷键**：在「设置 → 快捷键」中点击组合键输入框并直接按下新按键，即可录制修改 17 项核心快捷键；冲突与系统保留键实时校验，支持单项重置与一键恢复默认，修改后自动写入 `settings.json`。
+- **语言与持久化**：简体中文（`zh-CN`）与 English（`en-US`）实时切换；设置与会话以原子写入的 JSON 保存。便携模式保存在程序旁的 `NibData/`，默认路径为 `%APPDATA%\Nib-v2`，无 `APPDATA` 时回退到 `~/.config/nib-v2`。
 
-| 方式 | 文件 | 说明 |
-| --- | --- | --- |
-| 便携版 | `Nib-0.1.3-portable.zip` | 解压即用。设置、会话与数据保存在程序旁的 `NibData\` |
-| 安装版 | `Nib-Setup-0.1.3.exe` | 安装到 `%LOCALAPPDATA%\Programs\Nib`，设置保存在 `%APPDATA%\Nib` |
-| 校验 | `SHA256SUMS.txt` | 下载后可用 `Get-FileHash -Algorithm SHA256` 校验 |
+## 工作区与大文件
 
-> [!WARNING]
-> 当前 release 未做代码签名。Windows SmartScreen 可能显示「未知发布者」，选择「更多信息 → 仍要运行」即可。
+- 多标签页显示未保存 / 只读 / 已保存状态点；标题栏标签栏支持底部细水平滚动条与鼠标滚轮横向滚动，中键可直接关闭标签，标签溢出时右侧新建 / 打开按钮与窗口控制区保持锁定、不被挤压或丢失。
+- 左侧活动栏提供文件树、文档大纲与文件夹搜索；侧栏可拖拽调整宽度，文件树支持实时筛选。
+- 文档大纲随编辑实时更新，点击标题即可跳转；文件夹全文检索可直接定位命中位置。
+- 超过 50 MB 的文件自动以只读模式打开：Windows 下使用 `CreateFileMappingW` 零拷贝内存映射，配合稀疏行索引与 `uniform_list` 虚拟滚动，实现大文件秒开与平滑滚动。
+- 完整支持 UTF-8、UTF-8 BOM、UTF-16 LE/BE、GB18030 编码检测，并保留 CRLF/LF 行尾。
+- 支持专注模式（`Ctrl+Shift+Z`）、文档内查找与替换（`Ctrl+F`）、导出独立 HTML、拖放文件打开，以及通过 `--sample` 打开内置写作指南。
 
-Nib 默认在启动时检查更新，也可以在设置中关闭，或按 `Ctrl+Shift+U` 手动检查。安装版会下载并校验 `Nib-Setup-*.exe` 后静默启动安装器；便携版会下载 zip，退出后在原目录替换文件。
+## 技术架构
+
+- **语言与运行时**：Rust（Edition 2024）+ GPUI（`gpui 0.3` / `gpui-component 1.0`），Direct3D 11 原生 GPU 渲染，无 Electron、无 WebView。
+- **语法高亮**：Tree-sitter 覆盖 Markdown、Rust、JavaScript、TypeScript、TSX、Python、TOML、YAML、C、C++、Bash、HTML、CSS、SQL、Go、Diff。
+- **Windows 底层补丁**：
+  - `vendor/gpui_platform_windows`：DirectWrite 2D 对称抗锯齿、ClearType 对比度钳制、现代中文字体回退链、保留 500/600 字重。
+  - `vendor/gpui_renderer_d3d11`：最小化时 DXGI 显存回收。
 
 ## 快捷键
 
-| 操作 | 默认快捷键 |
+| 操作 | 快捷键 |
 | --- | --- |
 | 新建 / 打开 / 保存 / 另存为 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` |
-| 查找 / 替换 / 转到行 | `Ctrl+F` / `Ctrl+H` / `Ctrl+G` |
-| 命令面板 / 设置 | `Ctrl+Shift+P` / `Ctrl+,` |
-| 下一个 / 上一个标签 | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
-| 关闭标签 | `Ctrl+W` |
-| 切换浅色/暗色 | `Ctrl+Shift+D` |
-| 检查更新 | `Ctrl+Shift+U` |
-| 添加光标 / 列选择 | `Alt+点击` / `Alt+拖动` |
-| 缩进 / 反缩进 | `Tab` / `Shift+Tab` |
+| 关闭当前标签 | `Ctrl+W` |
+| 文档内查找与替换 | `Ctrl+F` |
+| 循环切换即时 / 分栏 / 阅读 / 源码模式 | `Ctrl+/` |
+| 切换专注模式 | `Ctrl+Shift+Z` |
+| 切换浅色 / 暗色主题 | `Ctrl+Shift+D` |
+| 展开 / 收起左侧边栏 | `Ctrl+Shift+B` |
+| 打开设置 | `Ctrl+,` |
+| 导出独立 HTML | `Ctrl+Shift+E` |
+| Markdown 加粗 / 斜体 | `Ctrl+B` / `Ctrl+I` |
+| 切换一 / 二 / 三级标题 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+| 关闭弹窗 / 关闭查找 / 提交当前编辑块 / 退出专注模式 | `Esc` |
 
-所有可配置动作都可以在设置页重新绑定，修改立即写入本地的 `settings.toml`。
+> 以上 17 项组合键均可在「设置 → 快捷键」中自定义；`Esc` 为固定行为键。
 
 ## 从源码构建
 
 ### 环境要求
 
-- Windows 11 x64（当前发布只在 Windows 11 26200 上验证；Windows 10 尚未实机验证）
-- Rust stable（仓库通过 `rust-toolchain.toml` 固定为 stable）
+- Windows 11 x64
+- Rust（Edition 2024，最低版本见 `Cargo.toml` 中的 `rust-version`）
 - Visual Studio 2022 Build Tools，勾选「使用 C++ 的桌面开发」与 Windows SDK
 
-### 构建与运行
+### 开发运行
 
 ```powershell
-cargo build -p nib-app --release
-target\release\nib-app.exe
+cargo run -p nib-desktop
 
-# 以暗色主题启动
-target\release\nib-app.exe --theme=dark
+# 打开内置写作指南
+cargo run -p nib-desktop -- --sample
 
-# 启动时打开指定文件
-$env:NIB_OPEN_PATH = "D:\path\to\file.txt"
-target\release\nib-app.exe
+# 打开欢迎页
+cargo run -p nib-desktop -- --welcome
+
+# 直接打开文件或目录
+cargo run -p nib-desktop -- D:\path\to\notes.md
+cargo run -p nib-desktop -- D:\path\to\notes
 ```
 
-### 打包
+### 发布构建
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke_install.ps1
+cargo build -p nib-desktop --release
+cargo build -p nib-desktop --profile dist
 ```
 
-`scripts\package.ps1` 会生成 `dist\Nib-0.1.3-portable.zip`、`dist\Nib-Setup-0.1.3.exe` 和 `dist\SHA256SUMS.txt`，并运行便携版冒烟测试。生成安装包需要安装 Inno Setup 6；找不到 `ISCC.exe` 时脚本只会生成便携包并给出警告。
+构建产物为 `target\release\Nib.exe`（`release`）或 `target\dist\Nib.exe`（`dist`）。
 
-### 检查
+### 校验与测试
 
 ```powershell
 cargo fmt --all -- --check
@@ -140,33 +123,23 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-也可以运行 `scripts\ci.ps1 -SkipBench` 一次完成格式化、Clippy 和测试。完整的 `scripts\ci.ps1` 还会执行 Criterion 基准门禁，对共享桌面的负载比较敏感，原始数据保存在 `docs/metrics/`。
-
-## 性能
-
-| 场景 | 实测 | 说明 |
-| --- | ---: | --- |
-| 便携包 / 安装包 | 1.9 MB / 3.2 MB | v0.1.3 release |
-| 100 MB 只读文档加载 | 6.9–10.2 ms | mmap + 稀疏行索引；不含首帧 |
-| 100 MB 只读空闲 Private | 19.2–20.8 MB | 应用内采样 |
-| 10 万行连续输入 | render p95 5.3–7.8 ms；key p95 8.7–13.2 ms | 三次复测区间 |
-| 10 万行滚动 | render p95 9.2–9.5 ms；key p95 9.0–10.2 ms | 同上 |
-
-测试机为 i5-1340P、Windows 11 26200、150% 缩放、共享桌面；完整原始数据见 `docs/metrics/`，里程碑报告见 `docs/m4-report.md`。冷启动仍有优化空间：当前 p50 约 314 ms，目标是 ≤200 ms。
-
 ## 项目结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `crates/nib-core/` | Rope 缓冲区、文本位置、行索引、查找/替换 |
-| `crates/nib-syntax/` | tree-sitter 工作线程与可见行样式 |
-| `crates/nib-app/` | Win32 + Direct2D/DirectWrite + TSF 编辑器、对话框、设置与更新器 |
-| `crates/nib-ui/` | M0 设计验证、主题解析与视口测试（非发布运行时） |
-| `ui/tokens.slint` | 颜色、字号、间距、圆角等设计 token 的单一来源 |
-| `scripts/` | 构建、打包、冒烟、基准、截图与 UI 检查脚本 |
-| `docs/` | M0–M4 报告、性能数据、截图与已知缺口 |
+| `crates/nib-core/` | 核心文本缓冲区、位置/行索引等底层结构 |
+| `crates/nib-app-core/` | 文档加载与编码检测、>50 MB mmap 只读引擎、原子保存、目录树与文件夹搜索、设置与会话持久化 |
+| `crates/nib-markdown/` | Markdown 块切分、大纲提取、字数/阅读时长统计、任务复选框写回、独立 HTML 导出 |
+| `crates/nib-ui-kit/` | 设计 token、4×2 主题与液态玻璃调色板、品牌标识、图标、动效、中英文 i18n |
+| `crates/nib-ui/` | GPUI 主工作台（标题栏、活动栏、侧栏、欢迎页、即时/分栏/阅读/源码与大文件视图、设置弹窗、状态栏） |
+| `crates/nib-desktop/` | 桌面可执行入口、内嵌字体（JetBrains Mono）与图标资源打包 |
+| `vendor/` | Windows 平台与 D3D11 渲染最小补丁（`gpui_platform_windows`、`gpui_renderer_d3d11`） |
 
 ## 文档
+
+### 历史文档（v0.1.x Win32/Direct2D 归档）
+
+> 以下文档记录 Nib v0.1.x（Win32 + Direct2D + DirectWrite + TSF 运行时）的设计决策、里程碑报告与实测数据，仅作历史归档，不代表 v0.2.0 的 GPUI 架构与当前能力。
 
 - [M0：渲染运行时决策](docs/m0-spike.md)
 - [M1：编辑与大文件](docs/m1-report.md)
@@ -174,20 +147,18 @@ cargo test --workspace
 - [M3：语法与主题](docs/m3-report.md)
 - [M4：打磨与发布](docs/m4-report.md)
 - [UI 审核与截图证据](docs/ui-review.md)
-- [已知缺口](docs/known-gaps.md)
+- [已知缺口与实测归档](docs/known-gaps.md)
 
 ## 已知限制
 
-- 目前只在 Windows 11 26200 上做过完整实机验证，尚未覆盖 Windows 10 与全新机器安装。
-- 发布文件未做 Authenticode 签名，SmartScreen 会提示未知发布者。
-- 超过 50 MB 的文件自动只读；暂时没有手动解除只读的入口。
-- 超过 16 MB 的文件不做语法高亮；超过 32 MB 只能查找，不能替换。
-- 冷启动 p50 约 314 ms，尚未达到 200 ms 目标；100 MB 滚动帧间隔 p95 仍未稳定低于 16.7 ms。
-- 还没有插件系统、多窗口、拆分编辑和完整无障碍树。
+- 当前主要面向 Windows 11；尚未在 Windows 10 与全新机器上完成全面验证。
+- 超过 50 MB 的文件自动以只读 mmap 模式打开，暂不提供手动解除只读的入口。
+- 尚未提供插件系统、多窗口、拆分编辑与完整无障碍树。
+- 液态玻璃外壳仅作用于标题栏与侧栏等外壳区域，正文画布始终保持不透明。
 
 ## 参与贡献
 
-Issues 和 PR 都欢迎。提交前建议运行：
+Issues 和 PR 都欢迎。提交前请运行：
 
 ```powershell
 cargo fmt --all -- --check
@@ -195,10 +166,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-涉及 UI 的改动请尽量附上截图，并确认 `scripts\ui_check.py` 的 DPI 像素检查仍然通过。
-
 ## 许可证
 
 以 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可发布，任选其一。
 
-<p align="center"><sub>Nib —— 用 Rust 写给 Windows 的一支笔。</sub></p>
+*Nib —— 用 Rust 写给 Windows 的一支笔。*

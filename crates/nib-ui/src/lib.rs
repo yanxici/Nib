@@ -1,14 +1,14 @@
-//! Slint view layer for Nib.
-//!
-//! The UI receives only the visible rows, never the whole document. All
-//! document edits cross into `nib-core` through the callbacks wired in
-//! `nib-app`.
+mod activity_bar;
+mod doc_tab;
+mod live_view;
+mod overlays;
+mod sample;
+mod shortcuts_state;
+mod sidebar;
+mod status_bar;
+mod title_bar;
+mod welcome;
+mod workspace;
 
-slint::include_modules!();
-
-pub mod input;
-pub mod probe;
-pub mod theme;
-pub mod viewport;
-
-pub use viewport::{LineSource, SyntheticSource, VecSource, Viewport};
+pub use nib_ui_kit::icons::Ico;
+pub use workspace::WorkspaceView;

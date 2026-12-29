@@ -1,0 +1,16 @@
+[package]
+name = "nib-app-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+encoding_rs.workspace = true
+memchr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

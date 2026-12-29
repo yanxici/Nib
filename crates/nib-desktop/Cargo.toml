@@ -1,0 +1,16 @@
+[package]
+name = "nib-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "Nib"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+nib-ui.workspace = true
+nib-ui-kit.workspace = true

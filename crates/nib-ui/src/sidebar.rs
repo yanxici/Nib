@@ -1,0 +1,534 @@
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use nib_app_core::{FileEntry, list_directory};
+use nib_ui_kit::{
+    i18n::{Key, Locale, fill, t},
+    icons::{Ico, glyph, icon_button},
+    primitives::{drawer_header, empty_state, top_highlight},
+    theme::{
+        FILE_ROW_H, FONT_MONO, ICON_XS, LINE_2XS, LINE_XS, OUTLINE_ROW_H, Palette, RADIUS_LG,
+        RADIUS_MD, TEXT_2XS, TEXT_3XS, TEXT_XS, WEIGHT_UI_LABEL, alpha,
+    },
+    ui_kit::*,
+};
+
+use crate::workspace::{LeftPanel, WorkspaceView};
+
+struct FlatTreeRow {
+    entry: FileEntry,
+    depth: usize,
+    expanded: bool,
+}
+
+fn collect_tree_rows(
+    dir: &Path,
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    filter: &str,
+    out: &mut Vec<FlatTreeRow>,
+) {
+    if depth > 6 || out.len() > 600 {
+        return;
+    }
+    for entry in list_directory(dir) {
+        let is_exp = entry.is_dir && expanded.contains(&entry.path);
+        let name_matches =
+            filter.is_empty() || entry.name.to_lowercase().contains(&filter.to_lowercase());
+        if entry.is_dir {
+            if filter.is_empty() || name_matches || is_exp {
+                let path = entry.path.clone();
+                out.push(FlatTreeRow {
+                    entry,
+                    depth,
+                    expanded: is_exp,
+                });
+                if is_exp {
+                    collect_tree_rows(&path, depth + 1, expanded, filter, out);
+                }
+            }
+        } else if name_matches {
+            out.push(FlatTreeRow {
+                entry,
+                depth,
+                expanded: false,
+            });
+        }
+    }
+}
+
+pub fn render_sidebar(
+    view: &WorkspaceView,
+    panel: LeftPanel,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let inner = match panel {
+        LeftPanel::Files => render_files_panel(view, p, lang, cx),
+        LeftPanel::Outline => render_outline_panel(view, p, lang, cx),
+        LeftPanel::Search => render_search_panel(view, p, lang, cx),
+    };
+
+    let mut shell = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .w_full()
+        .h_full()
+        .min_h_0()
+        .bg(p.glass_rail);
+
+    if p.glass {
+        shell = shell
+            .rounded(px(RADIUS_LG + 2.))
+            .border_1()
+            .border_color(p.glass_edge)
+            .shadow(p.shadow_card())
+            .overflow_hidden()
+            .child(top_highlight(p));
+    } else {
+        shell = shell.border_r_1().border_color(p.hairline());
+    }
+
+    shell.child(inner)
+}
+
+fn render_files_panel(
+    view: &WorkspaceView,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let header = drawer_header(p, Ico::FolderTree, t(lang, Key::NavFiles), None).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                icon_button(
+                    "files-open-folder",
+                    Ico::FolderOpen,
+                    t(lang, Key::TipOpenFolder),
+                    p.muted,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.prompt_open_folder(window, cx);
+                })),
+            )
+            .child(
+                icon_button(
+                    "files-refresh",
+                    Ico::RefreshCw,
+                    t(lang, Key::TipRefreshTree),
+                    p.muted,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tree_revision = this.tree_revision.wrapping_add(1);
+                    cx.notify();
+                })),
+            ),
+    );
+
+    let Some(root) = view.session.workspace_folder.clone() else {
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(empty_state(
+                        p,
+                        Ico::FolderOpen,
+                        t(lang, Key::FilesEmptyTitle),
+                        t(lang, Key::FilesEmptyDesc),
+                    ))
+                    .child(
+                        Button::new("files-empty-pick")
+                            .primary()
+                            .small()
+                            .label(t(lang, Key::FilesOpenFolderBtn))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prompt_open_folder(window, cx);
+                            })),
+                    ),
+            );
+    };
+
+    let folder_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string());
+    let filter_text = view.file_filter_input.read(cx).value().to_string();
+    let mut rows = Vec::new();
+    collect_tree_rows(&root, 0, &view.expanded_dirs, &filter_text, &mut rows);
+
+    let active_path = view.active_tab().and_then(|t| t.path.clone());
+
+    let mut list_body = div()
+        .id("nib-file-tree-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_2()
+        .py_1()
+        .gap(px(1.));
+
+    for (i, row) in rows.into_iter().enumerate() {
+        let is_selected = active_path.as_ref() == Some(&row.entry.path);
+        let path_clone = row.entry.path.clone();
+        let is_dir = row.entry.is_dir;
+        let indent = (row.depth as f32) * 14.;
+
+        let item = div()
+            .id(("tree-row", i))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(FILE_ROW_H))
+            .pl(px(8. + indent))
+            .pr(px(8.))
+            .rounded(px(RADIUS_MD))
+            .cursor_pointer()
+            .text_size(px(TEXT_XS))
+            .line_height(px(LINE_XS))
+            .font_weight(if is_selected {
+                WEIGHT_UI_LABEL
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if is_selected { p.text } else { p.body })
+            .when(is_selected, |d| {
+                d.bg(p.selected)
+                    .border_1()
+                    .border_color(alpha(p.accent, 0.28))
+            })
+            .when(!is_selected, |d| {
+                d.hover(move |s| s.bg(p.hover).text_color(p.text))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if is_dir {
+                    if !this.expanded_dirs.remove(&path_clone) {
+                        this.expanded_dirs.insert(path_clone.clone());
+                    }
+                    cx.notify();
+                } else {
+                    this.open_file_path(path_clone.clone(), window, cx);
+                }
+            }))
+            .when(is_dir, |d| {
+                d.child(glyph(
+                    if row.expanded {
+                        Ico::ChevronDown
+                    } else {
+                        Ico::ChevronRight
+                    },
+                    11.5,
+                    p.muted,
+                ))
+                .child(glyph(
+                    if row.expanded {
+                        Ico::FolderOpen
+                    } else {
+                        Ico::Folder
+                    },
+                    ICON_XS,
+                    p.accent,
+                ))
+            })
+            .when(!is_dir, |d| {
+                d.child(div().w(px(11.5)).flex_none()).child(glyph(
+                    if row.entry.is_markdown {
+                        Ico::BookOpen
+                    } else {
+                        Ico::FileText
+                    },
+                    ICON_XS,
+                    if row.entry.is_markdown {
+                        p.brand
+                    } else {
+                        p.muted
+                    },
+                ))
+            })
+            .child(div().min_w_0().flex_1().truncate().child(row.entry.name));
+
+        list_body = list_body.child(item);
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(header)
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(6.))
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .child(glyph(Ico::FolderOpen, 12., p.accent))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(TEXT_2XS))
+                        .font_weight(WEIGHT_UI_LABEL)
+                        .text_color(p.muted)
+                        .child(folder_name),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px_2()
+                .pb_1()
+                .child(Input::new(&view.file_filter_input).small()),
+        )
+        .child(list_body)
+}
+
+fn render_outline_panel(
+    view: &WorkspaceView,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let headings = view
+        .active_tab()
+        .map(|t| t.outline.clone())
+        .unwrap_or_default();
+    let header = drawer_header(
+        p,
+        Ico::ListTree,
+        t(lang, Key::NavOutline),
+        Some(headings.len()),
+    );
+
+    if headings.is_empty() {
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(empty_state(
+                p,
+                Ico::ListTree,
+                t(lang, Key::OutlineEmptyTitle),
+                t(lang, Key::OutlineEmptyDesc),
+            ));
+    }
+
+    let mut body = div()
+        .id("nib-outline-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .px_2()
+        .py_2()
+        .gap(px(2.));
+
+    for (idx, h) in headings.into_iter().enumerate() {
+        let indent = (h.level.saturating_sub(1) as f32) * 12.;
+        let byte_start = h.byte_start;
+        let line_no = h.line;
+        let badge = format!("H{}", h.level);
+
+        body = body.child(
+            div()
+                .id(("outline-h", idx))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(OUTLINE_ROW_H))
+                .pl(px(8. + indent))
+                .pr(px(8.))
+                .rounded(px(RADIUS_MD))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.jump_to_heading(byte_start, line_no, window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(FONT_MONO)
+                        .text_size(px(TEXT_3XS))
+                        .text_color(if h.level == 1 { p.brand } else { p.faint })
+                        .child(badge),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(LINE_XS))
+                        .font_weight(if h.level <= 2 {
+                            WEIGHT_UI_LABEL
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if h.level == 1 { p.text } else { p.body })
+                        .child(h.title),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(header)
+        .child(body)
+}
+
+fn render_search_panel(
+    view: &WorkspaceView,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let query = view.folder_search_input.read(cx).value().to_string();
+    let header = drawer_header(
+        p,
+        Ico::Search,
+        t(lang, Key::NavSearch),
+        if query.trim().is_empty() {
+            None
+        } else {
+            Some(view.folder_search_hits.len())
+        },
+    );
+
+    let body: AnyElement = if view.session.workspace_folder.is_none() {
+        empty_state(
+            p,
+            Ico::FolderOpen,
+            t(lang, Key::FilesEmptyTitle),
+            t(lang, Key::FilesEmptyDesc),
+        )
+        .into_any_element()
+    } else if query.trim().is_empty() {
+        empty_state(
+            p,
+            Ico::Search,
+            t(lang, Key::SearchEmptyTitle),
+            t(lang, Key::SearchEmptyDesc),
+        )
+        .into_any_element()
+    } else if view.folder_search_hits.is_empty() {
+        empty_state(p, Ico::Search, t(lang, Key::SearchNoMatches), query).into_any_element()
+    } else {
+        let mut list = div()
+            .id("nib-folder-search-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_2()
+            .py_1()
+            .gap(px(4.));
+
+        list = list.child(
+            div()
+                .px_2()
+                .pb_1()
+                .font_family(FONT_MONO)
+                .text_size(px(TEXT_3XS))
+                .text_color(p.muted)
+                .child(fill(
+                    t(lang, Key::SearchHitsCount),
+                    &[("n", &view.folder_search_hits.len().to_string())],
+                )),
+        );
+
+        for (idx, hit) in view.folder_search_hits.iter().enumerate() {
+            let path = hit.path.clone();
+            let line = hit.line;
+            list = list.child(
+                div()
+                    .id(("search-hit", idx))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(RADIUS_MD))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_file_path(path.clone(), window, cx);
+                        this.jump_to_heading(0, line, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(TEXT_XS))
+                                    .font_weight(WEIGHT_UI_LABEL)
+                                    .text_color(p.text)
+                                    .child(hit.file_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(TEXT_3XS))
+                                    .text_color(p.accent)
+                                    .child(format!(":{}", hit.line)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(FONT_MONO)
+                            .text_size(px(TEXT_2XS))
+                            .line_height(px(LINE_2XS))
+                            .text_color(p.muted)
+                            .child(hit.preview.clone()),
+                    ),
+            );
+        }
+        list.into_any_element()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .child(header)
+        .child(
+            div()
+                .flex_none()
+                .p_2()
+                .child(Input::new(&view.folder_search_input).small()),
+        )
+        .child(body)
+}

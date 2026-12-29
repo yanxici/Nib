@@ -1,0 +1,129 @@
+--- a/src/direct_write.rs
++++ b/src/direct_write.rs
+@@ -50,6 +50,45 @@
+     }
+ }
+ 
++// Portix patch: systems tuned via Windows ClearType Tuner can report extreme
++// DirectWrite contrast/gamma values (e.g. contrast 4.0 vs the 0.5 baseline),
++// which bloats or washes out stems in GPUI's D3D11 glyph shaders. Keep gamma
++// inside the standard [1.8, 2.2] DirectWrite band, and keep grayscale/subpixel
++// enhanced contrast inside balanced, crisp bounds.
++const DEFAULT_GAMMA: f32 = 1.8;
++const MIN_GAMMA: f32 = 1.8;
++const MAX_GAMMA: f32 = 2.2;
++const DEFAULT_GRAYSCALE_CONTRAST: f32 = 0.55;
++const MIN_GRAYSCALE_CONTRAST: f32 = 0.40;
++const MAX_GRAYSCALE_CONTRAST: f32 = 0.65;
++const DEFAULT_SUBPIXEL_CONTRAST: f32 = 0.45;
++const MIN_SUBPIXEL_CONTRAST: f32 = 0.25;
++const MAX_SUBPIXEL_CONTRAST: f32 = 0.50;
++
++fn clamp_gamma(raw: f32) -> f32 {
++    if raw.is_finite() {
++        raw.clamp(MIN_GAMMA, MAX_GAMMA)
++    } else {
++        DEFAULT_GAMMA
++    }
++}
++
++fn clamp_grayscale_contrast(raw: f32) -> f32 {
++    if raw.is_finite() {
++        raw.clamp(MIN_GRAYSCALE_CONTRAST, MAX_GRAYSCALE_CONTRAST)
++    } else {
++        DEFAULT_GRAYSCALE_CONTRAST
++    }
++}
++
++fn clamp_subpixel_contrast(raw: f32) -> f32 {
++    if raw.is_finite() {
++        raw.clamp(MIN_SUBPIXEL_CONTRAST, MAX_SUBPIXEL_CONTRAST)
++    } else {
++        DEFAULT_SUBPIXEL_CONTRAST
++    }
++}
++
+ /// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
+ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
+     static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
+@@ -58,10 +97,12 @@
+         let params: IDWriteRenderingParams1 =
+             factory.CreateRenderingParams().unwrap().cast().unwrap();
+         FontRenderingParams {
+-            gamma_ratios: gpui::get_gamma_correction_ratios(params.GetGamma()),
+-            grayscale_enhanced_contrast: params.GetGrayscaleEnhancedContrast(),
++            gamma_ratios: gpui::get_gamma_correction_ratios(clamp_gamma(params.GetGamma())),
++            grayscale_enhanced_contrast: clamp_grayscale_contrast(
++                params.GetGrayscaleEnhancedContrast(),
++            ),
+             #[cfg(feature = "d3d11")]
+-            subpixel_enhanced_contrast: params.GetEnhancedContrast(),
++            subpixel_enhanced_contrast: clamp_subpixel_contrast(params.GetEnhancedContrast()),
+             #[cfg(feature = "d3d11")]
+             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
+         }
+@@ -742,31 +783,16 @@
+ 
+     fn rendering_mode(
+         &self,
+-        params: &RenderGlyphParams,
++        _params: &RenderGlyphParams,
+     ) -> Result<(DWRITE_RENDERING_MODE1, DWRITE_GRID_FIT_MODE)> {
+-        let font = &self.fonts[params.font_id.0];
+-        let mut rendering_mode = DWRITE_RENDERING_MODE1::default();
+-        let mut grid_fit_mode = DWRITE_GRID_FIT_MODE::default();
+-        unsafe {
+-            font.font_face.GetRecommendedRenderingMode(
+-                params.font_size.as_f32() * params.scale_factor,
+-                96.0,
+-                96.0,
+-                None,
+-                false,
+-                DWRITE_OUTLINE_THRESHOLD_ANTIALIASED,
+-                DWRITE_MEASURING_MODE_NATURAL,
+-                None,
+-                &mut rendering_mode,
+-                &mut grid_fit_mode,
+-            )?;
+-        }
+-        // We rasterize into bitmaps, which outline rendering can't produce.
+-        let rendering_mode = match rendering_mode {
+-            DWRITE_RENDERING_MODE1_OUTLINE => DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+-            mode => mode,
+-        };
+-        Ok((rendering_mode, grid_fit_mode))
++        // Portix patch: force 2D symmetric antialiasing (`NATURAL_SYMMETRIC` +
++        // font-defined `GRID_FIT_MODE_DEFAULT`, matching Chromium/Skia/VS Code)
++        // instead of letting DirectWrite's `GetRecommendedRenderingMode` drop
++        // small CJK/UI sizes down to 1D `NATURAL` (no vertical smoothing).
++        Ok((
++            DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
++            DWRITE_GRID_FIT_MODE_DEFAULT,
++        ))
+     }
+ 
+     fn glyph_analysis(
+@@ -2496,4 +2522,22 @@
+         assert_eq!(converter.utf8_ix_for_utf16_ix(1), 2);
+         assert_eq!(converter.utf16_to_utf8.capacity(), capacity);
+     }
+-}
++
++    #[test]
++    fn test_clamp_rendering_params_caps_extreme_cleartype_values() {
++        assert_eq!(super::clamp_gamma(1.0), 1.8);
++        assert_eq!(super::clamp_gamma(2.0), 2.0);
++        assert_eq!(super::clamp_gamma(3.0), 2.2);
++        assert_eq!(super::clamp_gamma(f32::NAN), 1.8);
++
++        assert_eq!(super::clamp_grayscale_contrast(4.0), 0.65);
++        assert_eq!(super::clamp_grayscale_contrast(0.0), 0.40);
++        assert_eq!(super::clamp_grayscale_contrast(0.55), 0.55);
++        assert_eq!(super::clamp_grayscale_contrast(f32::NAN), 0.55);
++
++        assert_eq!(super::clamp_subpixel_contrast(4.0), 0.50);
++        assert_eq!(super::clamp_subpixel_contrast(0.0), 0.25);
++        assert_eq!(super::clamp_subpixel_contrast(0.42), 0.42);
++        assert_eq!(super::clamp_subpixel_contrast(f32::INFINITY), 0.45);
++    }
++}

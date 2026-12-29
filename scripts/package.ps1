@@ -1,6 +1,7 @@
 param(
     [switch]$SkipBuild,
-    [switch]$SkipPortableSmoke
+    [ValidateSet("dist", "release")]
+    [string]$Profile = "dist"
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,37 +12,74 @@ $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
 if (-not (Test-Path -LiteralPath $cargo)) {
     $cargo = "cargo"
 }
+
+$cargoTomlPath = Join-Path $root "Cargo.toml"
+if (-not (Test-Path -LiteralPath $cargoTomlPath)) {
+    throw "missing $cargoTomlPath"
+}
+$cargoToml = Get-Content -LiteralPath $cargoTomlPath -Raw
+$workspacePackageMatch = [regex]::Match(
+    $cargoToml,
+    '(?ms)^[ \t]*\[workspace\.package\][ \t]*\r?\n(?<body>.*?)(?=^[ \t]*\[|\z)'
+)
+if (-not $workspacePackageMatch.Success) {
+    throw "could not find [workspace.package] in $cargoTomlPath"
+}
+$versionMatch = [regex]::Match(
+    $workspacePackageMatch.Groups["body"].Value,
+    '(?m)^[ \t]*version[ \t]*=[ \t]*"(?<version>[^"]+)"'
+)
+if (-not $versionMatch.Success) {
+    throw "could not parse [workspace.package].version from $cargoTomlPath"
+}
+$version = $versionMatch.Groups["version"].Value.Trim()
+if ([string]::IsNullOrWhiteSpace($version)) {
+    throw "parsed empty [workspace.package].version from $cargoTomlPath"
+}
+
 if (-not $SkipBuild) {
-    & $cargo build -p nib-app --release
+    if ($Profile -eq "release") {
+        $buildArgs = @("build", "-p", "nib-desktop", "--release")
+    } else {
+        $buildArgs = @("build", "-p", "nib-desktop", "--profile", "dist")
+    }
+    & $cargo @buildArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "release build failed"
+        throw "$Profile build failed"
     }
 }
 
-$exe = Join-Path $root "target\release\nib-app.exe"
-if (-not (Test-Path -LiteralPath $exe)) {
+$exe = Join-Path $root "target\$Profile\Nib.exe"
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "missing $exe"
 }
+$exeItem = Get-Item -LiteralPath $exe
+if ($exeItem.Length -le 0) {
+    throw "empty executable: $exe"
+}
+$fileVersion = $exeItem.VersionInfo.FileVersion
+Write-Host "Executable: $exe"
+Write-Host "Size: $($exeItem.Length) bytes"
+Write-Host "VersionInfo.FileVersion: $fileVersion"
 
-$version = "0.1.3"
-$dist = Join-Path $root "dist"
-$portableDir = Join-Path $dist "Nib-$version-portable"
-$portableZip = Join-Path $dist "Nib-$version-portable.zip"
-if (Test-Path -LiteralPath $portableDir) {
-    Remove-Item -LiteralPath $portableDir -Recurse -Force
+$icaclsOutput = (& icacls $exe) -join "`n"
+if ($LASTEXITCODE -ne 0) {
+    throw "icacls failed for $exe"
 }
-if (Test-Path -LiteralPath $portableZip) {
-    Remove-Item -LiteralPath $portableZip -Force
+if ($icaclsOutput -match '(?i)Low Mandatory Level|Untrusted Mandatory Level') {
+    Write-Host "Low integrity level detected on $exe; resetting to Medium"
+    & icacls $exe /setintegritylevel Medium | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "failed to set Medium integrity level on $exe"
+    }
+    $icaclsOutput = (& icacls $exe) -join "`n"
+    if ($LASTEXITCODE -ne 0) {
+        throw "icacls verification failed for $exe"
+    }
+    if ($icaclsOutput -match '(?i)Low Mandatory Level|Untrusted Mandatory Level') {
+        throw "integrity level is still low on $exe after repair"
+    }
 }
-New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $portableDir "NibData") | Out-Null
-Copy-Item -LiteralPath $exe -Destination (Join-Path $portableDir "Nib.exe") -Force
-Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination $portableDir -Force
-Copy-Item -LiteralPath (Join-Path $root "LICENSE-MIT") -Destination $portableDir -Force
-Copy-Item -LiteralPath (Join-Path $root "LICENSE-APACHE") -Destination $portableDir -Force
-Set-Content -LiteralPath (Join-Path $portableDir "portable.ini") -Value "[Nib]`nportable = true`n" -Encoding ascii
-Set-Content -LiteralPath (Join-Path $portableDir "NibData\README.txt") `
-    -Value "Nib portable data. settings.toml and session.toml are created here.`r`n" -Encoding ascii
 
 function Invoke-Sign {
     param([string]$Path)
@@ -73,14 +111,37 @@ function Invoke-Sign {
 }
 
 Invoke-Sign $exe
+
+$dist = Join-Path $root "dist"
+$portableDir = Join-Path $dist "Nib-$version-portable"
+$portableZip = Join-Path $dist "Nib-$version-portable.zip"
+if (Test-Path -LiteralPath $portableDir) {
+    Remove-Item -LiteralPath $portableDir -Recurse -Force
+}
+if (Test-Path -LiteralPath $portableZip) {
+    Remove-Item -LiteralPath $portableZip -Force
+}
+New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $portableDir "NibData") | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $portableDir "Nib.exe") -Force
+Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination $portableDir -Force
+Copy-Item -LiteralPath (Join-Path $root "LICENSE-MIT") -Destination $portableDir -Force
+Copy-Item -LiteralPath (Join-Path $root "LICENSE-APACHE") -Destination $portableDir -Force
+Set-Content -LiteralPath (Join-Path $portableDir "portable.ini") -Value "[Nib]`nportable = true`n" -Encoding ascii
+Set-Content -LiteralPath (Join-Path $portableDir "NibData\README.txt") `
+    -Value "Nib portable data. settings.json and session.json are created here.`r`n" -Encoding ascii
 Compress-Archive -Path $portableDir -DestinationPath $portableZip -CompressionLevel Optimal
 
-$isccCandidates = @(
-    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
-    (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
-    (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
-)
+$isccCandidates = @()
+if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $isccCandidates += Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
+}
+if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
+    $isccCandidates += Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+}
+if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+    $isccCandidates += Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"
+}
 $iscc = $isccCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if ($null -eq $iscc) {
     $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue
@@ -90,22 +151,13 @@ if ($null -eq $iscc) {
 }
 $setup = Join-Path $dist "Nib-Setup-$version.exe"
 if ($null -ne $iscc) {
-    & $iscc (Join-Path $root "packaging\nib.iss")
+    & $iscc "/DAppVersion=$version" "/DExeSource=$exe" (Join-Path $root "packaging\nib.iss")
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup failed"
     }
     Invoke-Sign $setup
 } else {
     Write-Warning "ISCC.exe not found; installer was not generated"
-}
-
-$portableSmoke = $null
-if (-not $SkipPortableSmoke) {
-    $smoke = Join-Path $root "target\m4-portable-smoke.json"
-    $portableExe = Join-Path $portableDir "Nib.exe"
-    powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "scripts\smoke_m4.ps1") `
-        -Exe $portableExe -Portable -KeepWork | Set-Content -LiteralPath $smoke -Encoding utf8
-    $portableSmoke = Get-Content -LiteralPath $smoke -Raw | ConvertFrom-Json
 }
 
 function Get-FileReport {
@@ -137,6 +189,8 @@ Set-Content -LiteralPath $sha256Path -Value ($sumLines -join "`n") -Encoding asc
 $report = [pscustomobject]@{
     generated_at = (Get-Date).ToString("o")
     version = $version
+    profile = $Profile
+    file_version = $fileVersion
     exe = Get-FileReport $exe
     portable_zip = Get-FileReport $portableZip
     installer = Get-FileReport $setup
@@ -150,8 +204,5 @@ $report = [pscustomobject]@{
         signed = -not [string]::IsNullOrWhiteSpace($env:NIB_CERT_SHA1) -or
             -not [string]::IsNullOrWhiteSpace($env:NIB_PFX_PATH)
     }
-    portable_smoke = $portableSmoke
 }
-$reportPath = Join-Path $root "docs\metrics\m4-package.json"
-$report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath -Encoding utf8
 $report | ConvertTo-Json -Depth 8
