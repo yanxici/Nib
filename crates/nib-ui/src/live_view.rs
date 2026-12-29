@@ -5,6 +5,7 @@ use nib_markdown::{BlockKind, insert_table_template};
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph, icon_button},
+    motion,
     primitives::{BadgeTone, badge_pill, surface_card},
     shortcuts::{ActionId, effective},
     theme::{
@@ -15,7 +16,8 @@ use nib_ui_kit::{
 };
 
 use crate::{
-    doc_tab::{DocTab, resolve_markdown_image},
+    doc_tab::{DocTab, TabSpecialState, resolve_markdown_image},
+    file_views::{render_hex_stage, render_loading_stage, render_unsupported_stage},
     workspace::WorkspaceView,
 };
 
@@ -24,30 +26,46 @@ pub fn render_editor_stage(
     tab_idx: usize,
     p: Palette,
     lang: Locale,
+    window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
     let tab = &view.tabs[tab_idx];
     let is_large = tab.is_large_read_only();
+    let is_special = tab.is_read_only_surface();
     let is_md = tab.is_markdown();
     let mode = tab.view_mode;
 
-    let show_toolbar = !view.focus_mode && !is_large && is_md && mode != ViewMode::Read;
-    let show_lossy_banner = !is_large && tab.decode_lossy;
+    let show_toolbar = !view.focus_mode && !is_special && is_md && mode != ViewMode::Read;
+    let show_lossy_banner = !is_special && tab.decode_lossy;
 
-    let body: AnyElement = if is_large {
-        render_large_file_view(tab, p, lang).into_any_element()
-    } else {
-        match mode {
-            ViewMode::Live if is_md => {
-                render_live_markdown(view, tab_idx, p, lang, cx).into_any_element()
+    let body: AnyElement = match &tab.special_state {
+        TabSpecialState::Loading { byte_len, progress } => {
+            render_loading_stage(tab, *byte_len, progress, p, lang, window, cx).into_any_element()
+        }
+        TabSpecialState::Unsupported(info) => {
+            render_unsupported_stage(tab, info, p, lang, window, cx).into_any_element()
+        }
+        TabSpecialState::HexInspect { info, hex, scroll } => {
+            render_hex_stage(tab, info, hex, scroll, p, lang, cx).into_any_element()
+        }
+        TabSpecialState::None => {
+            if is_large {
+                render_large_file_view(tab, p, lang).into_any_element()
+            } else {
+                match mode {
+                    ViewMode::Live if is_md => {
+                        render_live_markdown(view, tab_idx, p, lang, cx).into_any_element()
+                    }
+                    ViewMode::Split if is_md => {
+                        render_split_markdown(view, tab_idx, p, cx).into_any_element()
+                    }
+                    ViewMode::Read if is_md => {
+                        render_read_markdown(view, tab_idx, p, cx).into_any_element()
+                    }
+                    _ => render_source_editor(tab, p, view.settings.editor_font_size)
+                        .into_any_element(),
+                }
             }
-            ViewMode::Split if is_md => {
-                render_split_markdown(view, tab_idx, p, cx).into_any_element()
-            }
-            ViewMode::Read if is_md => {
-                render_read_markdown(view, tab_idx, p, cx).into_any_element()
-            }
-            _ => render_source_editor(tab, p, view.settings.editor_font_size).into_any_element(),
         }
     };
 
@@ -73,6 +91,31 @@ pub fn render_editor_stage(
             });
     }
 
+    let state_key: u64 = match &tab.special_state {
+        TabSpecialState::None => 0,
+        TabSpecialState::Loading { .. } => 1,
+        TabSpecialState::Unsupported(_) => 2,
+        TabSpecialState::HexInspect { .. } => 3,
+    };
+    let mode_key: u64 = match mode {
+        ViewMode::Live => 0,
+        ViewMode::Split => 1,
+        ViewMode::Read => 2,
+        ViewMode::Source => 3,
+    };
+    let fade_key = tab
+        .id
+        .wrapping_mul(16)
+        .wrapping_add(mode_key * 4 + state_key);
+    let (stage_opacity, stage_dy) =
+        motion::fade_in_on_key("nib-stage-fade", fade_key, 3.0, window, cx);
+    let find_presence = motion::reveal_presence(
+        format!("nib-find-presence-{}", tab.id),
+        view.find_open,
+        window,
+        cx,
+    );
+
     stage
         .when(show_toolbar, |d| {
             d.child(render_markdown_toolbar(
@@ -83,13 +126,27 @@ pub fn render_editor_stage(
                 cx,
             ))
         })
-        .when(view.find_open && !is_large, |d| {
-            d.child(render_find_bar(view, tab, p, lang, cx))
+        .when(!is_special && find_presence.should_render(), |d| {
+            d.child(MotionReveal::new(
+                ("nib-find-reveal", tab.id),
+                find_presence.progress,
+                render_find_bar(view, tab, p, lang, cx).into_any_element(),
+            ))
         })
         .when(show_lossy_banner, |d| {
             d.child(render_lossy_banner(tab, p, lang))
         })
-        .child(body)
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .top(stage_dy)
+                .opacity(stage_opacity)
+                .child(body),
+        )
 }
 
 fn render_lossy_banner(tab: &DocTab, p: Palette, lang: Locale) -> Div {

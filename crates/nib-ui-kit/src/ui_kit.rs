@@ -29,9 +29,9 @@ pub use gpui::{
 pub use gpui_base::input::{Rope, RopeExt};
 pub use gpui_base::text::{RangeHighlight, SelectionFormat, SourceHit, TaskToggleEvent};
 pub use gpui_base::{
-    Easing, MotionReveal, MotionStatus, Presence, PresencePhase, ReduceMotionPreference,
-    ReducedMotion, Spring, Transition, TransitionId, set_reduce_motion_preference, spring,
-    transition, transition_with_status,
+    Easing, MotionReveal, MotionStatus, Presence, PresencePhase, PresenceSample,
+    ReduceMotionPreference, ReducedMotion, Spring, Transition, TransitionId,
+    set_reduce_motion_preference, spring, transition, transition_with_status,
 };
 
 pub use gpui_component::{
@@ -40,6 +40,7 @@ pub use gpui_component::{
     input::{
         Editor, EditorState, Input, InputEvent, InputState, Position, Textarea, TextareaState,
     },
+    progress::Progress,
     scroll::{Scrollbar, ScrollbarMode},
     set_locale,
     text::{FrontmatterPlugin, TextView, TextViewState, TextViewStyle},

@@ -2,6 +2,7 @@ use nib_app_core::{MotionMode, TextRendering, ViewMode};
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph, icon_button},
+    motion,
     primitives::{seg_item, seg_track, surface_card},
     shortcuts::{Chord, SHORTCUTS},
     theme::{
@@ -74,10 +75,23 @@ pub fn render_settings_modal(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
+    progress: f32,
+    interactive: bool,
+    window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
     let tab = view.settings_tab;
     let s = &view.settings;
+    let opacity = progress;
+    let lift = px((1.0 - progress) * 8.0);
+    let tab_key: u64 = match tab {
+        SettingsTab::Appearance => 0,
+        SettingsTab::Typography => 1,
+        SettingsTab::Shortcuts => 2,
+        SettingsTab::General => 3,
+    };
+    let (tab_opacity, tab_dy) =
+        motion::fade_in_on_key("nib-settings-tab-fade", tab_key, 3.0, window, cx);
 
     let nav_item = |id: &'static str, target: SettingsTab, ico: Ico, label: &'static str| {
         let active = tab == target;
@@ -752,6 +766,9 @@ pub fn render_settings_modal(
         .flex_col()
         .w_full()
         .gap(px(14.))
+        .relative()
+        .top(tab_dy)
+        .opacity(tab_opacity)
         .child(
             div()
                 .flex()
@@ -783,24 +800,29 @@ pub fn render_settings_modal(
         .items_center()
         .justify_center()
         .bg(p.overlay)
-        .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.settings_open = false;
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .opacity(opacity)
+        .when(interactive, |d| {
+            d.occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.settings_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        })
         .child(
             surface_card(p, RADIUS_XL)
                 .flex()
                 .flex_col()
                 .w(px(740.))
                 .h(px(540.))
+                .relative()
+                .top(lift)
                 .shadow(p.shadow_elevated())
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -929,11 +951,15 @@ pub fn render_settings_modal(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_unsaved_dialog(
     view: &WorkspaceView,
     tab_id: u64,
     p: Palette,
     lang: Locale,
+    progress: f32,
+    interactive: bool,
+    _window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
     let name = view
@@ -943,6 +969,8 @@ pub fn render_unsaved_dialog(
         .map(|t| t.title.clone())
         .unwrap_or_default();
     let desc = fill(t(lang, Key::UnsavedDesc), &[("name", &name)]);
+    let opacity = progress;
+    let lift = px((1.0 - progress) * 8.0);
 
     div()
         .id("nib-unsaved-backdrop")
@@ -952,11 +980,14 @@ pub fn render_unsaved_dialog(
         .items_center()
         .justify_center()
         .bg(p.overlay)
-        .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .opacity(opacity)
+        .when(interactive, |d| {
+            d.occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        })
         .child(
             surface_card(p, RADIUS_XL)
                 .flex()
@@ -964,6 +995,8 @@ pub fn render_unsaved_dialog(
                 .w(px(400.))
                 .p(px(18.))
                 .gap(px(14.))
+                .relative()
+                .top(lift)
                 .shadow(p.shadow_elevated())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -997,6 +1030,7 @@ pub fn render_unsaved_dialog(
                             Button::new("unsaved-cancel")
                                 .ghost()
                                 .small()
+                                .disabled(!interactive)
                                 .label(t(lang, Key::UnsavedCancel))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_pending_close(cx);
@@ -1006,6 +1040,7 @@ pub fn render_unsaved_dialog(
                             Button::new("unsaved-discard")
                                 .danger()
                                 .small()
+                                .disabled(!interactive)
                                 .label(t(lang, Key::UnsavedDiscard))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.discard_pending_close(tab_id, window, cx);
@@ -1015,6 +1050,7 @@ pub fn render_unsaved_dialog(
                             Button::new("unsaved-save")
                                 .primary()
                                 .small()
+                                .disabled(!interactive)
                                 .label(t(lang, Key::UnsavedSave))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.save_pending_close(tab_id, window, cx);
@@ -1024,33 +1060,63 @@ pub fn render_unsaved_dialog(
         )
 }
 
-pub fn render_toast(msg: &str, is_error: bool, p: Palette) -> Div {
+pub fn render_toast(
+    view: &WorkspaceView,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<Div> {
+    let presence = motion::presence_fade("nib-toast-presence", view.toast.is_some(), window, cx);
+    let last = window.use_keyed_state("nib-toast-last", cx, |_, _| (String::new(), false));
+    if let Some((msg, is_error, _)) = view.toast.as_ref()
+        && (last.read(cx).0 != *msg || last.read(cx).1 != *is_error)
+    {
+        last.update(cx, |slot, _| *slot = (msg.clone(), *is_error));
+    }
+    if !presence.should_render() {
+        return None;
+    }
+    let (msg, is_error) = match view.toast.as_ref() {
+        Some((msg, is_error, _)) => (msg.clone(), *is_error),
+        None => last.read(cx).clone(),
+    };
+    if msg.is_empty() {
+        return None;
+    }
+    let progress = presence.progress;
     let tone = if is_error { p.danger } else { p.success };
-    div().absolute().top(px(48.)).right(px(16.)).child(
-        surface_card(p, RADIUS_MD + 2.)
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(12.))
-            .py(px(8.))
-            .border_color(alpha(tone, 0.45))
-            .shadow(p.shadow_pop())
-            .child(glyph(
-                if is_error {
-                    Ico::CircleAlert
-                } else {
-                    Ico::CircleCheck
-                },
-                14.,
-                tone,
-            ))
+    Some(
+        div()
+            .absolute()
+            .top(px(48.))
+            .right(px(16. + (1.0 - progress) * 12.))
+            .opacity(progress)
             .child(
-                div()
-                    .max_w(px(360.))
-                    .text_size(px(TEXT_XS))
-                    .line_height(px(LINE_XS))
-                    .text_color(p.text)
-                    .child(msg.to_owned()),
+                surface_card(p, RADIUS_MD + 2.)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_color(alpha(tone, 0.45))
+                    .shadow(p.shadow_pop())
+                    .child(glyph(
+                        if is_error {
+                            Ico::CircleAlert
+                        } else {
+                            Ico::CircleCheck
+                        },
+                        14.,
+                        tone,
+                    ))
+                    .child(
+                        div()
+                            .max_w(px(360.))
+                            .text_size(px(TEXT_XS))
+                            .line_height(px(LINE_XS))
+                            .text_color(p.text)
+                            .child(msg),
+                    ),
             ),
     )
 }

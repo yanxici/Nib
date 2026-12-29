@@ -12,7 +12,7 @@ use nib_ui_kit::{
     ui_kit::*,
 };
 
-use crate::workspace::WorkspaceView;
+use crate::{context_menu::ContextMenuTarget, doc_tab::TabSpecialState, workspace::WorkspaceView};
 
 /// Left inset applied on non-macOS so the brand aligns with the 48px activity rail's
 /// 36px active block at x = 6px without touching the window edge. macOS keeps the
@@ -157,22 +157,37 @@ pub fn render_title_bar(
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .on_mouse_down(MouseButton::Right, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            });
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.open_context_menu(ContextMenuTarget::TabBar, ev.position, window, cx);
+                }),
+            );
 
         for (idx, tab) in view.tabs.iter().enumerate() {
             let is_active = Some(tab.id) == active_tab_id;
             let tab_id = tab.id;
-            let tone = if tab.is_large_read_only() {
+            let is_loading = tab.is_loading();
+            let loading_frac = match &tab.special_state {
+                TabSpecialState::Loading { progress, .. } => Some(progress.fraction()),
+                _ => None,
+            };
+            let tone = if is_loading || tab.is_large_read_only() || tab.is_hex_inspect() {
                 p.info
-            } else if tab.dirty {
+            } else if tab.is_unsupported() || tab.dirty {
                 p.warning
             } else {
                 p.success
             };
-            let ico = if tab.is_large_read_only() {
+            let ico = if is_loading {
+                Ico::LoaderCircle
+            } else if tab.is_unsupported() {
+                Ico::FileExclamationPoint
+            } else if tab.is_hex_inspect() {
+                Ico::Binary
+            } else if tab.is_large_read_only() {
                 Ico::Scroll
             } else if tab.is_markdown() {
                 Ico::BookOpen
@@ -185,10 +200,12 @@ pub fn render_title_bar(
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| tab.title.clone())
                 .into();
+            let menu_path = tab.path.clone();
 
             let chip = div()
                 .id(("nib-tab", tab_id))
                 .group("tab")
+                .relative()
                 .flex()
                 .flex_none()
                 .items_center()
@@ -219,6 +236,22 @@ pub fn render_title_bar(
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.select_tab(idx, window, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::Tab {
+                                tab_id,
+                                path: menu_path.clone(),
+                            },
+                            ev.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .on_mouse_down(MouseButton::Middle, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -241,6 +274,19 @@ pub fn render_title_bar(
                             .h(px(14.))
                             .rounded_full()
                             .bg(p.brand),
+                    )
+                })
+                .when_some(loading_frac, |d, frac| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(6.))
+                            .right(px(6.))
+                            .bottom(px(1.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(alpha(p.accent, 0.18))
+                            .child(div().h_full().w(relative(frac)).rounded_full().bg(p.accent)),
                     )
                 })
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
@@ -340,7 +386,14 @@ pub fn render_title_bar(
         .child(brand)
         .children(strip)
         .child(tools)
-        .child(div().flex_1().min_w(px(24.)).h_full());
+        .child(div().flex_1().min_w(px(24.)).h_full().on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                this.open_context_menu(ContextMenuTarget::TabBar, ev.position, window, cx);
+            }),
+        ));
 
     let mode_switcher = active_is_md.then(|| {
         let cur = active_mode.unwrap_or(ViewMode::Live);

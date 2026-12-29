@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nib_app_core::{
-    FileEntry, NibSettings, SearchHit, SessionState, ViewMode, list_directory, load_file,
-    record_recent, save_file_atomic, search_folder,
+    ASYNC_LOAD_THRESHOLD_BYTES, FileEntry, HexInspector, LargeMmapFile, LoadPhase, LoadProgress,
+    LoadedFile, NameError, NibSettings, SearchHit, SessionState, UnsupportedFileInfo, ViewMode,
+    create_dir_in, create_file_in, delete_entry_to_trash, inspect_file, list_directory, load_file,
+    load_file_with_progress, open_with_default_app, record_recent, rename_entry,
+    reveal_in_explorer, save_file_atomic, search_folder, validate_entry_name,
 };
 use nib_markdown::{
     block_index_for_offset, export_standalone_html, toggle_heading_line, try_replace_block,
@@ -22,7 +26,11 @@ use nib_ui_kit::{
 
 use crate::{
     activity_bar::render_activity_bar,
-    doc_tab::DocTab,
+    context_menu::{
+        ContextMenuState, ContextMenuTarget, FileDialogState, MenuAction, TabBarCaps,
+        clamp_menu_position, context_menu_size, render_context_menu, render_file_dialog,
+    },
+    doc_tab::{DocTab, TabSpecialState},
     live_view::render_editor_stage,
     overlays::{render_settings_modal, render_toast, render_unsaved_dialog},
     sample::sample_markdown,
@@ -32,6 +40,9 @@ use crate::{
     title_bar::render_title_bar,
     welcome::render_welcome,
 };
+
+/// Sentinel tab-id used to tag file-dialog input subscriptions inside `_subscriptions`.
+const DIALOG_SUB_TAG: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeftPanel {
@@ -78,6 +89,8 @@ pub struct WorkspaceView {
     pub replace_input: Entity<InputState>,
     pub tab_scroll: ScrollHandle,
     pub resize_drag_start: Option<(f32, f32)>,
+    pub context_menu: Option<ContextMenuState>,
+    pub file_dialog: Option<FileDialogState>,
     _subscriptions: Vec<(Option<u64>, Subscription)>,
 }
 
@@ -191,6 +204,8 @@ impl WorkspaceView {
             replace_input,
             tab_scroll: ScrollHandle::default(),
             resize_drag_start: None,
+            context_menu: None,
+            file_dialog: None,
             _subscriptions: subs,
         };
 
@@ -354,6 +369,717 @@ impl WorkspaceView {
         }
     }
 
+    pub fn open_context_menu(
+        &mut self,
+        target: ContextMenuTarget,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.locale();
+        let caps = TabBarCaps::from_tabs(&self.tabs, &target);
+        let (menu_w, menu_h) = context_menu_size(&target, lang, &caps);
+        let clamped = clamp_menu_position(position, menu_w, menu_h, window.viewport_size());
+        // Ensure Esc reaches the root capture handler even if no input was focused.
+        self.focus_handle.focus(window, cx);
+        let seq = self
+            .context_menu
+            .as_ref()
+            .map(|m| m.seq.wrapping_add(1))
+            .unwrap_or(1);
+        self.context_menu = Some(ContextMenuState {
+            target,
+            position: clamped,
+            seq,
+        });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn run_menu_action(
+        &mut self,
+        action: MenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            MenuAction::OpenFile(path) => {
+                self.open_file_path(path, window, cx);
+            }
+            MenuAction::OpenDefault(path) => self.open_path_external(&path, cx),
+            MenuAction::Reveal(path) => self.reveal_path_in_explorer(&path, cx),
+            MenuAction::NewFile(dir) => self.open_create_file_dialog(dir, window, cx),
+            MenuAction::NewFolder(dir) => self.open_create_folder_dialog(dir, window, cx),
+            MenuAction::Refresh => self.refresh_dir_cache(cx),
+            MenuAction::Rename(path, is_dir) => {
+                self.open_rename_dialog(path, is_dir, window, cx);
+            }
+            MenuAction::CopyPath(path) => self.copy_path_to_clipboard(&path, cx),
+            MenuAction::CopyText(text) => self.copy_text_to_clipboard(&text, cx),
+            MenuAction::Delete(path, is_dir) => self.open_delete_dialog(path, is_dir, cx),
+            MenuAction::CloseTab(tab_id) => {
+                if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.request_close_tab(idx, window, cx);
+                }
+            }
+            MenuAction::CloseOtherTabs(tab_id) => self.close_other_tabs(tab_id, window, cx),
+            MenuAction::CloseTabsLeft(tab_id) => self.close_tabs_left(tab_id, window, cx),
+            MenuAction::CloseTabsRight(tab_id) => self.close_tabs_right(tab_id, window, cx),
+            MenuAction::CloseSavedTabs => self.close_saved_tabs(window, cx),
+            MenuAction::CloseAllTabs => self.close_all_tabs(window, cx),
+            MenuAction::NewDoc => self.new_document(window, cx),
+            MenuAction::OpenFileDialog => self.prompt_open_file(window, cx),
+        }
+    }
+
+    pub fn open_path_external(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match open_with_default_app(path) {
+            Ok(()) => {
+                let msg = fill(
+                    t(self.locale(), Key::ToastOpenedExternal),
+                    &[("name", &name)],
+                );
+                self.show_toast(msg, false, cx);
+            }
+            Err(err) => {
+                let msg = fill(
+                    t(self.locale(), Key::ToastOpError),
+                    &[("err", &err.to_string())],
+                );
+                self.show_toast(msg, true, cx);
+            }
+        }
+    }
+
+    pub fn reveal_path_in_explorer(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Err(err) = reveal_in_explorer(path) {
+            let msg = fill(
+                t(self.locale(), Key::ToastOpError),
+                &[("err", &err.to_string())],
+            );
+            self.show_toast(msg, true, cx);
+        }
+    }
+
+    pub fn copy_path_to_clipboard(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.copy_text_to_clipboard(&path.display().to_string(), cx);
+    }
+
+    pub fn copy_text_to_clipboard(&mut self, text: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.show_toast(t(self.locale(), Key::ToastCopied).to_owned(), false, cx);
+    }
+
+    fn close_tab_ids_safely(&mut self, ids: Vec<u64>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut first_dirty: Option<u64> = None;
+        for tab_id in ids {
+            let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                continue;
+            };
+            self.tabs[idx].commit_active_block(window, cx);
+            if self.tabs[idx].dirty {
+                if first_dirty.is_none() {
+                    first_dirty = Some(tab_id);
+                }
+                continue;
+            }
+            self.tabs[idx].cancel_loading();
+            self.force_close_tab(idx, window, cx);
+        }
+        if let Some(dirty_id) = first_dirty
+            && let Some(idx) = self.tabs.iter().position(|t| t.id == dirty_id)
+        {
+            self.pending_close_window = false;
+            self.pending_close_tab_id = Some(dirty_id);
+            self.active_tab = Some(idx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let others: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id)
+            .map(|t| t.id)
+            .collect();
+        self.close_tab_ids_safely(others, window, cx);
+    }
+
+    pub fn close_tabs_left(&mut self, anchor_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(anchor_idx) = self.tabs.iter().position(|t| t.id == anchor_id) else {
+            return;
+        };
+        let left: Vec<u64> = self.tabs[..anchor_idx].iter().map(|t| t.id).collect();
+        self.close_tab_ids_safely(left, window, cx);
+    }
+
+    pub fn close_tabs_right(
+        &mut self,
+        anchor_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(anchor_idx) = self.tabs.iter().position(|t| t.id == anchor_id) else {
+            return;
+        };
+        let right: Vec<u64> = self.tabs[anchor_idx + 1..].iter().map(|t| t.id).collect();
+        self.close_tab_ids_safely(right, window, cx);
+    }
+
+    pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let all: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        self.close_tab_ids_safely(all, window, cx);
+    }
+
+    pub fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.dirty)
+            .map(|t| t.id)
+            .collect();
+        for tab_id in saved {
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                self.tabs[idx].cancel_loading();
+                self.force_close_tab(idx, window, cx);
+            }
+        }
+    }
+
+    fn install_dialog_input(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._subscriptions
+            .retain(|(tid, _)| *tid != Some(DIALOG_SUB_TAG));
+        let sub = cx.subscribe_in(
+            input,
+            window,
+            |this, _input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.submit_file_dialog(window, cx),
+                InputEvent::Change => {
+                    this.clear_dialog_error();
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        self._subscriptions.push((Some(DIALOG_SUB_TAG), sub));
+    }
+
+    fn clear_dialog_error(&mut self) {
+        match &mut self.file_dialog {
+            Some(FileDialogState::CreateFile { error, .. })
+            | Some(FileDialogState::CreateFolder { error, .. })
+            | Some(FileDialogState::Rename { error, .. }) => *error = None,
+            _ => {}
+        }
+    }
+
+    fn set_dialog_error(&mut self, msg: String) {
+        match &mut self.file_dialog {
+            Some(FileDialogState::CreateFile { error, .. })
+            | Some(FileDialogState::CreateFolder { error, .. })
+            | Some(FileDialogState::Rename { error, .. }) => *error = Some(msg),
+            _ => {}
+        }
+    }
+
+    pub fn open_create_file_dialog(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.locale();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, Key::DialogNewFilePlaceholder))
+        });
+        self.install_dialog_input(&input, window, cx);
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.file_dialog = Some(FileDialogState::CreateFile {
+            dir,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn open_create_folder_dialog(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.locale();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, Key::DialogNewFolderPlaceholder))
+        });
+        self.install_dialog_input(&input, window, cx);
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.file_dialog = Some(FileDialogState::CreateFolder {
+            dir,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn open_rename_dialog(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.locale();
+        let current = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(lang, Key::DialogRenamePlaceholder))
+                .default_value_at_end(current, cx)
+        });
+        self.install_dialog_input(&input, window, cx);
+        input.update(cx, |st, cx| st.focus(window, cx));
+        self.file_dialog = Some(FileDialogState::Rename {
+            path,
+            is_dir,
+            input,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    pub fn open_delete_dialog(&mut self, path: PathBuf, is_dir: bool, cx: &mut Context<Self>) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let has_dirty_tabs = self.tabs.iter().any(|t| {
+            t.dirty
+                && t.path
+                    .as_deref()
+                    .is_some_and(|p| path_matches_or_inside(p, &path))
+        });
+        self.file_dialog = Some(FileDialogState::ConfirmDelete {
+            path,
+            name,
+            is_dir,
+            has_dirty_tabs,
+        });
+        cx.notify();
+    }
+
+    pub fn close_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let had = self.file_dialog.take().is_some();
+        self._subscriptions
+            .retain(|(tid, _)| *tid != Some(DIALOG_SUB_TAG));
+        if had {
+            cx.notify();
+        }
+    }
+
+    fn close_file_dialog_silent(&mut self) {
+        self.file_dialog = None;
+        self._subscriptions
+            .retain(|(tid, _)| *tid != Some(DIALOG_SUB_TAG));
+    }
+
+    pub(crate) fn submit_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        enum Pending {
+            CreateFile(PathBuf, String),
+            CreateFolder(PathBuf, String),
+            Rename(PathBuf, String),
+        }
+        let pending = match &self.file_dialog {
+            Some(FileDialogState::CreateFile { dir, input, .. }) => {
+                Pending::CreateFile(dir.clone(), input.read(cx).value().to_string())
+            }
+            Some(FileDialogState::CreateFolder { dir, input, .. }) => {
+                Pending::CreateFolder(dir.clone(), input.read(cx).value().to_string())
+            }
+            Some(FileDialogState::Rename { path, input, .. }) => {
+                Pending::Rename(path.clone(), input.read(cx).value().to_string())
+            }
+            Some(FileDialogState::ConfirmDelete { path, .. }) => {
+                let path = path.clone();
+                self.confirm_delete_from_dialog(&path, window, cx);
+                return;
+            }
+            None => return,
+        };
+        let lang = self.locale();
+        let raw_name = match &pending {
+            Pending::CreateFile(_, n) | Pending::CreateFolder(_, n) | Pending::Rename(_, n) => {
+                n.clone()
+            }
+        };
+        let name = match validate_name_text(lang, &raw_name) {
+            Ok(name) => name,
+            Err(msg) => {
+                self.set_dialog_error(msg);
+                cx.notify();
+                return;
+            }
+        };
+        match pending {
+            Pending::CreateFile(dir, _) => match create_file_in(&dir, &name) {
+                Ok(new_path) => {
+                    self.close_file_dialog_silent();
+                    self.refresh_dir_cache(cx);
+                    let msg = fill(t(lang, Key::ToastCreated), &[("name", &name)]);
+                    self.show_toast(msg, false, cx);
+                    self.open_file_path(new_path, window, cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    let msg = fill(t(lang, Key::ToastOpError), &[("err", &err.to_string())]);
+                    self.show_toast(msg, true, cx);
+                }
+            },
+            Pending::CreateFolder(dir, _) => match create_dir_in(&dir, &name) {
+                Ok(new_dir) => {
+                    self.close_file_dialog_silent();
+                    self.expanded_dirs.insert(dir);
+                    self.expanded_dirs.insert(new_dir);
+                    self.refresh_dir_cache(cx);
+                    let msg = fill(t(lang, Key::ToastCreated), &[("name", &name)]);
+                    self.show_toast(msg, false, cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    let msg = fill(t(lang, Key::ToastOpError), &[("err", &err.to_string())]);
+                    self.show_toast(msg, true, cx);
+                }
+            },
+            Pending::Rename(path, _) => {
+                self.close_file_dialog_silent();
+                self.rename_path_confirmed(&path, &name, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn confirm_delete_from_dialog(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_dialog.is_none() {
+            return;
+        }
+        self.close_file_dialog_silent();
+        let path = path.to_path_buf();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+
+        #[derive(Clone)]
+        enum ReleaseKind {
+            Large,
+            Hex(UnsupportedFileInfo),
+            Loading(u64),
+        }
+
+        // Windows handle safety: release OS file handles (mmap / hex / in-flight load)
+        // WITHOUT closing tabs yet, so a failed delete never drops dirty unsaved edits.
+        let mut released: Vec<(u64, ReleaseKind)> = Vec::new();
+        let mut affected: Vec<u64> = Vec::new();
+        for tab in &mut self.tabs {
+            let Some(p) = tab.path.as_deref() else {
+                continue;
+            };
+            if !path_matches_or_inside(p, &path) {
+                continue;
+            }
+            affected.push(tab.id);
+            if let TabSpecialState::Loading { byte_len, .. } = &tab.special_state {
+                let len = *byte_len;
+                tab.cancel_loading();
+                released.push((tab.id, ReleaseKind::Loading(len)));
+            }
+            if let TabSpecialState::HexInspect { info, .. } = &tab.special_state {
+                let info = info.clone();
+                tab.exit_hex_inspect();
+                released.push((tab.id, ReleaseKind::Hex(info)));
+            }
+            if tab.large_file.is_some() {
+                tab.large_file = None;
+                released.push((tab.id, ReleaseKind::Large));
+            }
+        }
+
+        match delete_entry_to_trash(&path) {
+            Ok(()) => {
+                for tab_id in affected {
+                    if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                        self.force_close_tab(idx, window, cx);
+                    }
+                }
+                self.expanded_dirs
+                    .retain(|d| !path_matches_or_inside(d, &path));
+                self.session
+                    .recent_files
+                    .retain(|rf| !path_matches_or_inside(rf, &path));
+                self.persist_session();
+                self.refresh_dir_cache(cx);
+                let msg = fill(t(self.locale(), Key::ToastDeleted), &[("name", &name)]);
+                self.show_toast(msg, false, cx);
+            }
+            Err(err) => {
+                // Delete failed: keep all open (including dirty) tabs and restore released handles.
+                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>)> = Vec::new();
+                for (tab_id, kind) in released {
+                    let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                        continue;
+                    };
+                    let Some(p) = tab.path.clone() else {
+                        continue;
+                    };
+                    match kind {
+                        ReleaseKind::Large => {
+                            if let Ok(mmap) = LargeMmapFile::open(&p) {
+                                tab.large_file = Some(Arc::new(mmap));
+                            }
+                        }
+                        ReleaseKind::Hex(info) => {
+                            if let Ok(hex) = HexInspector::open(&p) {
+                                tab.special_state = TabSpecialState::HexInspect {
+                                    info,
+                                    hex: Arc::new(hex),
+                                    scroll: UniformListScrollHandle::new(),
+                                };
+                            }
+                        }
+                        ReleaseKind::Loading(byte_len) => {
+                            let progress = LoadProgress::new(byte_len);
+                            tab.special_state = TabSpecialState::Loading {
+                                byte_len,
+                                progress: progress.clone(),
+                            };
+                            restart_loads.push((tab_id, p, progress));
+                        }
+                    }
+                }
+                for (tab_id, p, progress) in restart_loads {
+                    self.spawn_async_load(tab_id, p, progress, window, cx);
+                }
+                let msg = fill(
+                    t(self.locale(), Key::ToastOpError),
+                    &[("err", &err.to_string())],
+                );
+                self.show_toast(msg, true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn rename_path_confirmed(
+        &mut self,
+        old_path: &Path,
+        new_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[derive(Clone)]
+        enum Reattach {
+            Large,
+            Hex(UnsupportedFileInfo),
+            Loading(u64),
+        }
+
+        // Release all OS handles on affected tabs before renaming.
+        let mut reattach: Vec<(u64, Reattach)> = Vec::new();
+        for tab in &mut self.tabs {
+            let Some(p) = tab.path.as_deref() else {
+                continue;
+            };
+            if !path_matches_or_inside(p, old_path) {
+                continue;
+            }
+            if let TabSpecialState::Loading { byte_len, .. } = &tab.special_state {
+                let len = *byte_len;
+                tab.cancel_loading();
+                reattach.push((tab.id, Reattach::Loading(len)));
+            }
+            if let TabSpecialState::HexInspect { info, .. } = &tab.special_state {
+                let info = info.clone();
+                tab.exit_hex_inspect();
+                reattach.push((tab.id, Reattach::Hex(info)));
+            }
+            if tab.large_file.is_some() {
+                tab.large_file = None;
+                reattach.push((tab.id, Reattach::Large));
+            }
+        }
+
+        match rename_entry(old_path, new_name) {
+            Ok(new_path) => {
+                for tab in &mut self.tabs {
+                    let Some(p) = tab.path.clone() else {
+                        continue;
+                    };
+                    if !path_matches_or_inside(&p, old_path) {
+                        continue;
+                    }
+                    let updated = rebase_path(&p, old_path, &new_path);
+                    tab.path = Some(updated.clone());
+                    if let Some(name) = updated.file_name() {
+                        tab.title = name.to_string_lossy().into_owned();
+                    }
+                }
+                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>)> = Vec::new();
+                for (tab_id, kind) in reattach {
+                    let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                        continue;
+                    };
+                    let Some(p) = tab.path.clone() else {
+                        continue;
+                    };
+                    match kind {
+                        Reattach::Large => {
+                            if let Ok(mmap) = LargeMmapFile::open(&p) {
+                                tab.large_file = Some(Arc::new(mmap));
+                            }
+                        }
+                        Reattach::Hex(info) => match HexInspector::open(&p) {
+                            Ok(hex) => {
+                                tab.special_state = TabSpecialState::HexInspect {
+                                    info,
+                                    hex: Arc::new(hex),
+                                    scroll: UniformListScrollHandle::new(),
+                                };
+                            }
+                            Err(_) => tab.special_state = TabSpecialState::Unsupported(info),
+                        },
+                        Reattach::Loading(byte_len) => {
+                            let progress = LoadProgress::new(byte_len);
+                            tab.special_state = TabSpecialState::Loading {
+                                byte_len,
+                                progress: progress.clone(),
+                            };
+                            restart_loads.push((tab_id, p, progress));
+                        }
+                    }
+                }
+                for (tab_id, p, progress) in restart_loads {
+                    self.spawn_async_load(tab_id, p, progress, window, cx);
+                }
+                let rebased_dirs: Vec<PathBuf> = self
+                    .expanded_dirs
+                    .iter()
+                    .filter(|d| path_matches_or_inside(d, old_path))
+                    .map(|d| rebase_path(d, old_path, &new_path))
+                    .collect();
+                self.expanded_dirs
+                    .retain(|d| !path_matches_or_inside(d, old_path));
+                for d in rebased_dirs {
+                    self.expanded_dirs.insert(d);
+                }
+                for rf in &mut self.session.recent_files {
+                    if path_matches_or_inside(rf, old_path) {
+                        *rf = rebase_path(rf, old_path, &new_path);
+                    }
+                }
+                self.persist_session();
+                self.refresh_dir_cache(cx);
+                let name = new_name.trim().to_owned();
+                let msg = fill(t(self.locale(), Key::ToastRenamed), &[("name", &name)]);
+                self.show_toast(msg, false, cx);
+            }
+            Err(err) => {
+                // Rename failed; restore handles against the unchanged original path.
+                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>)> = Vec::new();
+                for (tab_id, kind) in reattach {
+                    let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+                        continue;
+                    };
+                    let Some(p) = tab.path.clone() else {
+                        continue;
+                    };
+                    match kind {
+                        Reattach::Large => {
+                            if let Ok(mmap) = LargeMmapFile::open(&p) {
+                                tab.large_file = Some(Arc::new(mmap));
+                            }
+                        }
+                        Reattach::Hex(info) => {
+                            if let Ok(hex) = HexInspector::open(&p) {
+                                tab.special_state = TabSpecialState::HexInspect {
+                                    info,
+                                    hex: Arc::new(hex),
+                                    scroll: UniformListScrollHandle::new(),
+                                };
+                            }
+                        }
+                        Reattach::Loading(byte_len) => {
+                            let progress = LoadProgress::new(byte_len);
+                            tab.special_state = TabSpecialState::Loading {
+                                byte_len,
+                                progress: progress.clone(),
+                            };
+                            restart_loads.push((tab_id, p, progress));
+                        }
+                    }
+                }
+                for (tab_id, p, progress) in restart_loads {
+                    self.spawn_async_load(tab_id, p, progress, window, cx);
+                }
+                let msg = fill(
+                    t(self.locale(), Key::ToastOpError),
+                    &[("err", &err.to_string())],
+                );
+                self.show_toast(msg, true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn enter_hex_inspect(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(path) = self.tabs[idx].path.clone() else {
+            return;
+        };
+        match HexInspector::open(&path) {
+            Ok(hex) => {
+                self.tabs[idx].enter_hex_inspect(Arc::new(hex));
+                cx.notify();
+            }
+            Err(err) => {
+                let msg = fill(
+                    t(self.locale(), Key::ToastOpError),
+                    &[("err", &err.to_string())],
+                );
+                self.show_toast(msg, true, cx);
+            }
+        }
+    }
+
+    pub fn exit_hex_inspect(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.exit_hex_inspect();
+            cx.notify();
+        }
+    }
+
     pub fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.alloc_tab_id();
         let title = t(self.locale(), Key::UntitledDoc).to_owned();
@@ -365,7 +1091,7 @@ impl WorkspaceView {
             window,
             cx,
         );
-        apply_editor_prefs(&self.settings, &tab.editor_state, window, cx);
+        apply_editor_prefs(&self.settings, false, &tab.editor_state, window, cx);
         self.subscribe_editor(id, &tab.editor_state, cx);
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
@@ -386,7 +1112,7 @@ impl WorkspaceView {
         };
         let md = sample_markdown(lang).to_owned();
         let tab = DocTab::new_empty(id, title, md, ViewMode::Live, window, cx);
-        apply_editor_prefs(&self.settings, &tab.editor_state, window, cx);
+        apply_editor_prefs(&self.settings, false, &tab.editor_state, window, cx);
         self.subscribe_editor(id, &tab.editor_state, cx);
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
@@ -415,34 +1141,41 @@ impl WorkspaceView {
             cx.notify();
             return true;
         }
-        match load_file(&path) {
-            Ok(loaded) => {
-                let id = self.alloc_tab_id();
-                let tab = DocTab::from_loaded(
-                    id,
-                    path.clone(),
-                    loaded,
-                    self.settings.default_md_mode,
-                    window,
-                    cx,
-                );
-                apply_editor_prefs(&self.settings, &tab.editor_state, window, cx);
-                self.subscribe_editor(id, &tab.editor_state, cx);
-                self.tabs.push(tab);
-                let idx = self.tabs.len() - 1;
-                self.active_tab = Some(idx);
-                self.tab_scroll.scroll_to_item(idx);
-                record_recent(&mut self.session.recent_files, &path);
-                if self.session.workspace_folder.is_none()
-                    && let Some(parent) = path.parent()
-                {
-                    self.session.workspace_folder = Some(parent.to_path_buf());
-                    self.refresh_dir_cache_silent();
-                }
-                self.persist_session();
-                cx.notify();
-                true
+
+        // Files above 512 KB never block the UI thread.
+        let large_len = std::fs::metadata(&path)
+            .ok()
+            .map(|m| m.len())
+            .filter(|len| *len > ASYNC_LOAD_THRESHOLD_BYTES as u64);
+        if let Some(byte_len) = large_len {
+            // O(1) sniff: unsupported containers (WPS/ET/DPS/PDF...) resolve instantly.
+            if let Ok(Some(info)) = inspect_file(&path) {
+                return self.finish_open_loaded(path, LoadedFile::Unsupported(info), window, cx);
             }
+            let progress = LoadProgress::new(byte_len);
+            let id = self.alloc_tab_id();
+            let tab = DocTab::new_loading(id, path.clone(), byte_len, progress.clone(), window, cx);
+            apply_editor_prefs(&self.settings, false, &tab.editor_state, window, cx);
+            self.subscribe_editor(id, &tab.editor_state, cx);
+            self.tabs.push(tab);
+            let idx = self.tabs.len() - 1;
+            self.active_tab = Some(idx);
+            self.tab_scroll.scroll_to_item(idx);
+            record_recent(&mut self.session.recent_files, &path);
+            if self.session.workspace_folder.is_none()
+                && let Some(parent) = path.parent()
+            {
+                self.session.workspace_folder = Some(parent.to_path_buf());
+                self.refresh_dir_cache_silent();
+            }
+            self.persist_session();
+            self.spawn_async_load(id, path, progress, window, cx);
+            cx.notify();
+            return true;
+        }
+
+        match load_file(&path) {
+            Ok(loaded) => self.finish_open_loaded(path, loaded, window, cx),
             Err(err) => {
                 let msg = fill(
                     t(self.locale(), Key::ToastOpenError),
@@ -452,6 +1185,144 @@ impl WorkspaceView {
                 false
             }
         }
+    }
+
+    fn finish_open_loaded(
+        &mut self,
+        path: PathBuf,
+        loaded: LoadedFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let id = self.alloc_tab_id();
+        let tab = DocTab::from_loaded(
+            id,
+            path.clone(),
+            loaded,
+            self.settings.default_md_mode,
+            window,
+            cx,
+        );
+        apply_editor_prefs(&self.settings, tab.fast_mode, &tab.editor_state, window, cx);
+        self.subscribe_editor(id, &tab.editor_state, cx);
+        self.tabs.push(tab);
+        let idx = self.tabs.len() - 1;
+        self.active_tab = Some(idx);
+        self.tab_scroll.scroll_to_item(idx);
+        record_recent(&mut self.session.recent_files, &path);
+        if self.session.workspace_folder.is_none()
+            && let Some(parent) = path.parent()
+        {
+            self.session.workspace_folder = Some(parent.to_path_buf());
+            self.refresh_dir_cache_silent();
+        }
+        self.persist_session();
+        cx.notify();
+        true
+    }
+
+    fn spawn_async_load(
+        &mut self,
+        tab_id: u64,
+        path: PathBuf,
+        progress: Arc<LoadProgress>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |weak, cx| {
+            let load_path = path.clone();
+            let load_progress = progress.clone();
+            let tick_progress = progress.clone();
+            let weak_tick = weak.clone();
+            let ticker = cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(33))
+                        .await;
+                    if tick_progress.is_cancelled() || tick_progress.phase() == LoadPhase::Done {
+                        break;
+                    }
+                    if weak_tick.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            });
+            let load = cx
+                .background_spawn(async move {
+                    load_file_with_progress(&load_path, Some(&load_progress))
+                })
+                .await;
+            drop(ticker);
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.finish_async_load(tab_id, path, progress, load, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn finish_async_load(
+        &mut self,
+        tab_id: u64,
+        path: PathBuf,
+        progress: Arc<LoadProgress>,
+        result: anyhow::Result<LoadedFile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let is_current_generation = matches!(
+            &self.tabs[idx].special_state,
+            TabSpecialState::Loading { progress: cur, .. } if Arc::ptr_eq(cur, &progress)
+        );
+        if !is_current_generation {
+            return;
+        }
+        match result {
+            Ok(LoadedFile::Cancelled) => {
+                let name = self.tabs[idx].title.clone();
+                self.force_close_tab(idx, window, cx);
+                let msg = fill(t(self.locale(), Key::LoadingCancelled), &[("name", &name)]);
+                self.show_toast(msg, false, cx);
+            }
+            Ok(loaded) => {
+                let tab = DocTab::from_loaded(
+                    tab_id,
+                    path,
+                    loaded,
+                    self.settings.default_md_mode,
+                    window,
+                    cx,
+                );
+                apply_editor_prefs(&self.settings, tab.fast_mode, &tab.editor_state, window, cx);
+                self._subscriptions.retain(|(tid, _)| *tid != Some(tab_id));
+                self.subscribe_editor(tab_id, &tab.editor_state, cx);
+                self.tabs[idx] = tab;
+                self.persist_session();
+                cx.notify();
+            }
+            Err(err) => {
+                self.force_close_tab(idx, window, cx);
+                let msg = fill(
+                    t(self.locale(), Key::ToastOpenError),
+                    &[("err", &err.to_string())],
+                );
+                self.show_toast(msg, true, cx);
+            }
+        }
+    }
+
+    /// Cancels an in-flight background load and closes its placeholder tab.
+    pub fn cancel_loading_tab(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let name = self.tabs[idx].title.clone();
+        self.tabs[idx].cancel_loading();
+        self.force_close_tab(idx, window, cx);
+        let msg = fill(t(self.locale(), Key::LoadingCancelled), &[("name", &name)]);
+        self.show_toast(msg, false, cx);
     }
 
     pub fn select_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -488,6 +1359,7 @@ impl WorkspaceView {
             return;
         }
         let removed = self.tabs.remove(idx);
+        removed.cancel_loading();
         self._subscriptions
             .retain(|(tab_id, _)| *tab_id != Some(removed.id));
         self.active_tab = match self.active_tab {
@@ -579,12 +1451,18 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_close_tab_id != Some(tab_id) {
+            return;
+        }
         self.pending_close_tab_id = None;
         self.force_close_tab_by_id(tab_id, window, cx);
         self.continue_window_close(window, cx);
     }
 
     pub fn save_pending_close(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close_tab_id != Some(tab_id) {
+            return;
+        }
         self.pending_close_tab_id = None;
         let continue_window = self.pending_close_window;
         self.save_tab_by_id_for_close(tab_id, continue_window, window, cx);
@@ -657,7 +1535,7 @@ impl WorkspaceView {
         Palette::apply(&self.settings, window, cx);
         let settings = &self.settings;
         for tab in &self.tabs {
-            apply_editor_prefs(settings, &tab.editor_state, window, cx);
+            apply_editor_prefs(settings, tab.fast_mode, &tab.editor_state, window, cx);
         }
         let lang = self.locale();
         self.file_filter_input.update(cx, |st, cx| {
@@ -762,7 +1640,7 @@ impl WorkspaceView {
             return;
         };
         if let Some(tab) = self.tabs.get_mut(idx) {
-            if tab.is_large_read_only() {
+            if tab.is_read_only_surface() {
                 if close_after_save {
                     self.force_close_tab_by_id(tab_id, window, cx);
                 }
@@ -1294,6 +2172,14 @@ impl WorkspaceView {
     }
 
     fn is_any_input_composing(&self, cx: &App) -> bool {
+        let dialog_composing = matches!(
+            &self.file_dialog,
+            Some(
+                FileDialogState::CreateFile { input, .. }
+                    | FileDialogState::CreateFolder { input, .. }
+                    | FileDialogState::Rename { input, .. }
+            ) if input.read(cx).is_composing()
+        );
         self.active_tab().is_some_and(|t| {
             t.editor_state.read(cx).is_composing()
                 || t.block_editor
@@ -1303,6 +2189,7 @@ impl WorkspaceView {
             || self.replace_input.read(cx).is_composing()
             || self.file_filter_input.read(cx).is_composing()
             || self.folder_search_input.read(cx).is_composing()
+            || dialog_composing
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1313,6 +2200,16 @@ impl WorkspaceView {
         if key == "escape" {
             let was_composing = std::mem::take(&mut self.suppress_next_escape);
             if was_composing || self.is_any_input_composing(cx) {
+                return;
+            }
+            if self.context_menu.is_some() {
+                self.close_context_menu(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.file_dialog.is_some() {
+                self.close_file_dialog(cx);
+                cx.stop_propagation();
                 return;
             }
             if self.settings_open {
@@ -1350,7 +2247,12 @@ impl WorkspaceView {
 
         // Never steal shortcuts while a modal (settings, unsaved dialog) is open,
         // or when Windows AltGr / character input should win.
-        if self.settings_open || self.pending_close_tab_id.is_some() || ev.prefer_character_input {
+        if self.settings_open
+            || self.pending_close_tab_id.is_some()
+            || self.file_dialog.is_some()
+            || self.context_menu.is_some()
+            || ev.prefer_character_input
+        {
             return;
         }
 
@@ -1414,6 +2316,73 @@ fn deduplicate_shortcuts(overrides: &mut BTreeMap<String, String>) {
         }
     }
     *overrides = cleaned;
+}
+
+fn name_error_key(err: NameError) -> Key {
+    match err {
+        NameError::Empty => Key::NameErrEmpty,
+        NameError::ContainsSeparator => Key::NameErrSeparator,
+        NameError::DotSegment => Key::NameErrDotSegment,
+        NameError::InvalidChars => Key::NameErrInvalidChars,
+        NameError::ReservedWindowsName => Key::NameErrReserved,
+    }
+}
+
+pub(crate) fn validate_name_text(lang: Locale, name: &str) -> Result<String, String> {
+    validate_entry_name(name)
+        .map(|()| name.trim().to_owned())
+        .map_err(|err| t(lang, name_error_key(err)).to_owned())
+}
+
+fn component_matches(a: std::path::Component<'_>, b: std::path::Component<'_>) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a.as_os_str() == b.as_os_str()
+    }
+}
+
+/// True when `candidate` equals `target` or lives inside the `target` directory tree.
+pub(crate) fn path_matches_or_inside(candidate: &Path, target: &Path) -> bool {
+    let candidate_parts: Vec<_> = candidate.components().collect();
+    let target_parts: Vec<_> = target.components().collect();
+    if target_parts.is_empty() || candidate_parts.len() < target_parts.len() {
+        return false;
+    }
+    target_parts
+        .iter()
+        .zip(&candidate_parts)
+        .all(|(&t, &c)| component_matches(c, t))
+}
+
+/// Rebase `path` from the `old_root` prefix onto `new_root` using filesystem path semantics.
+pub(crate) fn rebase_path(path: &Path, old_root: &Path, new_root: &Path) -> PathBuf {
+    if path == old_root {
+        return new_root.to_path_buf();
+    }
+    if let Ok(rel) = path.strip_prefix(old_root) {
+        return new_root.join(rel);
+    }
+    let path_parts: Vec<_> = path.components().collect();
+    let old_parts: Vec<_> = old_root.components().collect();
+    let matches_prefix = !old_parts.is_empty()
+        && old_parts.len() <= path_parts.len()
+        && old_parts
+            .iter()
+            .zip(&path_parts)
+            .all(|(&a, &b)| component_matches(a, b));
+    if matches_prefix {
+        let mut out = new_root.to_path_buf();
+        for part in &path_parts[old_parts.len()..] {
+            out.push(part.as_os_str());
+        }
+        return out;
+    }
+    path.to_path_buf()
 }
 
 fn normalized_path_key(path: &Path) -> String {
@@ -1512,9 +2481,68 @@ impl Render for WorkspaceView {
         let show_drawer = drawer_px > 4.0 && self.left_panel.is_some() && !self.focus_mode;
 
         let main_stage: AnyElement = if let Some(idx) = self.active_tab {
-            render_editor_stage(self, idx, p, lang, cx).into_any_element()
+            render_editor_stage(self, idx, p, lang, window, cx).into_any_element()
         } else {
             render_welcome(self, p, lang, cx).into_any_element()
+        };
+
+        // Keep the context-menu fade state alive across frames so every fresh open animates.
+        let _ = motion::fade_in_on_key(
+            "nib-ctx-menu-fade",
+            self.context_menu.as_ref().map(|m| m.seq).unwrap_or(0),
+            4.0,
+            window,
+            cx,
+        );
+
+        // Overlay presences are sampled here so both enter and exit animate smoothly.
+        let settings_presence =
+            motion::presence_fade("nib-settings-fade", self.settings_open, window, cx);
+        let file_dialog_presence = motion::presence_fade(
+            "nib-file-dialog-fade",
+            self.file_dialog.is_some(),
+            window,
+            cx,
+        );
+        let unsaved_presence = motion::presence_fade(
+            "nib-unsaved-fade",
+            self.pending_close_tab_id.is_some(),
+            window,
+            cx,
+        );
+
+        // Keep the latest file dialog snapshot only while fading out, then release its entity.
+        let last_file_dialog =
+            window.use_keyed_state("nib-file-dialog-last", cx, |_, _| None::<FileDialogState>);
+        if let Some(dialog) = self.file_dialog.clone() {
+            last_file_dialog.update(cx, |slot, _| *slot = Some(dialog));
+        } else if !file_dialog_presence.should_render() && last_file_dialog.read(cx).is_some() {
+            last_file_dialog.update(cx, |slot, _| *slot = None);
+        }
+        let file_dialog_for_render = if file_dialog_presence.should_render() {
+            self.file_dialog
+                .clone()
+                .or_else(|| last_file_dialog.read(cx).clone())
+        } else {
+            None
+        };
+
+        // Remember the unsaved-dialog tab id while it fades out (if the tab still exists).
+        let last_unsaved = window.use_keyed_state("nib-unsaved-last", cx, |_, _| 0u64);
+        if let Some(tab_id) = self.pending_close_tab_id {
+            if *last_unsaved.read(cx) != tab_id {
+                last_unsaved.update(cx, |slot, _| *slot = tab_id);
+            }
+        } else if !unsaved_presence.should_render() && *last_unsaved.read(cx) != 0 {
+            last_unsaved.update(cx, |slot, _| *slot = 0);
+        }
+        let unsaved_for_render = if unsaved_presence.should_render() {
+            self.pending_close_tab_id.or_else(|| {
+                let id = *last_unsaved.read(cx);
+                (id != 0 && self.tabs.iter().any(|t| t.id == id)).then_some(id)
+            })
+        } else {
+            None
         };
 
         let center_row = div()
@@ -1540,7 +2568,7 @@ impl Render for WorkspaceView {
                                 .w(px(self.settings.sidebar_width))
                                 .h_full()
                                 .flex_none()
-                                .child(render_sidebar(self, panel, p, lang, cx)),
+                                .child(render_sidebar(self, panel, p, lang, window, cx)),
                         ),
                 )
                 .child(
@@ -1665,26 +2693,59 @@ impl Render for WorkspaceView {
                         ),
                 )
             })
-            .when(self.settings_open, |d| {
-                d.child(render_settings_modal(self, p, lang, cx))
+            .when_some(self.context_menu.as_ref(), |d, menu| {
+                d.child(render_context_menu(self, menu, p, lang, window, cx))
             })
-            .when_some(self.pending_close_tab_id, |d, tab_id| {
-                d.child(render_unsaved_dialog(self, tab_id, p, lang, cx))
+            .when_some(file_dialog_for_render, |d, dialog| {
+                d.child(render_file_dialog(
+                    self,
+                    &dialog,
+                    p,
+                    lang,
+                    file_dialog_presence.progress,
+                    self.file_dialog.is_some(),
+                    window,
+                    cx,
+                ))
             })
-            .when_some(self.toast.as_ref(), |d, (msg, is_err, _)| {
-                d.child(render_toast(msg, *is_err, p))
+            .when(settings_presence.should_render(), |d| {
+                d.child(render_settings_modal(
+                    self,
+                    p,
+                    lang,
+                    settings_presence.progress,
+                    self.settings_open,
+                    window,
+                    cx,
+                ))
             })
+            .when_some(unsaved_for_render, |d, tab_id| {
+                d.child(render_unsaved_dialog(
+                    self,
+                    tab_id,
+                    p,
+                    lang,
+                    unsaved_presence.progress,
+                    self.pending_close_tab_id == Some(tab_id),
+                    window,
+                    cx,
+                ))
+            })
+            .when_some(render_toast(self, p, window, cx), |d, toast| d.child(toast))
     }
 }
 
 fn apply_editor_prefs(
     settings: &NibSettings,
+    fast_mode: bool,
     editor: &Entity<EditorState>,
     window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) {
     editor.update(cx, |ed, cx| {
-        ed.set_soft_wrap(settings.word_wrap, window, cx);
+        // Large editable files (> 2 MB) force soft-wrap off to avoid layout stalls.
+        let wrap = if fast_mode { false } else { settings.word_wrap };
+        ed.set_soft_wrap(wrap, window, cx);
         ed.set_line_number(settings.show_line_numbers, window, cx);
     });
 }

@@ -1,16 +1,112 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use encoding_rs::GB18030;
 use memchr::memchr;
 
-/// Files above 50 MB automatically open in zero-copy mmap read-only mode.
-pub const LARGE_FILE_READ_ONLY_BYTES: usize = 50 * 1024 * 1024;
+use crate::format::{UnsupportedFileInfo, inspect_file};
+
+/// Files above 512 KB load asynchronously on a background thread with a progress indicator.
+pub const ASYNC_LOAD_THRESHOLD_BYTES: usize = 512 * 1024;
+/// Markdown files above 512 KB default to Source view to keep opening instantaneous.
+pub const LARGE_MARKDOWN_SOURCE_BYTES: usize = 512 * 1024;
+/// Editable files above 2 MB disable Tree-sitter syntax parsing for fast editor opening.
+pub const DISABLE_SYNTAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
+/// Files above 10 MB automatically open in zero-copy mmap read-only mode.
+pub const LARGE_FILE_READ_ONLY_BYTES: usize = 10 * 1024 * 1024;
 const SPARSE_STRIDE: usize = 64;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LoadPhase {
+    Inspecting = 0,
+    Reading = 1,
+    Decoding = 2,
+    Indexing = 3,
+    Done = 4,
+}
+
+impl LoadPhase {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Inspecting,
+            1 => Self::Reading,
+            2 => Self::Decoding,
+            3 => Self::Indexing,
+            _ => Self::Done,
+        }
+    }
+}
+
+/// Thread-safe progress & cancellation handle shared between background file loading and UI.
+pub struct LoadProgress {
+    total_bytes: AtomicU64,
+    processed_bytes: AtomicU64,
+    phase: AtomicU8,
+    cancelled: AtomicBool,
+}
+
+impl LoadProgress {
+    pub fn new(total_bytes: u64) -> Arc<Self> {
+        Arc::new(Self {
+            total_bytes: AtomicU64::new(total_bytes),
+            processed_bytes: AtomicU64::new(0),
+            phase: AtomicU8::new(LoadPhase::Inspecting as u8),
+            cancelled: AtomicBool::new(false),
+        })
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_total(&self, total: u64) {
+        self.total_bytes.store(total, Ordering::Relaxed);
+    }
+
+    pub fn processed(&self) -> u64 {
+        self.processed_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_processed(&self, bytes: u64) {
+        self.processed_bytes.store(bytes, Ordering::Relaxed);
+        #[cfg(test)]
+        tests::observe_progress(self);
+    }
+
+    pub fn fraction(&self) -> f32 {
+        let total = self.total();
+        if total == 0 {
+            return if self.phase() == LoadPhase::Done {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        (self.processed() as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn phase(&self) -> LoadPhase {
+        LoadPhase::from_u8(self.phase.load(Ordering::Relaxed))
+    }
+
+    pub fn set_phase(&self, phase: LoadPhase) {
+        self.phase.store(phase as u8, Ordering::Relaxed);
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Encoding {
@@ -67,6 +163,8 @@ pub enum LoadedFile {
         lossy: bool,
     },
     LargeReadOnly(LargeMmapFile),
+    Unsupported(UnsupportedFileInfo),
+    Cancelled,
 }
 
 /// Memory-mapped read-only viewer for >50 MB text/log files with sparse line indexing.
@@ -85,6 +183,20 @@ pub struct LargeMmapFile {
 
 impl LargeMmapFile {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_progress(path, None)?
+            .ok_or_else(|| anyhow::anyhow!("cancelled opening {}", path.display()))
+    }
+
+    pub fn open_with_progress(
+        path: &Path,
+        progress: Option<&LoadProgress>,
+    ) -> Result<Option<Self>> {
+        if let Some(p) = progress {
+            if p.is_cancelled() {
+                return Ok(None);
+            }
+            p.set_phase(LoadPhase::Indexing);
+        }
         #[cfg(target_os = "windows")]
         let mapping = WindowsMmap::open(path)?;
         #[cfg(not(target_os = "windows"))]
@@ -95,31 +207,71 @@ impl LargeMmapFile {
         #[cfg(not(target_os = "windows"))]
         let slice = bytes.as_slice();
 
+        if let Some(p) = progress {
+            p.set_total(slice.len() as u64);
+        }
+
         let (encoding, bom_len) = detect_large_encoding(slice);
 
         let mut pos = bom_len.min(slice.len());
-        let mut sparse_offsets = vec![pos];
+        let mut sparse_offsets = Vec::with_capacity((slice.len() / 4096).clamp(1, 1_048_576));
+        sparse_offsets.push(pos);
         let mut line_idx = 0usize;
         let mut lf_count = 0usize;
         let mut crlf_count = 0usize;
         let mut max_line_bytes = 0usize;
 
-        while let Some((nl_start, next_pos)) = find_next_newline(slice, pos, encoding, bom_len) {
-            let line_slice = strip_trailing_cr(&slice[pos..nl_start], encoding);
-            if line_slice.len() < nl_start - pos {
-                crlf_count += 1;
-            } else {
-                lf_count += 1;
+        // Bound cancellation latency even for a single line spanning the entire file.
+        const BLOCK: usize = 1024 * 1024;
+        for (index, block) in slice[bom_len..].chunks(BLOCK).enumerate() {
+            let base = bom_len + index * BLOCK;
+            let mut record = |start: usize, next: usize| {
+                let line = strip_trailing_cr(&slice[pos..start], encoding);
+                if line.len() < start - pos {
+                    crlf_count += 1;
+                } else {
+                    lf_count += 1;
+                }
+                max_line_bytes = max_line_bytes.max(line.len());
+                pos = next;
+                line_idx += 1;
+                if line_idx.is_multiple_of(SPARSE_STRIDE) {
+                    sparse_offsets.push(next);
+                }
+                line_idx.is_multiple_of(4096) && report_cancelled(progress, next)
+            };
+            match encoding {
+                Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 => {
+                    for offset in memchr::memchr_iter(b'\n', block) {
+                        if record(base + offset, base + offset + 1) {
+                            return Ok(None);
+                        }
+                    }
+                }
+                Encoding::Utf16Le | Encoding::Utf16Be => {
+                    // BLOCK is even and the first block starts immediately after the BOM.
+                    let mut from = 0;
+                    while let Some((start, next)) = find_next_newline(block, from, encoding, 0) {
+                        if record(base + start, base + next) {
+                            return Ok(None);
+                        }
+                        from = next;
+                    }
+                }
             }
-            max_line_bytes = max_line_bytes.max(line_slice.len());
-            pos = next_pos;
-            line_idx += 1;
-            if line_idx.is_multiple_of(SPARSE_STRIDE) {
-                sparse_offsets.push(pos);
+            if report_cancelled(progress, base + block.len()) {
+                return Ok(None);
             }
         }
         let tail_slice = strip_trailing_cr(&slice[pos..], encoding);
         max_line_bytes = max_line_bytes.max(tail_slice.len());
+        if let Some(p) = progress {
+            if p.is_cancelled() {
+                return Ok(None);
+            }
+            p.set_processed(slice.len() as u64);
+            p.set_phase(LoadPhase::Done);
+        }
 
         let total_lines = line_idx + 1;
         let line_ending = if crlf_count > 0 && crlf_count * 2 >= (crlf_count + lf_count) {
@@ -128,7 +280,7 @@ impl LargeMmapFile {
             LineEnding::Lf
         };
 
-        Ok(Self {
+        Ok(Some(Self {
             #[cfg(target_os = "windows")]
             mapping,
             #[cfg(not(target_os = "windows"))]
@@ -139,10 +291,10 @@ impl LargeMmapFile {
             bom_len,
             line_ending,
             max_line_bytes,
-        })
+        }))
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         #[cfg(target_os = "windows")]
         {
             self.mapping.as_bytes()
@@ -249,6 +401,13 @@ impl LargeMmapFile {
     }
 }
 
+fn report_cancelled(progress: Option<&LoadProgress>, bytes: usize) -> bool {
+    progress.is_some_and(|p| {
+        p.set_processed(bytes as u64);
+        p.is_cancelled()
+    })
+}
+
 fn detect_large_encoding(slice: &[u8]) -> (Encoding, usize) {
     if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return (Encoding::Utf8Bom, 3);
@@ -262,7 +421,7 @@ fn detect_large_encoding(slice: &[u8]) -> (Encoding, usize) {
     let sample_len = slice.len().min(65536);
     let sample = &slice[..sample_len];
     let is_eof = slice.len() <= sample_len;
-    if let Some(enc) = detect_bomless_utf16(sample) {
+    if let Some(enc) = detect_bomless_utf16(sample, !is_eof) {
         return (enc, 0);
     }
     if is_valid_utf8_prefix(sample, is_eof) {
@@ -340,7 +499,7 @@ fn strip_trailing_cr(slice: &[u8], encoding: Encoding) -> &[u8] {
 }
 
 #[cfg(target_os = "windows")]
-struct WindowsMmap {
+pub(crate) struct WindowsMmap {
     _file: File,
     mapping_handle: windows::Win32::Foundation::HANDLE,
     ptr: *const u8,
@@ -354,7 +513,7 @@ unsafe impl Sync for WindowsMmap {}
 
 #[cfg(target_os = "windows")]
 impl WindowsMmap {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
@@ -411,7 +570,7 @@ impl WindowsMmap {
     /// Callers rely on `LargeMmapFile` never mutating through this view and bounds-checking
     /// offsets against `self.len` (which is fixed at `open()` time via `usize::try_from`),
     /// assuming external writers do not truncate the file below `self.len` during viewing.
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         if self.len == 0 || self.ptr.is_null() {
             &[]
         } else {
@@ -443,20 +602,81 @@ impl Drop for WindowsMmap {
 }
 
 pub fn load_file(path: &Path) -> Result<LoadedFile> {
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    let byte_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-    if byte_len > LARGE_FILE_READ_ONLY_BYTES {
-        return Ok(LoadedFile::LargeReadOnly(LargeMmapFile::open(path)?));
+    load_file_with_progress(path, None)
+}
+
+pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> Result<LoadedFile> {
+    if let Some(p) = progress {
+        if p.is_cancelled() {
+            return Ok(LoadedFile::Cancelled);
+        }
+        p.set_phase(LoadPhase::Inspecting);
     }
-    let raw = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    let raw_len = meta.len();
+    if let Some(p) = progress {
+        p.set_total(raw_len);
+    }
+    if let Some(info) = inspect_file(path)? {
+        if let Some(p) = progress {
+            p.set_processed(raw_len);
+            p.set_phase(LoadPhase::Done);
+        }
+        return Ok(LoadedFile::Unsupported(info));
+    }
+    let byte_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
+    if byte_len > LARGE_FILE_READ_ONLY_BYTES {
+        return match LargeMmapFile::open_with_progress(path, progress)? {
+            Some(mmap) => Ok(LoadedFile::LargeReadOnly(mmap)),
+            None => Ok(LoadedFile::Cancelled),
+        };
+    }
+    if let Some(p) = progress {
+        if p.is_cancelled() {
+            return Ok(LoadedFile::Cancelled);
+        }
+        p.set_phase(LoadPhase::Reading);
+    }
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut raw = Vec::with_capacity(byte_len);
+    const CHUNK: usize = 256 * 1024;
+    loop {
+        let count = Read::by_ref(&mut file)
+            .take(CHUNK as u64)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("read {}", path.display()))?;
+        if report_cancelled(progress, raw.len()) {
+            return Ok(LoadedFile::Cancelled);
+        }
+        if count < CHUNK {
+            break;
+        }
+    }
+    if let Some(p) = progress {
+        if p.is_cancelled() {
+            return Ok(LoadedFile::Cancelled);
+        }
+        p.set_total(raw.len() as u64);
+        p.set_phase(LoadPhase::Decoding);
+    }
     let (decoded, encoding, lossy) = decode_bytes_checked(&raw);
     let line_ending = detect_line_ending(&decoded);
-    let normalized = decoded.replace("\r\n", "\n");
+    let normalized = if decoded.contains('\r') {
+        decoded.replace("\r\n", "\n")
+    } else {
+        decoded
+    };
+    if let Some(p) = progress {
+        if p.is_cancelled() {
+            return Ok(LoadedFile::Cancelled);
+        }
+        p.set_phase(LoadPhase::Done);
+    }
     Ok(LoadedFile::Editable {
         text: normalized,
         encoding,
         line_ending,
-        byte_len,
+        byte_len: raw.len(),
         lossy,
     })
 }
@@ -485,7 +705,7 @@ pub fn decode_bytes_checked(raw: &[u8]) -> (String, Encoding, bool) {
         let (text, lossy) = decode_utf16_bytes(rest, true);
         return (text, Encoding::Utf16Be, lossy);
     }
-    if let Some(enc) = detect_bomless_utf16(raw) {
+    if let Some(enc) = detect_bomless_utf16(raw, false) {
         let be = matches!(enc, Encoding::Utf16Be);
         let (text, lossy) = decode_utf16_bytes(raw, be);
         return (text, enc, lossy);
@@ -530,51 +750,59 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> (String, bool) {
     (out, lossy)
 }
 
-fn detect_bomless_utf16(sample: &[u8]) -> Option<Encoding> {
-    if sample.len() < 2 || !sample.contains(&0) {
+pub(crate) fn detect_bomless_utf16(raw: &[u8], partial: bool) -> Option<Encoding> {
+    let sample = &raw[..raw.len().min(crate::format::SNIFF_BYTES_LEN)];
+    if (!partial && !raw.len().is_multiple_of(2))
+        || !sample.contains(&0)
+        || sample.starts_with(crate::format::OLE2)
+    {
         return None;
     }
-    let check_len = sample.len().min(65536);
-    let (chunks, _) = sample[..check_len].as_chunks::<2>();
-    if chunks.is_empty() {
+    let (pairs, _) = sample.as_chunks::<2>();
+    let mut even = 0;
+    let mut odd = 0;
+    for &[a, b] in pairs {
+        even += usize::from(a == 0);
+        odd += usize::from(b == 0);
+    }
+    let (encoding, decode): (_, fn([u8; 2]) -> u16) = if odd > even * 4 {
+        (Encoding::Utf16Le, u16::from_le_bytes)
+    } else if even > odd * 4 {
+        (Encoding::Utf16Be, u16::from_be_bytes)
+    } else {
+        return None;
+    };
+    let single_nul = even.max(odd) == 1 && pairs.len() > 1;
+    if even.max(odd) * 2 < pairs.len() && std::str::from_utf8(sample).is_ok() && !single_nul {
         return None;
     }
-    let mut even_nul = 0usize;
-    let mut odd_nul = 0usize;
-    for &[b0, b1] in chunks {
-        if b0 == 0 {
-            even_nul += 1;
-        }
-        if b1 == 0 {
-            odd_nul += 1;
+    // A prefix can stop between the two halves of a surrogate pair.
+    let mut units = pairs.iter().copied().map(decode);
+    if (partial || sample.len() < raw.len())
+        && pairs
+            .last()
+            .is_some_and(|&pair| (0xd800..=0xdbff).contains(&decode(pair)))
+    {
+        units.next_back();
+    }
+    let mut controls = 0;
+    let mut has_line_break = false;
+    let mut has_cjk = false;
+    for ch in char::decode_utf16(units) {
+        match ch.ok()? {
+            '\n' | '\r' => has_line_break = true,
+            '\t' => {}
+            '\u{3400}'..='\u{9fff}' => has_cjk = true,
+            '\0' | '\u{fffe}' | '\u{ffff}' => return None,
+            c if c.is_control() => controls += 1,
+            _ => {}
         }
     }
-    let pairs = chunks.len();
-    if pairs == 1 {
-        let [b0, b1] = chunks[0];
-        if b1 == 0 && b0 != 0 && (b0.is_ascii_graphic() || b0.is_ascii_whitespace()) {
-            return Some(Encoding::Utf16Le);
-        }
-        if b0 == 0 && b1 != 0 && (b1.is_ascii_graphic() || b1.is_ascii_whitespace()) {
-            return Some(Encoding::Utf16Be);
-        }
+    // A lone NUL in ordinary bytes is weak evidence. Require a CJK line with an aligned break.
+    if single_nul && !(has_line_break && has_cjk) {
         return None;
     }
-    let is_le = odd_nul >= 2
-        && odd_nul > even_nul.saturating_mul(4)
-        && (odd_nul.saturating_mul(2) >= pairs
-            || std::str::from_utf8(&sample[..check_len]).is_err());
-    if is_le {
-        return Some(Encoding::Utf16Le);
-    }
-    let is_be = even_nul >= 2
-        && even_nul > odd_nul.saturating_mul(4)
-        && (even_nul.saturating_mul(2) >= pairs
-            || std::str::from_utf8(&sample[..check_len]).is_err());
-    if is_be {
-        return Some(Encoding::Utf16Be);
-    }
-    None
+    (controls * 100 <= pairs.len() * 5).then_some(encoding)
 }
 
 pub fn encode_bytes(text: &str, encoding: Encoding, line_ending: LineEnding) -> Vec<u8> {
@@ -759,6 +987,237 @@ mod tests {
     }
 
     #[test]
+    fn container_headers_override_utf16_like_payloads() {
+        use crate::format::{ContainerHint::*, OLE2, UnsupportedKind::*};
+        let dir = TempDir::new("containers");
+        for (name, kind, container) in [
+            ("a.wps", WpsWriter, Ole2Compound),
+            ("a.et", WpsSpreadsheet, Ole2Compound),
+            ("a.dps", WpsPresentation, Ole2Compound),
+            ("b.WPS", WpsWriter, ZipArchive),
+            ("b.docx", OfficeWord, ZipArchive),
+            ("b.xlsx", OfficeExcel, ZipArchive),
+            ("unknown", Binary, Ole2Compound),
+        ] {
+            let path = dir.path().join(name);
+            let mut header = if container == Ole2Compound {
+                OLE2
+            } else {
+                b"PK\x03\x04"
+            }
+            .to_vec();
+            header.extend(b"A\0".repeat(512));
+            if container == Ole2Compound {
+                assert!(detect_bomless_utf16(&header, false).is_none());
+            }
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&header).unwrap();
+            let len = LARGE_FILE_READ_ONLY_BYTES as u64 + 1024;
+            file.set_len(len).unwrap();
+            drop(file);
+            let LoadedFile::Unsupported(info) = load_file(&path).unwrap() else {
+                panic!("{name}")
+            };
+            assert_eq!(info.kind, kind);
+            assert_eq!(
+                info.kind.is_wps(),
+                matches!(kind, WpsWriter | WpsSpreadsheet | WpsPresentation)
+            );
+            assert_eq!(info.container, container);
+            assert_eq!(info.byte_len, len);
+        }
+    }
+
+    #[test]
+    fn unknown_extensions_distinguish_binary_and_text() {
+        use crate::format::{ContainerHint, SNIFF_BYTES_LEN, sniff_bytes};
+        let dir = TempDir::new("sniff");
+        let path = dir.path().join("unknown.dat");
+        for (data, hint) in [
+            (b"abc\0def".as_slice(), ContainerHint::BinaryBytes),
+            (b"\x01\0\x02\0\x03\0", ContainerHint::BinaryBytes),
+            (b"a\0b\0\x01\xd8", ContainerHint::BinaryBytes),
+            (b"\x7fELF", ContainerHint::ElfBinary),
+            (b"\x89PNG\r\n\x1a\n", ContainerHint::ImageHeader),
+            (b"RIFF1234WEBP", ContainerHint::ImageHeader),
+            (b"SQLite format 3\0", ContainerHint::SqliteDatabase),
+        ] {
+            fs::write(&path, data).unwrap();
+            let LoadedFile::Unsupported(info) = load_file(&path).unwrap() else {
+                panic!("{data:?}")
+            };
+            assert_eq!(info.container, hint);
+            if hint == ContainerHint::BinaryBytes {
+                assert_eq!(info.kind, crate::format::UnsupportedKind::Binary);
+            }
+        }
+        let mut bytes = [b'x'; 100];
+        bytes[..8].fill(1);
+        assert!(sniff_bytes(&path, &bytes, 100).is_none());
+        bytes[8] = 127;
+        assert!(sniff_bytes(&path, &bytes, 100).is_some());
+        let mut prefix = vec![b'a'; SNIFF_BYTES_LEN];
+        prefix.push(0);
+        fs::write(&path, &prefix).unwrap();
+        assert!(inspect_file(&path).unwrap().is_none());
+        assert!(sniff_bytes(&path, &prefix, prefix.len() as u64).is_none());
+        for enc in [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Gb18030,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+        ] {
+            let expected = format!("{}🙂中文", "a".repeat(4095));
+            let data = encode_bytes(&expected, enc, LineEnding::Lf);
+            let skip = if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) {
+                2
+            } else {
+                0
+            };
+            fs::write(&path, &data[skip..]).unwrap();
+            let LoadedFile::Editable {
+                encoding,
+                text,
+                lossy,
+                ..
+            } = load_file(&path).unwrap()
+            else {
+                panic!("{enc:?}")
+            };
+            assert_eq!(encoding, enc);
+            assert_eq!(text, expected);
+            assert!(!lossy);
+        }
+    }
+
+    #[test]
+    fn short_bomless_cjk_lines_and_crlf_across_index_blocks() {
+        let dir = TempDir::new("block_boundary");
+        let path = dir.path().join("data");
+        for enc in [Encoding::Utf16Le, Encoding::Utf16Be] {
+            let data = encode_bytes("中文\n", enc, LineEnding::Lf);
+            fs::write(&path, &data[2..]).unwrap();
+            let LoadedFile::Editable { encoding, text, .. } = load_file(&path).unwrap() else {
+                panic!("{enc:?}")
+            };
+            assert_eq!(encoding, enc);
+            assert_eq!(text, "中文\n");
+        }
+        for enc in [
+            Encoding::Utf8Bom,
+            Encoding::Gb18030,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+        ] {
+            let width = if matches!(enc, Encoding::Utf16Le | Encoding::Utf16Be) {
+                2
+            } else {
+                1
+            };
+            let line_len = 1024 * 1024 / width - 1;
+            let prefix = if enc == Encoding::Gb18030 { "中" } else { "" };
+            let prefix_bytes = if prefix.is_empty() { 0 } else { 2 };
+            let text = format!("{prefix}{}\n上海", "a".repeat(line_len - prefix_bytes));
+            fs::write(&path, encode_bytes(&text, enc, LineEnding::CrLf)).unwrap();
+            let index = LargeMmapFile::open(&path).unwrap();
+            assert_eq!(index.line_count(), 2);
+            assert_eq!(index.line_ending(), LineEnding::CrLf);
+            assert_eq!(index.max_line_bytes(), line_len * width);
+            assert_eq!(index.encoding(), enc);
+            assert_eq!(index.line_text(1), "上海");
+        }
+    }
+
+    #[test]
+    fn hex_rows_are_safe_at_both_ends() {
+        use crate::format::HexInspector;
+        let dir = TempDir::new("hex");
+        let path = dir.path().join("hex");
+        for (data, rows, tail) in [
+            (b"".as_slice(), 1, ""),
+            (b"\xff", 1, "."),
+            (b"0123456789abcdef", 1, "0123456789abcdef"),
+            (b"0123456789abcdefZ\0", 2, "Z."),
+        ] {
+            fs::write(&path, data).unwrap();
+            let hex = HexInspector::open(&path).unwrap();
+            assert_eq!(hex.byte_len(), data.len());
+            assert_eq!(hex.row_count(), rows);
+            let last = hex.format_row(rows - 1);
+            assert_eq!(last.ascii, tail);
+            if rows == 2 {
+                assert_eq!(last.offset, "00000010");
+                assert_eq!(last.hex.trim(), "5A 00");
+            }
+            for row in [rows, usize::MAX] {
+                assert!(hex.format_row(row).ascii.is_empty());
+                assert!(hex.format_row(row).hex.trim().is_empty());
+            }
+        }
+    }
+
+    // Trigger cancellation at a deterministic checkpoint without racing the loader thread.
+    thread_local! {
+        static UPDATES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+        static CANCEL_ON_UPDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn observe_progress(p: &LoadProgress) {
+        UPDATES.with_borrow_mut(|values| values.push(p.processed()));
+        if CANCEL_ON_UPDATE.get() {
+            p.cancel();
+        }
+    }
+
+    #[test]
+    fn progress_and_cancellation_for_editable_and_long_unbroken_lines() {
+        let dir = TempDir::new("progress");
+        let path = dir.path().join("progress.txt");
+        for (len, bom) in [
+            (ASYNC_LOAD_THRESHOLD_BYTES, b"".as_slice()),
+            (LARGE_FILE_READ_ONLY_BYTES + 1024, b""),
+            (LARGE_FILE_READ_ONLY_BYTES + 1024, b"\xfe\xff"),
+        ] {
+            let mut data = vec![b'x'; len];
+            data[..bom.len()].copy_from_slice(bom);
+            fs::write(&path, data).unwrap();
+            let p = LoadProgress::new(0);
+            p.cancel();
+            assert!(matches!(
+                load_file_with_progress(&path, Some(&p)).unwrap(),
+                LoadedFile::Cancelled
+            ));
+            assert!(
+                LargeMmapFile::open_with_progress(&path, Some(&p))
+                    .unwrap()
+                    .is_none()
+            );
+            let p = LoadProgress::new(0);
+            CANCEL_ON_UPDATE.set(true);
+            let result = load_file_with_progress(&path, Some(&p)).unwrap();
+            CANCEL_ON_UPDATE.set(false);
+            assert!(matches!(result, LoadedFile::Cancelled));
+            assert!(p.processed() > 0 && p.processed() < p.total());
+
+            let p = LoadProgress::new(0);
+            UPDATES.with_borrow_mut(Vec::clear);
+            let result = load_file_with_progress(&path, Some(&p)).unwrap();
+            assert_eq!(
+                matches!(result, LoadedFile::LargeReadOnly(_)),
+                len > LARGE_FILE_READ_ONLY_BYTES
+            );
+            assert_eq!(p.phase(), LoadPhase::Done);
+            assert_eq!(p.fraction(), 1.0);
+            assert_eq!(p.processed(), len as u64);
+            UPDATES.with_borrow(|values| {
+                assert!(values.is_sorted());
+                assert!(values.iter().any(|&n| n > 0 && n < len as u64));
+            });
+        }
+    }
+
+    #[test]
     fn roundtrips_gb18030_and_utf8_bom() {
         let src = "你好，Nib！\n第二行";
         let gb = encode_bytes(src, Encoding::Gb18030, LineEnding::CrLf);
@@ -815,7 +1274,7 @@ mod tests {
         fs::write(&file_path, [0x80, 0xFF, b'x']).unwrap();
         match load_file(&file_path).unwrap() {
             LoadedFile::Editable { lossy, .. } => assert!(lossy),
-            LoadedFile::LargeReadOnly(_) => panic!("expected editable"),
+            _ => panic!("expected editable, got non-editable variant"),
         }
     }
 

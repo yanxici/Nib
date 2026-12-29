@@ -28,8 +28,10 @@ pub const TAB_MIN_W: f32 = 124.;
 pub const TAB_MAX_W: f32 = 220.;
 pub const SEGMENT_H: f32 = 24.;
 
-pub const FILE_ROW_H: f32 = 28.;
-pub const OUTLINE_ROW_H: f32 = 28.;
+pub const FILE_ROW_H: f32 = 32.;
+pub const FILE_TREE_GAP: f32 = 3.5;
+pub const FILE_TREE_INDENT: f32 = 16.;
+pub const OUTLINE_ROW_H: f32 = 30.;
 
 pub const WELCOME_COLUMN_MAX: f32 = 680.;
 pub const WELCOME_BRAND: f32 = 48.;

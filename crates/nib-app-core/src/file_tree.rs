@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::document::{decode_bytes, is_markdown_path};
+use crate::format::{is_likely_unsupported_path, sniff_bytes};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -10,6 +11,7 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_markdown: bool,
+    pub is_unsupported: bool,
     pub size: u64,
 }
 
@@ -64,6 +66,7 @@ pub fn list_directory(dir: &Path) -> Vec<FileEntry> {
         }
         out.push(FileEntry {
             is_markdown: !is_dir && is_markdown_path(Some(&path)),
+            is_unsupported: !is_dir && is_likely_unsupported_path(&path),
             name,
             path,
             is_dir,
@@ -117,10 +120,13 @@ fn search_recursive(
                 continue;
             }
             search_recursive(&entry.path, needle, max_hits, depth + 1, visited, hits);
-        } else if entry.size <= 2 * 1024 * 1024 {
+        } else if !entry.is_unsupported && entry.size <= 2 * 1024 * 1024 {
             let Ok(raw) = fs::read(&entry.path) else {
                 continue;
             };
+            if sniff_bytes(&entry.path, &raw, raw.len() as u64).is_some() {
+                continue;
+            }
             let (text, _) = decode_bytes(&raw);
             for (idx, line) in text.lines().enumerate() {
                 let matched = if needle_is_ascii && line.is_ascii() {
@@ -178,6 +184,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn search_skips_known_formats_and_binary_content() {
+        let dir = TempDir::new("binary_search");
+        for (name, bytes) in [
+            ("fake.WPS", b"needle".as_slice()),
+            ("unknown.dat", b"needle\0data"),
+            ("packed", b"PK\x03\x04needle"),
+            ("text.svg", b"<svg>needle</svg>"),
+        ] {
+            fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let hits = search_folder(dir.path(), "needle", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_name, "text.svg");
     }
 
     #[test]

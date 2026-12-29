@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nib_app_core::{
-    Encoding, LargeMmapFile, LineEnding, LoadedFile, ViewMode, detect_language, is_markdown_path,
+    DISABLE_SYNTAX_HIGHLIGHT_BYTES, Encoding, HexInspector, LARGE_MARKDOWN_SOURCE_BYTES,
+    LargeMmapFile, LineEnding, LoadProgress, LoadedFile, UnsupportedFileInfo, ViewMode,
+    detect_language, is_markdown_path,
 };
 use nib_markdown::{
     DocStats, HeadingItem, MdBlock, apply_task_toggle, block_index_for_offset, compute_stats,
@@ -11,17 +13,34 @@ use nib_markdown::{
 };
 use nib_ui_kit::ui_kit::*;
 
+/// Non-standard document stage states encapsulated outside `WorkspaceView`.
+pub enum TabSpecialState {
+    None,
+    Loading {
+        byte_len: u64,
+        progress: Arc<LoadProgress>,
+    },
+    Unsupported(UnsupportedFileInfo),
+    HexInspect {
+        info: UnsupportedFileInfo,
+        hex: Arc<HexInspector>,
+        scroll: UniformListScrollHandle,
+    },
+}
+
 pub struct DocTab {
     pub id: u64,
     pub path: Option<PathBuf>,
     pub title: String,
     pub dirty: bool,
     pub decode_lossy: bool,
+    pub fast_mode: bool,
     pub encoding: Encoding,
     pub line_ending: LineEnding,
     pub view_mode: ViewMode,
     pub content: String,
     pub large_file: Option<Arc<LargeMmapFile>>,
+    pub special_state: TabSpecialState,
     pub editor_state: Entity<EditorState>,
     pub preview_state: Entity<TextViewState>,
     pub blocks: Vec<MdBlock>,
@@ -69,16 +88,65 @@ impl DocTab {
             title,
             dirty: false,
             decode_lossy: false,
+            fast_mode: false,
             encoding: Encoding::Utf8,
             line_ending: LineEnding::Lf,
             view_mode,
             content: initial_content,
             large_file: None,
+            special_state: TabSpecialState::None,
             editor_state,
             preview_state,
             blocks,
             outline,
             stats,
+            active_block: None,
+            block_editor: None,
+            live_scroll: ScrollHandle::new(),
+            read_scroll: ScrollHandle::new(),
+            split_scroll: ScrollHandle::new(),
+            large_scroll: UniformListScrollHandle::new(),
+            find_matches: Vec::new(),
+            find_current: 0,
+            revision: 0,
+            derived_revision: 0,
+            blocks_synced_revision: 0,
+            suppressing_editor_sync: false,
+        }
+    }
+
+    pub fn new_loading(
+        id: u64,
+        path: PathBuf,
+        byte_len: u64,
+        progress: Arc<LoadProgress>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let title = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let editor_state = cx.new(|cx| EditorState::new(window, cx));
+        let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
+        Self {
+            id,
+            path: Some(path),
+            title,
+            dirty: false,
+            decode_lossy: false,
+            fast_mode: false,
+            encoding: Encoding::Utf8,
+            line_ending: LineEnding::Lf,
+            view_mode: ViewMode::Source,
+            content: String::new(),
+            large_file: None,
+            special_state: TabSpecialState::Loading { byte_len, progress },
+            editor_state,
+            preview_state,
+            blocks: Vec::new(),
+            outline: Vec::new(),
+            stats: DocStats::default(),
             active_block: None,
             block_editor: None,
             live_scroll: ScrollHandle::new(),
@@ -114,16 +182,18 @@ impl DocTab {
                 text,
                 encoding,
                 line_ending,
+                byte_len,
                 lossy,
-                ..
             } => {
-                let view_mode = if is_md {
+                let fast_mode = byte_len > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
+                let effective_lang = if fast_mode { "plain" } else { lang };
+                let view_mode = if is_md && byte_len <= LARGE_MARKDOWN_SOURCE_BYTES {
                     default_md_mode
                 } else {
                     ViewMode::Source
                 };
                 let editor_state = cx.new(|cx| {
-                    let mut st = EditorState::new(window, cx).language(lang);
+                    let mut st = EditorState::new(window, cx).language(effective_lang);
                     st.set_value(text.clone(), window, cx);
                     st
                 });
@@ -148,7 +218,7 @@ impl DocTab {
                 } else {
                     0
                 };
-                let outline = if is_md {
+                let outline = if is_md && byte_len <= DISABLE_SYNTAX_HIGHLIGHT_BYTES {
                     extract_outline(&text)
                 } else {
                     Vec::new()
@@ -160,11 +230,13 @@ impl DocTab {
                     title,
                     dirty: false,
                     decode_lossy: lossy,
+                    fast_mode,
                     encoding,
                     line_ending,
                     view_mode,
                     content: text,
                     large_file: None,
+                    special_state: TabSpecialState::None,
                     editor_state,
                     preview_state,
                     blocks,
@@ -196,11 +268,13 @@ impl DocTab {
                     title,
                     dirty: false,
                     decode_lossy: false,
+                    fast_mode: true,
                     encoding,
                     line_ending,
                     view_mode: ViewMode::Source,
                     content: String::new(),
                     large_file: Some(Arc::new(mmap)),
+                    special_state: TabSpecialState::None,
                     editor_state,
                     preview_state,
                     blocks: Vec::new(),
@@ -223,6 +297,76 @@ impl DocTab {
                     suppressing_editor_sync: false,
                 }
             }
+            LoadedFile::Unsupported(info) => {
+                let editor_state = cx.new(|cx| EditorState::new(window, cx));
+                let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
+                Self {
+                    id,
+                    path: Some(path),
+                    title,
+                    dirty: false,
+                    decode_lossy: false,
+                    fast_mode: false,
+                    encoding: Encoding::Utf8,
+                    line_ending: LineEnding::Lf,
+                    view_mode: ViewMode::Source,
+                    content: String::new(),
+                    large_file: None,
+                    special_state: TabSpecialState::Unsupported(info),
+                    editor_state,
+                    preview_state,
+                    blocks: Vec::new(),
+                    outline: Vec::new(),
+                    stats: DocStats::default(),
+                    active_block: None,
+                    block_editor: None,
+                    live_scroll: ScrollHandle::new(),
+                    read_scroll: ScrollHandle::new(),
+                    split_scroll: ScrollHandle::new(),
+                    large_scroll: UniformListScrollHandle::new(),
+                    find_matches: Vec::new(),
+                    find_current: 0,
+                    revision: 0,
+                    derived_revision: 0,
+                    blocks_synced_revision: 0,
+                    suppressing_editor_sync: false,
+                }
+            }
+            LoadedFile::Cancelled => {
+                let editor_state = cx.new(|cx| EditorState::new(window, cx));
+                let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
+                Self {
+                    id,
+                    path: Some(path),
+                    title,
+                    dirty: false,
+                    decode_lossy: false,
+                    fast_mode: false,
+                    encoding: Encoding::Utf8,
+                    line_ending: LineEnding::Lf,
+                    view_mode: ViewMode::Source,
+                    content: String::new(),
+                    large_file: None,
+                    special_state: TabSpecialState::None,
+                    editor_state,
+                    preview_state,
+                    blocks: Vec::new(),
+                    outline: Vec::new(),
+                    stats: DocStats::default(),
+                    active_block: None,
+                    block_editor: None,
+                    live_scroll: ScrollHandle::new(),
+                    read_scroll: ScrollHandle::new(),
+                    split_scroll: ScrollHandle::new(),
+                    large_scroll: UniformListScrollHandle::new(),
+                    find_matches: Vec::new(),
+                    find_current: 0,
+                    revision: 0,
+                    derived_revision: 0,
+                    blocks_synced_revision: 0,
+                    suppressing_editor_sync: false,
+                }
+            }
         }
     }
 
@@ -230,8 +374,50 @@ impl DocTab {
         self.large_file.is_some()
     }
 
+    pub fn is_loading(&self) -> bool {
+        matches!(self.special_state, TabSpecialState::Loading { .. })
+    }
+
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self.special_state, TabSpecialState::Unsupported(_))
+    }
+
+    pub fn is_hex_inspect(&self) -> bool {
+        matches!(self.special_state, TabSpecialState::HexInspect { .. })
+    }
+
+    pub fn is_read_only_surface(&self) -> bool {
+        self.is_large_read_only() || !matches!(self.special_state, TabSpecialState::None)
+    }
+
     pub fn is_markdown(&self) -> bool {
-        !self.is_large_read_only() && is_markdown_path(self.path.as_deref())
+        !self.is_read_only_surface() && is_markdown_path(self.path.as_deref())
+    }
+
+    pub fn cancel_loading(&self) {
+        if let TabSpecialState::Loading { progress, .. } = &self.special_state {
+            progress.cancel();
+        }
+    }
+
+    pub fn enter_hex_inspect(&mut self, hex: Arc<HexInspector>) {
+        if let TabSpecialState::Unsupported(info) =
+            std::mem::replace(&mut self.special_state, TabSpecialState::None)
+        {
+            self.special_state = TabSpecialState::HexInspect {
+                info,
+                hex,
+                scroll: UniformListScrollHandle::new(),
+            };
+        }
+    }
+
+    pub fn exit_hex_inspect(&mut self) {
+        if let TabSpecialState::HexInspect { info, .. } =
+            std::mem::replace(&mut self.special_state, TabSpecialState::None)
+        {
+            self.special_state = TabSpecialState::Unsupported(info);
+        }
     }
 
     pub fn base_dir(&self) -> Option<PathBuf> {
@@ -260,7 +446,7 @@ impl DocTab {
     /// Recomputes derived metadata (`stats`, `outline`) and, when not in `ViewMode::Source`,
     /// `blocks` + `preview_state` from `self.content`.
     pub fn sync_derived_for_mode(&mut self, cx: &mut App) {
-        if self.is_large_read_only() {
+        if self.is_read_only_surface() {
             return;
         }
         if self.derived_revision != self.revision {
@@ -325,7 +511,7 @@ impl DocTab {
     /// Intentionally defers heavy full-doc `split_blocks` / `extract_outline` / `compute_stats`
     /// / `preview_state.set_text` work to the debounced / on-demand sync path.
     pub fn pull_from_editor(&mut self, cx: &mut App) -> bool {
-        if self.suppressing_editor_sync || self.is_large_read_only() {
+        if self.suppressing_editor_sync || self.is_read_only_surface() {
             return false;
         }
         let text = self.editor_state.read(cx).value().to_string();
@@ -344,7 +530,7 @@ impl DocTab {
 
     /// Activates inline editing on block `block_idx` in Live Preview mode.
     pub fn activate_block(&mut self, block_idx: usize, window: &mut Window, cx: &mut App) {
-        if self.is_large_read_only() {
+        if self.is_read_only_surface() {
             return;
         }
         self.ensure_derived_synced(cx);
@@ -490,7 +676,7 @@ impl DocTab {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.is_large_read_only() {
+        if self.is_read_only_surface() {
             return;
         }
         let m = event.marker_range();
@@ -504,7 +690,7 @@ impl DocTab {
     pub fn recompute_find(&mut self, query: &str, match_case: bool) {
         self.find_matches.clear();
         self.find_current = 0;
-        if query.is_empty() || self.is_large_read_only() {
+        if query.is_empty() || self.is_read_only_surface() {
             return;
         }
         if match_case {

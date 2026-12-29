@@ -1,19 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use nib_app_core::FileEntry;
+use nib_app_core::{FileEntry, UnsupportedKind, classify_extension};
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph, icon_button},
-    primitives::{drawer_header, empty_state, top_highlight},
+    motion,
+    primitives::{BadgeTone, badge_pill, drawer_header, empty_state, top_highlight},
     theme::{
-        FILE_ROW_H, FONT_MONO, ICON_XS, LINE_2XS, LINE_XS, OUTLINE_ROW_H, Palette, RADIUS_LG,
-        RADIUS_MD, TEXT_2XS, TEXT_3XS, TEXT_XS, WEIGHT_UI_LABEL, alpha,
+        FILE_ROW_H, FILE_TREE_GAP, FILE_TREE_INDENT, FONT_MONO, ICON_XS, LINE_2XS, LINE_XS,
+        OUTLINE_ROW_H, Palette, RADIUS_LG, RADIUS_MD, TEXT_2XS, TEXT_3XS, TEXT_XS, WEIGHT_UI_LABEL,
+        alpha,
     },
     ui_kit::*,
 };
 
-use crate::workspace::{LeftPanel, WorkspaceView};
+use crate::{
+    context_menu::ContextMenuTarget,
+    workspace::{LeftPanel, WorkspaceView},
+};
 
 pub(crate) struct FlatTreeRow {
     entry: FileEntry,
@@ -83,8 +88,16 @@ pub fn render_sidebar(
     panel: LeftPanel,
     p: Palette,
     lang: Locale,
+    window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
+    let panel_key = match panel {
+        LeftPanel::Files => 0u64,
+        LeftPanel::Outline => 1,
+        LeftPanel::Search => 2,
+    };
+    let (opacity, dy) =
+        motion::fade_in_on_key("nib-sidebar-panel-fade", panel_key, 3.0, window, cx);
     let inner = match panel {
         LeftPanel::Files => render_files_panel(view, p, lang, cx),
         LeftPanel::Outline => render_outline_panel(view, p, lang, cx),
@@ -112,7 +125,27 @@ pub fn render_sidebar(
         shell = shell.border_r_1().border_color(p.hairline());
     }
 
-    shell.child(inner)
+    shell.child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .top(dy)
+            .opacity(opacity)
+            .child(inner),
+    )
+}
+
+fn unsupported_icon(kind: UnsupportedKind) -> Ico {
+    match kind {
+        UnsupportedKind::WpsSpreadsheet | UnsupportedKind::OfficeExcel => Ico::FileSpreadsheet,
+        UnsupportedKind::Image => Ico::FileImage,
+        UnsupportedKind::Archive => Ico::FileArchive,
+        UnsupportedKind::Executable | UnsupportedKind::Binary => Ico::Binary,
+        _ => Ico::FileExclamationPoint,
+    }
 }
 
 fn render_files_panel(
@@ -121,11 +154,38 @@ fn render_files_panel(
     lang: Locale,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
+    let root_opt = view.session.workspace_folder.clone();
     let header = drawer_header(p, Ico::FolderTree, t(lang, Key::NavFiles), None).child(
         div()
             .flex()
             .items_center()
             .gap(px(2.))
+            .when_some(root_opt.clone(), |d, root| {
+                let root_new_file = root.clone();
+                let root_new_folder = root;
+                d.child(
+                    icon_button(
+                        "files-new-file",
+                        Ico::FilePlus,
+                        t(lang, Key::CtxNewFile),
+                        p.muted,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_create_file_dialog(root_new_file.clone(), window, cx);
+                    })),
+                )
+                .child(
+                    icon_button(
+                        "files-new-folder",
+                        Ico::FolderPlus,
+                        t(lang, Key::CtxNewFolder),
+                        p.muted,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_create_folder_dialog(root_new_folder.clone(), window, cx);
+                    })),
+                )
+            })
             .child(
                 icon_button(
                     "files-open-folder",
@@ -150,7 +210,7 @@ fn render_files_panel(
             ),
     );
 
-    let Some(root) = view.session.workspace_folder.clone() else {
+    let Some(root) = root_opt else {
         return div()
             .flex()
             .flex_col()
@@ -198,6 +258,8 @@ fn render_files_panel(
     );
 
     let active_path = view.active_tab().and_then(|t| t.path.clone());
+    let root_for_row_menu = root.clone();
+    let root_for_blank_menu = root.clone();
 
     let mut list_body = div()
         .id("nib-file-tree-scroll")
@@ -206,21 +268,43 @@ fn render_files_panel(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_2()
-        .py_1()
-        .gap(px(1.));
+        .px(px(8.))
+        .py(px(6.))
+        .gap(px(FILE_TREE_GAP))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                this.open_context_menu(
+                    ContextMenuTarget::WorkspaceRoot(root_for_blank_menu.clone()),
+                    ev.position,
+                    window,
+                    cx,
+                );
+            }),
+        );
 
     for (i, row) in rows.into_iter().enumerate() {
         let is_selected = active_path.as_ref() == Some(&row.entry.path);
-        let path_clone = row.entry.path.clone();
+        let path_click = row.entry.path.clone();
+        let path_menu = row.entry.path.clone();
         let is_dir = row.entry.is_dir;
-        let indent = (row.depth as f32) * 14.;
+        let depth = row.depth;
+        let indent = (depth as f32) * FILE_TREE_INDENT;
+        let is_unsupported = row.entry.is_unsupported;
+        let kind = if is_unsupported {
+            classify_extension(&row.entry.path)
+        } else {
+            None
+        };
 
         let item = div()
             .id(("tree-row", i))
+            .relative()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .h(px(FILE_ROW_H))
             .pl(px(8. + indent))
             .pr(px(8.))
@@ -242,11 +326,39 @@ fn render_files_panel(
             .when(!is_selected, |d| {
                 d.hover(move |s| s.bg(p.hover).text_color(p.text))
             })
+            .when(depth > 0, |mut d| {
+                for level in 0..depth {
+                    let guide_x = 13.5 + (level as f32) * FILE_TREE_INDENT;
+                    d = d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(guide_x))
+                            .w(px(1.))
+                            .bg(alpha(p.border, 0.42)),
+                    );
+                }
+                d
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let target = if is_dir {
+                        ContextMenuTarget::Folder(path_menu.clone())
+                    } else {
+                        ContextMenuTarget::File(path_menu.clone())
+                    };
+                    this.open_context_menu(target, ev.position, window, cx);
+                }),
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 if is_dir {
-                    this.toggle_dir_expanded(path_clone.clone(), cx);
+                    this.toggle_dir_expanded(path_click.clone(), cx);
                 } else {
-                    this.open_file_path(path_clone.clone(), window, cx);
+                    this.open_file_path(path_click.clone(), window, cx);
                 }
             }))
             .when(is_dir, |d| {
@@ -270,21 +382,20 @@ fn render_files_panel(
                 ))
             })
             .when(!is_dir, |d| {
-                d.child(div().w(px(11.5)).flex_none()).child(glyph(
-                    if row.entry.is_markdown {
-                        Ico::BookOpen
-                    } else {
-                        Ico::FileText
-                    },
-                    ICON_XS,
-                    if row.entry.is_markdown {
-                        p.brand
-                    } else {
-                        p.muted
-                    },
-                ))
+                let (ico, color) = if row.entry.is_markdown {
+                    (Ico::BookOpen, p.brand)
+                } else if let Some(kind) = kind {
+                    (unsupported_icon(kind), p.muted)
+                } else {
+                    (Ico::FileText, p.muted)
+                };
+                d.child(div().w(px(11.5)).flex_none())
+                    .child(glyph(ico, ICON_XS, color))
             })
-            .child(div().min_w_0().flex_1().truncate().child(row.entry.name));
+            .child(div().min_w_0().flex_1().truncate().child(row.entry.name))
+            .when_some(kind, |d, kind| {
+                d.child(badge_pill(p, BadgeTone::Subtle, kind.badge()))
+            });
 
         list_body = list_body.child(item);
     }
@@ -300,10 +411,23 @@ fn render_files_panel(
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(6.))
-                .px_3()
-                .pt_2()
-                .pb_1()
+                .gap(px(8.))
+                .px(px(12.))
+                .pt(px(8.))
+                .pb(px(4.))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.open_context_menu(
+                            ContextMenuTarget::WorkspaceRoot(root_for_row_menu.clone()),
+                            ev.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child(glyph(Ico::FolderOpen, 12., p.accent))
                 .child(
                     div()
@@ -319,8 +443,8 @@ fn render_files_panel(
         .child(
             div()
                 .flex_none()
-                .px_2()
-                .pb_1()
+                .px(px(8.))
+                .pb(px(4.))
                 .child(Input::new(&view.file_filter_input).small()),
         )
         .child(list_body)
@@ -365,9 +489,9 @@ fn render_outline_panel(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .px_2()
-        .py_2()
-        .gap(px(2.));
+        .px(px(8.))
+        .py(px(6.))
+        .gap(px(3.));
 
     for (idx, h) in headings.into_iter().enumerate() {
         let indent = (h.level.saturating_sub(1) as f32) * 12.;
@@ -380,7 +504,7 @@ fn render_outline_panel(
                 .id(("outline-h", idx))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(8.))
                 .h(px(OUTLINE_ROW_H))
                 .pl(px(8. + indent))
                 .pr(px(8.))
@@ -469,9 +593,9 @@ fn render_search_panel(
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_2()
-            .py_1()
-            .gap(px(4.));
+            .px(px(8.))
+            .py(px(6.))
+            .gap(px(6.));
 
         list = list.child(
             div()
@@ -494,9 +618,9 @@ fn render_search_panel(
                     .id(("search-hit", idx))
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .px(px(8.))
-                    .py(px(6.))
+                    .py(px(7.))
                     .rounded(px(RADIUS_MD))
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.hover))

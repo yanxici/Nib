@@ -5,14 +5,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui::{EntityInputHandler, Resource, TestAppContext, VisualTestContext};
-use nib_app_core::{FileEntry, ViewMode};
+use nib_app_core::{ASYNC_LOAD_THRESHOLD_BYTES, FileEntry, ViewMode};
 use nib_ui_kit::{
     i18n::{Key, t},
     shortcuts::SHORTCUTS,
     ui_kit::*,
 };
 
-use crate::doc_tab::resolve_markdown_image;
+use crate::context_menu::{
+    ContextMenuTarget, FileDialogState, MenuAction, TabBarCaps, context_menu_actions,
+    context_menu_size,
+};
+use crate::doc_tab::{TabSpecialState, resolve_markdown_image};
 use crate::shortcuts_state::commit_override;
 use crate::sidebar::collect_tree_rows;
 use crate::workspace::{LeftPanel, WorkspaceView};
@@ -216,6 +220,7 @@ fn p1_4_sidebar_tree_cycle_guard_and_cached_dirs(cx: &mut TestAppContext) {
             path: sub.clone(),
             is_dir: true,
             is_markdown: false,
+            is_unsupported: false,
             size: 0,
         }],
     );
@@ -228,6 +233,7 @@ fn p1_4_sidebar_tree_cycle_guard_and_cached_dirs(cx: &mut TestAppContext) {
                 path: dir.path.clone(),
                 is_dir: true,
                 is_markdown: false,
+                is_unsupported: false,
                 size: 0,
             },
             FileEntry {
@@ -235,6 +241,7 @@ fn p1_4_sidebar_tree_cycle_guard_and_cached_dirs(cx: &mut TestAppContext) {
                 path: sub.join("note.md"),
                 is_dir: false,
                 is_markdown: true,
+                is_unsupported: false,
                 size: 6,
             },
         ],
@@ -722,5 +729,545 @@ fn p1_17_workspace_honors_initial_paths_with_sample_and_toasts_missing(cx: &mut 
         assert_eq!(this.tabs.len(), 2);
         assert_eq!(this.tabs[0].path.as_ref(), Some(&existing));
         assert!(this.toast.as_ref().is_some_and(|t| t.1));
+    });
+}
+
+#[gpui::test]
+fn track_b_wps_opens_unsupported_and_hex_round_trip(cx: &mut TestAppContext) {
+    let dir = TempDir::new("wps_guard");
+    let wps = dir.path.join("report.wps");
+    let mut bytes = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    bytes.extend_from_slice(b"WPS Document payload\0\0binary bytes");
+    fs::write(&wps, &bytes).unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    let tab_id = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            assert!(this.open_file_path(wps.clone(), window, cx));
+            let tab = &this.tabs[0];
+            assert!(
+                matches!(tab.special_state, TabSpecialState::Unsupported(_)),
+                ".wps must open into the Unsupported strategy card, never Editable"
+            );
+            assert!(
+                tab.content.is_empty(),
+                "WPS bytes must never be decoded into EditorState"
+            );
+            assert!(!tab.is_markdown());
+            assert!(tab.is_read_only_surface());
+            assert!(!tab.is_large_read_only());
+            this.apply_markdown_heading(1, window, cx);
+            assert!(this.tabs[0].content.is_empty());
+            this.tabs[0].id
+        })
+    });
+    // Renders the strategy card without panicking.
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        ws.update(cx, |this, cx| {
+            this.enter_hex_inspect(tab_id, cx);
+            assert!(this.tabs[0].is_hex_inspect());
+            assert!(this.tabs[0].is_read_only_surface());
+        });
+    });
+    // Renders the virtualized hex + ASCII viewer without panicking.
+    draw(vcx);
+
+    vcx.update(|_, cx| {
+        ws.update(cx, |this, cx| {
+            this.exit_hex_inspect(tab_id, cx);
+            assert!(this.tabs[0].is_unsupported());
+            assert!(matches!(
+                this.tabs[0].special_state,
+                TabSpecialState::Unsupported(_)
+            ));
+        });
+    });
+    draw(vcx);
+}
+
+#[gpui::test]
+fn track_b_context_menu_clamps_esc_and_file_dialogs(cx: &mut TestAppContext) {
+    let dir = TempDir::new("ctx_file_ops");
+    let notes = dir.path.join("notes.md");
+    let renamed = dir.path.join("renamed.md");
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.session.workspace_folder = Some(dir.path.clone());
+            this.refresh_dir_cache(cx);
+
+            // Far bottom-right anchor must be clamped fully inside the viewport.
+            let vp = window.viewport_size();
+            this.open_context_menu(
+                ContextMenuTarget::Folder(dir.path.clone()),
+                point(px(9000.), px(9000.)),
+                window,
+                cx,
+            );
+            let menu = this.context_menu.as_ref().expect("menu must open");
+            let caps = TabBarCaps::from_tabs(&this.tabs, &menu.target);
+            let (mw, mh) = context_menu_size(&menu.target, this.locale(), &caps);
+            let mx = f32::from(menu.position.x);
+            let my = f32::from(menu.position.y);
+            assert!(
+                mx <= f32::from(vp.width) - mw - 8.0 + 0.01,
+                "menu x {mx} must stay inside viewport width {}",
+                f32::from(vp.width)
+            );
+            assert!(
+                my <= f32::from(vp.height) - mh - 8.0 + 0.01,
+                "menu y {my} must stay inside viewport height {}",
+                f32::from(vp.height)
+            );
+            assert!(mx >= 8.0 && my >= 8.0);
+
+            // Negative anchor clamps to the margin.
+            this.open_context_menu(
+                ContextMenuTarget::WorkspaceRoot(dir.path.clone()),
+                point(px(-40.), px(-20.)),
+                window,
+                cx,
+            );
+            let menu = this.context_menu.as_ref().unwrap();
+            assert_eq!(f32::from(menu.position.x), 8.0);
+            assert_eq!(f32::from(menu.position.y), 8.0);
+        });
+    });
+    draw(vcx);
+    vcx.simulate_keystrokes("escape");
+    ws.read_with(vcx, |this, _| {
+        assert!(
+            this.context_menu.is_none(),
+            "Esc must dismiss the context menu"
+        );
+    });
+
+    // New file dialog: invalid names must be rejected with localized errors.
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.open_create_file_dialog(dir.path.clone(), window, cx);
+            let input = match this.file_dialog.as_ref().unwrap() {
+                FileDialogState::CreateFile { input, .. } => input.clone(),
+                _ => panic!("expected CreateFile dialog"),
+            };
+            input.update(cx, |st, cx| st.set_value("bad/name.md", window, cx));
+            this.submit_file_dialog(window, cx);
+            assert!(!dir.path.join("bad").exists());
+            match this
+                .file_dialog
+                .as_ref()
+                .expect("dialog stays open on error")
+            {
+                FileDialogState::CreateFile { error, .. } => {
+                    assert_eq!(
+                        error.as_deref(),
+                        Some(t(this.locale(), Key::NameErrSeparator))
+                    );
+                }
+                _ => panic!("expected CreateFile dialog"),
+            }
+
+            input.update(cx, |st, cx| st.set_value("CON", window, cx));
+            this.submit_file_dialog(window, cx);
+            assert!(!dir.path.join("CON").exists());
+            match this
+                .file_dialog
+                .as_ref()
+                .expect("dialog stays open on error")
+            {
+                FileDialogState::CreateFile { error, .. } => {
+                    assert_eq!(
+                        error.as_deref(),
+                        Some(t(this.locale(), Key::NameErrReserved))
+                    );
+                }
+                _ => panic!("expected CreateFile dialog"),
+            }
+
+            input.update(cx, |st, cx| st.set_value("notes.md", window, cx));
+            this.submit_file_dialog(window, cx);
+            assert!(this.file_dialog.is_none());
+            assert!(notes.is_file());
+            assert!(
+                this.cached_dirs[&dir.path]
+                    .iter()
+                    .any(|e| e.name == "notes.md")
+            );
+            assert_eq!(this.tabs.len(), 1);
+            assert_eq!(this.tabs[0].path.as_deref(), Some(notes.as_path()));
+
+            // New folder expands its parent and refreshes the cache.
+            this.open_create_folder_dialog(dir.path.clone(), window, cx);
+            let input = match this.file_dialog.as_ref().unwrap() {
+                FileDialogState::CreateFolder { input, .. } => input.clone(),
+                _ => panic!("expected CreateFolder dialog"),
+            };
+            input.update(cx, |st, cx| st.set_value("sub", window, cx));
+            this.submit_file_dialog(window, cx);
+            assert!(this.file_dialog.is_none());
+            assert!(dir.path.join("sub").is_dir());
+            assert!(this.expanded_dirs.contains(&dir.path));
+            assert!(
+                this.cached_dirs[&dir.path]
+                    .iter()
+                    .any(|e| e.name == "sub" && e.is_dir)
+            );
+
+            // Rename rejects illegal characters, then renames and retargets the open tab.
+            this.open_rename_dialog(notes.clone(), false, window, cx);
+            let input = match this.file_dialog.as_ref().unwrap() {
+                FileDialogState::Rename { input, .. } => input.clone(),
+                _ => panic!("expected Rename dialog"),
+            };
+            input.update(cx, |st, cx| st.set_value("a:b.md", window, cx));
+            this.submit_file_dialog(window, cx);
+            assert!(notes.is_file(), "invalid rename must not touch disk");
+            match this
+                .file_dialog
+                .as_ref()
+                .expect("dialog stays open on error")
+            {
+                FileDialogState::Rename { error, .. } => {
+                    assert_eq!(
+                        error.as_deref(),
+                        Some(t(this.locale(), Key::NameErrInvalidChars))
+                    );
+                }
+                _ => panic!("expected Rename dialog"),
+            }
+
+            input.update(cx, |st, cx| st.set_value("renamed.md", window, cx));
+            this.submit_file_dialog(window, cx);
+            assert!(this.file_dialog.is_none());
+            assert!(!notes.exists());
+            assert!(renamed.is_file());
+            assert_eq!(this.tabs[0].path.as_deref(), Some(renamed.as_path()));
+            assert_eq!(this.tabs[0].title, "renamed.md");
+            assert!(
+                this.cached_dirs[&dir.path]
+                    .iter()
+                    .any(|e| e.name == "renamed.md")
+            );
+            assert!(
+                this.cached_dirs[&dir.path]
+                    .iter()
+                    .all(|e| e.name != "notes.md")
+            );
+
+            // Dirty open tab triggers the delete warning; delete releases tabs and refreshes cache.
+            this.tabs[0].set_content("changed".into(), true, window, cx);
+            this.open_delete_dialog(renamed.clone(), false, cx);
+            match this.file_dialog.as_ref().unwrap() {
+                FileDialogState::ConfirmDelete { has_dirty_tabs, .. } => assert!(*has_dirty_tabs),
+                _ => panic!("expected ConfirmDelete dialog"),
+            }
+            this.confirm_delete_from_dialog(&renamed, window, cx);
+            assert!(this.file_dialog.is_none());
+            assert!(
+                !renamed.exists(),
+                "confirmed delete must move the file to trash"
+            );
+            assert!(
+                this.tabs.is_empty(),
+                "tabs holding the deleted path must be closed before deleting"
+            );
+            assert!(
+                this.cached_dirs[&dir.path]
+                    .iter()
+                    .all(|e| e.name != "renamed.md")
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn track_b_large_file_async_load_and_cancel_counterexample(cx: &mut TestAppContext) {
+    let dir = TempDir::new("async_large");
+    let mut content = String::new();
+    for i in 0..12_000 {
+        content.push_str(&format!(
+            "line {i} padding padding padding padding padding padding\n"
+        ));
+    }
+    let content_len = content.len();
+    assert!(content_len > ASYNC_LOAD_THRESHOLD_BYTES);
+    let big = dir.path.join("big.log");
+    fs::write(&big, &content).unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    let tab_id = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            assert!(this.open_file_path(big.clone(), window, cx));
+            let tab = &this.tabs[0];
+            assert!(
+                tab.is_loading(),
+                ">512 KB files must open a Loading placeholder"
+            );
+            assert!(matches!(tab.special_state, TabSpecialState::Loading { .. }));
+            tab.id
+        })
+    });
+    // Renders the animated loading stage without panicking.
+    draw(vcx);
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| {
+        assert_eq!(this.tabs.len(), 1);
+        let tab = &this.tabs[0];
+        assert_eq!(
+            tab.id, tab_id,
+            "background result must replace the tab in place"
+        );
+        assert!(!tab.is_loading());
+        assert!(matches!(tab.special_state, TabSpecialState::None));
+        assert!(!tab.is_large_read_only());
+        assert_eq!(tab.content.len(), content_len);
+    });
+
+    // Counterexample: cancelling mid-flight removes the placeholder and aborts the load.
+    let big2 = dir.path.join("big2.log");
+    fs::write(&big2, &content).unwrap();
+    let cancelled_id = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            assert!(this.open_file_path(big2.clone(), window, cx));
+            let id = this
+                .tabs
+                .iter()
+                .find(|t| t.path.as_deref() == Some(big2.as_path()))
+                .expect("loading placeholder must exist")
+                .id;
+            assert!(this.tabs.iter().find(|t| t.id == id).unwrap().is_loading());
+            this.cancel_loading_tab(id, window, cx);
+            assert!(this.tabs.iter().all(|t| t.id != id));
+            id
+        })
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| {
+        assert!(
+            this.tabs.iter().all(|t| t.id != cancelled_id),
+            "cancelled loading tab must never be resurrected"
+        );
+        assert_eq!(this.tabs.len(), 1);
+    });
+}
+
+#[gpui::test]
+fn track_b_sidebar_uses_roomy_tokens_and_marks_wps_unsupported(cx: &mut TestAppContext) {
+    let dir = TempDir::new("sidebar_tokens");
+    fs::write(dir.path.join("report.wps"), [0xD0, 0xCF, 0x11, 0xE0]).unwrap();
+    fs::write(dir.path.join("note.md"), "# hi").unwrap();
+
+    let entries = nib_app_core::list_directory(&dir.path);
+    let wps = entries.iter().find(|e| e.name == "report.wps").unwrap();
+    assert!(wps.is_unsupported, ".wps must be flagged is_unsupported");
+    let md = entries.iter().find(|e| e.name == "note.md").unwrap();
+    assert!(!md.is_unsupported);
+
+    let sidebar_src = include_str!("sidebar.rs");
+    assert!(sidebar_src.contains("FILE_TREE_GAP"));
+    assert!(sidebar_src.contains("FILE_TREE_INDENT"));
+    assert!(sidebar_src.contains("FILE_ROW_H"));
+    assert!(sidebar_src.contains("alpha(p.border, 0.42)"));
+    assert!(sidebar_src.contains("classify_extension"));
+    assert!(sidebar_src.contains("Ico::FileSpreadsheet"));
+    assert!(sidebar_src.contains("Ico::FileImage"));
+    assert!(sidebar_src.contains("Ico::FileArchive"));
+    assert!(sidebar_src.contains("Ico::FileExclamationPoint"));
+    assert!(sidebar_src.contains("Key::CtxNewFile"));
+    assert!(sidebar_src.contains("Key::CtxNewFolder"));
+
+    let menu_src = include_str!("context_menu.rs");
+    for key in [
+        "Key::CtxOpen",
+        "Key::CtxOpenDefault",
+        "Key::CtxRevealInExplorer",
+        "Key::CtxNewFile",
+        "Key::CtxNewFolder",
+        "Key::CtxRename",
+        "Key::CtxCopyPath",
+        "Key::CtxDelete",
+        "Key::CtxRefresh",
+        "Key::CtxCloseTab",
+        "Key::CtxCloseOtherTabs",
+        "Key::CtxCloseSavedTabs",
+    ] {
+        assert!(
+            menu_src.contains(key),
+            "context menu must use localized {key}"
+        );
+    }
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.session.workspace_folder = Some(dir.path.clone());
+            this.refresh_dir_cache(cx);
+            this.left_panel = Some(LeftPanel::Files);
+            let _ = window;
+        });
+    });
+    draw(vcx);
+}
+
+#[gpui::test]
+fn tab_bar_context_menu_close_left_right_others_all_and_disabled_states(cx: &mut TestAppContext) {
+    let dir = TempDir::new("tab_ctx_menu");
+    let f1 = dir.path.join("a.md");
+    let f2 = dir.path.join("b.md");
+    let f3 = dir.path.join("c.md");
+    let f4 = dir.path.join("d.md");
+    for f in [&f1, &f2, &f3, &f4] {
+        fs::write(f, "# doc").unwrap();
+    }
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            for f in [&f1, &f2, &f3, &f4] {
+                assert!(this.open_file_path(f.clone(), window, cx));
+            }
+            assert_eq!(this.tabs.len(), 4);
+            let ids: Vec<u64> = this.tabs.iter().map(|t| t.id).collect();
+
+            // Leftmost tab disables CloseTabsLeft and enables CloseTabsRight.
+            let t0 = ContextMenuTarget::Tab {
+                tab_id: ids[0],
+                path: Some(f1.clone()),
+            };
+            let caps0 = TabBarCaps::from_tabs(&this.tabs, &t0);
+            let acts0 = context_menu_actions(&t0, this.locale(), &caps0);
+            assert!(acts0.contains(&(MenuAction::CloseTabsLeft(ids[0]), false)));
+            assert!(acts0.contains(&(MenuAction::CloseTabsRight(ids[0]), true)));
+            assert!(acts0.contains(&(MenuAction::CloseOtherTabs(ids[0]), true)));
+            assert!(acts0.contains(&(MenuAction::CloseAllTabs, true)));
+            assert!(acts0.contains(&(MenuAction::CopyText("a.md".into()), true)));
+            assert!(acts0.contains(&(MenuAction::OpenDefault(f1.clone()), true)));
+
+            // Rightmost tab disables CloseTabsRight and enables CloseTabsLeft.
+            let t3 = ContextMenuTarget::Tab {
+                tab_id: ids[3],
+                path: Some(f4.clone()),
+            };
+            let caps3 = TabBarCaps::from_tabs(&this.tabs, &t3);
+            let acts3 = context_menu_actions(&t3, this.locale(), &caps3);
+            assert!(acts3.contains(&(MenuAction::CloseTabsLeft(ids[3]), true)));
+            assert!(acts3.contains(&(MenuAction::CloseTabsRight(ids[3]), false)));
+
+            // TabBar empty-area menu offers NewDoc / OpenFileDialog / CloseSaved / CloseAll.
+            let caps_bar = TabBarCaps::from_tabs(&this.tabs, &ContextMenuTarget::TabBar);
+            let acts_bar =
+                context_menu_actions(&ContextMenuTarget::TabBar, this.locale(), &caps_bar);
+            assert!(acts_bar.contains(&(MenuAction::NewDoc, true)));
+            assert!(acts_bar.contains(&(MenuAction::OpenFileDialog, true)));
+            assert!(acts_bar.contains(&(MenuAction::CloseSavedTabs, true)));
+            assert!(acts_bar.contains(&(MenuAction::CloseAllTabs, true)));
+
+            // Close tabs to the left of tab[2] while tab[0] is dirty:
+            // tab[1] (clean) closes, tab[0] (dirty) stays open & prompts!
+            this.tabs[0].set_content("dirty edit".into(), true, window, cx);
+            this.close_tabs_left(ids[2], window, cx);
+            assert_eq!(
+                this.tabs.len(),
+                3,
+                "clean left tab[1] must close while dirty tab[0] stays"
+            );
+            assert_eq!(this.pending_close_tab_id, Some(ids[0]));
+            this.cancel_pending_close(cx);
+
+            // Close tabs to the right of tab[2] (now at index 1): closes tab[3] (clean).
+            this.close_tabs_right(ids[2], window, cx);
+            assert_eq!(this.tabs.len(), 2);
+            assert!(this.tabs.iter().all(|t| t.id != ids[3]));
+
+            // Close all tabs: closes clean tab[2], prompts on dirty tab[0].
+            this.close_all_tabs(window, cx);
+            assert_eq!(this.tabs.len(), 1);
+            assert_eq!(this.tabs[0].id, ids[0]);
+            assert_eq!(this.pending_close_tab_id, Some(ids[0]));
+        });
+    });
+    draw(vcx);
+}
+
+#[gpui::test]
+fn review_counterexamples_delete_failure_stale_load_and_exiting_dialog_guards(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("review_guards");
+    let keep = dir.path.join("keep.md");
+    fs::write(&keep, "initial").unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            // 1. Delete failure counterexample: dirty tab must NOT be lost if trash fails.
+            assert!(this.open_file_path(keep.clone(), window, cx));
+            this.tabs[0].set_content("unsaved precious work".into(), true, window, cx);
+            // Remove the file underneath so delete_entry_to_trash fails with "does not exist".
+            fs::remove_file(&keep).unwrap();
+            this.open_delete_dialog(keep.clone(), false, cx);
+            this.confirm_delete_from_dialog(&keep, window, cx);
+            assert_eq!(
+                this.tabs.len(),
+                1,
+                "failed delete must keep open dirty tab intact"
+            );
+            assert_eq!(this.tabs[0].content, "unsaved precious work");
+            assert!(this.toast.as_ref().is_some_and(|t| t.1));
+
+            // 2. Successful delete prunes session.recent_files.
+            let doomed = dir.path.join("doomed.md");
+            fs::write(&doomed, "bye").unwrap();
+            assert!(this.open_file_path(doomed.clone(), window, cx));
+            assert!(this.session.recent_files.iter().any(|p| p == &doomed));
+            this.open_delete_dialog(doomed.clone(), false, cx);
+            this.confirm_delete_from_dialog(&doomed, window, cx);
+            assert!(
+                this.session.recent_files.iter().all(|p| p != &doomed),
+                "successful delete must prune deleted path from recent_files"
+            );
+
+            // 3. Exiting unsaved-dialog guard: discard after cancel is a no-op.
+            let tab_id = this.tabs[0].id;
+            this.pending_close_tab_id = Some(tab_id);
+            this.cancel_pending_close(cx);
+            this.discard_pending_close(tab_id, window, cx);
+            assert_eq!(
+                this.tabs.len(),
+                1,
+                "discard_pending_close after cancel must not close the tab"
+            );
+
+            // 4. Stale async load generation guard: old LoadProgress must not clobber newer load.
+            let old_prog = nib_app_core::LoadProgress::new(100);
+            let new_prog = nib_app_core::LoadProgress::new(100);
+            let load_path = dir.path.join("restarted.log");
+            let load_id = 9999u64;
+            let loading_tab = crate::doc_tab::DocTab::new_loading(
+                load_id,
+                load_path.clone(),
+                100,
+                new_prog.clone(),
+                window,
+                cx,
+            );
+            this.tabs.push(loading_tab);
+            // Deliver a stale Cancelled result with old_prog: must be ignored!
+            this.finish_async_load(
+                load_id,
+                load_path.clone(),
+                old_prog,
+                Ok(nib_app_core::LoadedFile::Cancelled),
+                window,
+                cx,
+            );
+            assert!(
+                this.tabs.iter().any(|t| t.id == load_id && t.is_loading()),
+                "stale async load completion must not close a restarted loading tab"
+            );
+        });
     });
 }

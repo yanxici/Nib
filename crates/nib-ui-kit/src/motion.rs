@@ -41,6 +41,77 @@ pub fn transition_fast() -> Transition {
     Transition::new(Duration::from_millis(FAST_MS)).easing(fast_ease())
 }
 
+pub fn transition_enter() -> Transition {
+    Transition::new(Duration::from_millis(NORMAL_MS)).easing(enter_ease())
+}
+
+pub fn transition_exit() -> Transition {
+    Transition::new(Duration::from_millis(EXIT_MS)).easing(exit_ease())
+}
+
+pub fn presence_fade(
+    id: impl Into<TransitionId>,
+    present: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> PresenceSample {
+    let policy = if present {
+        transition_enter()
+    } else {
+        transition_exit()
+    };
+    Presence::new(id, present)
+        .transition(policy)
+        .sample(window, cx)
+}
+
+pub fn reveal_presence(
+    id: impl Into<TransitionId>,
+    open: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> PresenceSample {
+    let policy = if open {
+        Transition::new(Duration::from_millis(160)).easing(enter_ease())
+    } else {
+        Transition::new(Duration::from_millis(120)).easing(exit_ease())
+    };
+    Presence::new(id, open)
+        .transition(policy)
+        .sample(window, cx)
+}
+
+pub fn smooth_progress(
+    id: impl Into<TransitionId>,
+    target: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    transition(
+        id,
+        target.clamp(0.0, 1.0),
+        Transition::new(Duration::from_millis(140)).easing(fast_ease()),
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0)
+}
+
+/// Returns a smooth `0.0..=1.0` looping shimmer phase while `active` is true and reduced motion is off.
+pub fn loading_phase(id: &'static str, active: bool, window: &mut Window, cx: &mut App) -> f32 {
+    if !active || cx.reduce_motion() {
+        return 0.5;
+    }
+    let now = cx.background_executor().now();
+    let started = window.use_keyed_state(id, cx, |_, _| now);
+    let elapsed_ms = now
+        .saturating_duration_since(*started.read(cx))
+        .as_secs_f32()
+        * 1000.0;
+    window.request_animation_frame();
+    (elapsed_ms / 1100.0).fract()
+}
+
 pub const fn motion_preference(mode: MotionMode) -> ReduceMotionPreference {
     match mode {
         MotionMode::System => ReduceMotionPreference::System,

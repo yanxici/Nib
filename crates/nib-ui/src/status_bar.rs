@@ -9,13 +9,19 @@ use nib_ui_kit::{
     ui_kit::*,
 };
 
-use crate::workspace::WorkspaceView;
+use crate::{doc_tab::TabSpecialState, workspace::WorkspaceView};
 
 pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div {
     let tab = view.active_tab();
 
     let left = if let Some(tab) = tab {
-        let (dot_color, status_label) = if tab.is_large_read_only() {
+        let (dot_color, status_label) = if tab.is_loading() {
+            (p.info, t(lang, Key::StatusLoading))
+        } else if tab.is_unsupported() {
+            (p.warning, t(lang, Key::StatusUnsupported))
+        } else if tab.is_hex_inspect() {
+            (p.info, t(lang, Key::StatusHex))
+        } else if tab.is_large_read_only() {
             (p.info, t(lang, Key::StatusReadOnly))
         } else if tab.dirty {
             (p.warning, t(lang, Key::StatusUnsaved))
@@ -27,6 +33,17 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| tab.title.clone());
+        let left_ico = if tab.is_loading() {
+            Ico::LoaderCircle
+        } else if tab.is_unsupported() {
+            Ico::FileExclamationPoint
+        } else if tab.is_hex_inspect() {
+            Ico::Binary
+        } else if tab.is_markdown() {
+            Ico::BookOpen
+        } else {
+            Ico::FileText
+        };
 
         div()
             .flex()
@@ -56,15 +73,7 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
                     ),
             )
             .child(div().w(px(1.)).h(px(10.)).bg(p.hairline()))
-            .child(glyph(
-                if tab.is_markdown() {
-                    Ico::BookOpen
-                } else {
-                    Ico::FileText
-                },
-                ICON_2XS,
-                p.muted,
-            ))
+            .child(glyph(left_ico, ICON_2XS, p.muted))
             .child(
                 div()
                     .min_w_0()
@@ -107,6 +116,22 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
             t(lang, Key::StatusLines),
             &[("n", &tab.stats.lines.to_string())],
         );
+        let is_plain = matches!(tab.special_state, TabSpecialState::None);
+        let special_badge: Option<(String, bool)> = if tab.is_loading() {
+            let pct = match &tab.special_state {
+                TabSpecialState::Loading { progress, .. } => {
+                    format!("{}%", (progress.fraction() * 100.0).round() as i32)
+                }
+                _ => String::new(),
+            };
+            Some((format!("{} {}", t(lang, Key::StatusLoading), pct), true))
+        } else if tab.is_unsupported() {
+            Some((t(lang, Key::StatusUnsupported).to_owned(), false))
+        } else if tab.is_hex_inspect() {
+            Some((t(lang, Key::StatusHex).to_owned(), true))
+        } else {
+            None
+        };
 
         let badge = |text: String, accent: bool| {
             div()
@@ -143,14 +168,24 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
             .line_height(px(LINE_2XS))
             .text_color(p.muted)
             .whitespace_nowrap()
-            .when(!tab.is_large_read_only(), |d| {
-                d.child(words)
-                    .when(tab.stats.reading_minutes > 0, |d| d.child(read_min))
+            .when(is_plain, |d| {
+                d.when(!tab.is_large_read_only(), |d| {
+                    d.child(words)
+                        .when(tab.stats.reading_minutes > 0, |d| d.child(read_min))
+                })
+                .child(lines)
+                .child(badge(tab.encoding.label().into(), false))
+                .child(badge(tab.line_ending.label().into(), false))
+                .when(!tab.is_large_read_only(), |d| {
+                    d.when(tab.fast_mode, |d| {
+                        d.child(badge(t(lang, Key::LargeFilePerfHint).into(), true))
+                    })
+                })
+                .child(badge(mode_label.into(), true))
             })
-            .child(lines)
-            .child(badge(tab.encoding.label().into(), false))
-            .child(badge(tab.line_ending.label().into(), false))
-            .child(badge(mode_label.into(), true))
+            .when_some(special_badge, |d, (label, accent)| {
+                d.child(badge(label, accent))
+            })
     } else {
         div()
             .flex_none()
