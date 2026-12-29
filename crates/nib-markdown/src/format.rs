@@ -65,7 +65,9 @@ fn is_cjk(ch: char) -> bool {
 
 /// Wraps a selected span with Markdown markers (e.g. `**`, `*`, `` ` ``, `~~`).
 pub fn wrap_inline(text: &str, prefix: &str, suffix: &str) -> String {
-    if text.starts_with(prefix) && text.ends_with(suffix) && text.len() >= prefix.len() + suffix.len()
+    if text.starts_with(prefix)
+        && text.ends_with(suffix)
+        && text.len() >= prefix.len() + suffix.len()
     {
         text[prefix.len()..text.len() - suffix.len()].to_owned()
     } else {
@@ -76,16 +78,21 @@ pub fn wrap_inline(text: &str, prefix: &str, suffix: &str) -> String {
 /// Sets or toggles an ATX heading level (1..=6; 0 clears heading markers) on a single line.
 pub fn toggle_heading_line(line: &str, level: u8) -> String {
     let trimmed = line.trim_start();
-    let existing = trimmed.bytes().take_while(|&b| b == b'#').count();
-    let body = if existing > 0 && trimmed[existing..].starts_with(' ') {
-        trimmed[existing + 1..].trim_start()
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    let rest = &trimmed[hashes..];
+    let is_atx = (1..=6).contains(&hashes)
+        && (rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t'));
+
+    let (existing, body) = if is_atx {
+        (hashes, rest.trim_start_matches([' ', '\t']))
     } else {
-        trimmed
+        (0, trimmed)
     };
-    if level == 0 || existing == level as usize {
+
+    if level == 0 || (existing > 0 && existing == level as usize) {
         body.to_owned()
     } else {
-        format!("{} {body}", "#".repeat(level.min(6) as usize))
+        format!("{} {body}", "#".repeat(level.clamp(1, 6) as usize))
     }
 }
 
@@ -96,9 +103,13 @@ pub fn insert_table_template() -> &'static str {
 /// Exports a clean, Portix-themed standalone HTML document for sharing or browser printing to PDF.
 pub fn export_standalone_html(title: &str, markdown_source: &str, dark: bool) -> String {
     let (bg, fg, muted, border, code_bg, accent) = if dark {
-        ("#090b0f", "#f1f5f9", "#8d99ab", "#262d38", "#161b22", "#2ed39a")
+        (
+            "#090b0f", "#f1f5f9", "#8d99ab", "#262d38", "#161b22", "#2ed39a",
+        )
     } else {
-        ("#ffffff", "#0f172a", "#566478", "#dde3eb", "#f7f8fa", "#059669")
+        (
+            "#ffffff", "#0f172a", "#566478", "#dde3eb", "#f7f8fa", "#059669",
+        )
     };
     let escaped_title = escape_html(title);
     let body = render_basic_html(markdown_source);
@@ -140,48 +151,107 @@ fn escape_html(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn parse_table_cells(line: &str) -> Vec<&str> {
+    let t = line.trim();
+    let inner = t.strip_prefix('|').unwrap_or(t);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(str::trim).collect()
+}
+
+fn strip_ordered_marker(t: &str) -> Option<&str> {
+    let digits = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && digits <= 9 {
+        let rest = &t[digits..];
+        if let Some(item) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return Some(item);
+        }
+    }
+    None
+}
+
 fn render_basic_html(src: &str) -> String {
     let mut out = String::new();
     for block in crate::blocks::split_blocks(src) {
         match block.kind {
             crate::blocks::BlockKind::Heading(lvl) => {
-                let text = block.raw.trim_start_matches('#').trim();
+                let text = block.raw.trim_start().trim_start_matches('#').trim();
                 out.push_str(&format!("<h{lvl}>{}</h{lvl}>\n", escape_html(text)));
             }
             crate::blocks::BlockKind::CodeFence { .. } => {
-                let inner: Vec<&str> = block.raw.lines().collect();
-                let code = if inner.len() >= 2 {
-                    inner[1..inner.len() - 1].join("\n")
+                let lines = crate::blocks::split_lines_with_offsets(&block.raw);
+                let code = if lines.len() >= 2 {
+                    let has_closing =
+                        crate::blocks::detect_fence_open(lines[0].3).is_some_and(|(fc, flen)| {
+                            crate::blocks::is_fence_close(lines[lines.len() - 1].3, fc, flen)
+                        });
+                    let end = if has_closing {
+                        lines.len() - 1
+                    } else {
+                        lines.len()
+                    };
+                    lines[1..end]
+                        .iter()
+                        .map(|l| l.3)
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 } else {
                     String::new()
                 };
                 out.push_str(&format!("<pre><code>{}</code></pre>\n", escape_html(&code)));
             }
             crate::blocks::BlockKind::Blockquote => {
-                let text: String = block
-                    .raw
-                    .lines()
-                    .map(|l| l.trim_start().trim_start_matches('>').trim_start())
+                let text: String = crate::blocks::split_lines_with_offsets(&block.raw)
+                    .into_iter()
+                    .map(|(_, _, _, l)| {
+                        let content = l.trim_start().trim_start_matches('>').trim_start();
+                        escape_html(content)
+                    })
                     .collect::<Vec<_>>()
                     .join("<br>");
-                out.push_str(&format!("<blockquote>{}</blockquote>\n", escape_html(&text)));
+                out.push_str(&format!("<blockquote>{text}</blockquote>\n"));
             }
             crate::blocks::BlockKind::ThematicBreak => out.push_str("<hr>\n"),
+            crate::blocks::BlockKind::Table => {
+                let lines = crate::blocks::split_lines_with_offsets(&block.raw);
+                if lines.len() >= 2 {
+                    out.push_str("<table>\n<thead><tr>");
+                    for cell in parse_table_cells(lines[0].3) {
+                        out.push_str(&format!("<th>{}</th>", escape_html(cell)));
+                    }
+                    out.push_str("</tr></thead>\n<tbody>\n");
+                    for (_, _, _, row) in &lines[2..] {
+                        out.push_str("<tr>");
+                        for cell in parse_table_cells(row) {
+                            out.push_str(&format!("<td>{}</td>", escape_html(cell)));
+                        }
+                        out.push_str("</tr>\n");
+                    }
+                    out.push_str("</tbody>\n</table>\n");
+                } else {
+                    out.push_str(&format!("<p>{}</p>\n", escape_html(&block.raw)));
+                }
+            }
             crate::blocks::BlockKind::List => {
-                out.push_str("<ul>\n");
-                for line in block.raw.lines() {
+                let lines = crate::blocks::split_lines_with_offsets(&block.raw);
+                let is_ordered = lines
+                    .first()
+                    .is_some_and(|l| strip_ordered_marker(l.3.trim_start()).is_some());
+                let tag = if is_ordered { "ol" } else { "ul" };
+                out.push_str(&format!("<{tag}>\n"));
+                for (_, _, _, line) in lines {
                     let t = line.trim_start();
                     let item = t
                         .strip_prefix("- ")
                         .or_else(|| t.strip_prefix("* "))
                         .or_else(|| t.strip_prefix("+ "))
+                        .or_else(|| strip_ordered_marker(t))
                         .unwrap_or(t);
                     out.push_str(&format!("<li>{}</li>\n", escape_html(item)));
                 }
-                out.push_str("</ul>\n");
+                out.push_str(&format!("</{tag}>\n"));
             }
             crate::blocks::BlockKind::Frontmatter => {}
-            _ => {
+            crate::blocks::BlockKind::Paragraph => {
                 out.push_str(&format!("<p>{}</p>\n", escape_html(&block.raw)));
             }
         }
@@ -207,5 +277,31 @@ mod tests {
         assert_eq!(toggle_heading_line("标题", 2), "## 标题");
         assert_eq!(toggle_heading_line("## 标题", 2), "标题");
         assert_eq!(toggle_heading_line("## 标题", 3), "### 标题");
+        assert_eq!(toggle_heading_line("#\tTitle", 1), "Title");
+        assert_eq!(toggle_heading_line("#\tTitle", 2), "## Title");
+        assert_eq!(toggle_heading_line("###", 3), "");
+        assert_eq!(toggle_heading_line("###", 0), "");
+        assert_eq!(toggle_heading_line("### ", 0), "");
+        assert_eq!(toggle_heading_line("#hashtag", 1), "# #hashtag");
+    }
+
+    #[test]
+    fn html_export_handles_unclosed_fence_blockquote_br_tables_and_ordered_lists() {
+        let md = "```rust\nlet x = 1;\nlet y = 2;\n";
+        let html = export_standalone_html("Test", md, false);
+        assert!(html.contains("<pre><code>let x = 1;\nlet y = 2;</code></pre>"));
+
+        let bq = "> line <1>\n> line &2\n";
+        let bq_html = export_standalone_html("BQ", bq, false);
+        assert!(bq_html.contains("<blockquote>line &lt;1&gt;<br>line &amp;2</blockquote>"));
+        assert!(!bq_html.contains("&lt;br&gt;"));
+
+        let tbl = "| H1 | H2 |\n| --- | :---: |\n| a | <b&c> |\n";
+        let tbl_html = export_standalone_html("Tbl", tbl, false);
+        assert!(tbl_html.contains("<table>\n<thead><tr><th>H1</th><th>H2</th></tr></thead>\n<tbody>\n<tr><td>a</td><td>&lt;b&amp;c&gt;</td></tr>\n</tbody>\n</table>"));
+
+        let ol = "1. First\n2) <Second>\n";
+        let ol_html = export_standalone_html("OL", ol, false);
+        assert!(ol_html.contains("<ol>\n<li>First</li>\n<li>&lt;Second&gt;</li>\n</ol>"));
     }
 }

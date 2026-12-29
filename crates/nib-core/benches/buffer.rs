@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use nib_core::{Buffer, Position};
 
 fn synthetic_lines(count: usize) -> String {

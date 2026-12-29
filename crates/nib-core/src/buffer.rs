@@ -223,7 +223,12 @@ fn scan_line_starts(rope: &Rope) -> (Vec<usize>, usize) {
             }
         }
     }
-    (starts, max_line_chars.max(line_chars))
+    let last_line_chars = if prev_cr {
+        line_chars.saturating_sub(1)
+    } else {
+        line_chars
+    };
+    (starts, max_line_chars.max(last_line_chars))
 }
 
 impl fmt::Display for Buffer {
@@ -315,5 +320,12 @@ mod tests {
             .replace_range(buffer.len_chars()..buffer.len_chars(), &"x".repeat(40))
             .unwrap();
         assert_eq!(buffer.max_line_chars(), 40);
+    }
+
+    #[test]
+    fn trailing_lone_cr_matches_line_len_and_max_line_chars() {
+        let buffer = Buffer::from_text("abc\r");
+        assert_eq!(buffer.line_len_chars(0), Some(3));
+        assert_eq!(buffer.max_line_chars(), 3);
     }
 }

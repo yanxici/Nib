@@ -6,8 +6,8 @@ use nib_app_core::{
     Encoding, LargeMmapFile, LineEnding, LoadedFile, ViewMode, detect_language, is_markdown_path,
 };
 use nib_markdown::{
-    DocStats, HeadingItem, MdBlock, apply_task_toggle, compute_stats, extract_outline,
-    replace_block, split_blocks,
+    DocStats, HeadingItem, MdBlock, apply_task_toggle, block_index_for_offset, compute_stats,
+    extract_outline, replace_block, split_blocks,
 };
 use nib_ui_kit::ui_kit::*;
 
@@ -16,6 +16,7 @@ pub struct DocTab {
     pub path: Option<PathBuf>,
     pub title: String,
     pub dirty: bool,
+    pub decode_lossy: bool,
     pub encoding: Encoding,
     pub line_ending: LineEnding,
     pub view_mode: ViewMode,
@@ -29,10 +30,14 @@ pub struct DocTab {
     pub active_block: Option<usize>,
     pub block_editor: Option<Entity<TextareaState>>,
     pub live_scroll: ScrollHandle,
+    pub read_scroll: ScrollHandle,
+    pub split_scroll: ScrollHandle,
     pub large_scroll: UniformListScrollHandle,
     pub find_matches: Vec<Range<usize>>,
     pub find_current: usize,
     pub revision: u64,
+    pub derived_revision: u64,
+    pub blocks_synced_revision: u64,
     pub suppressing_editor_sync: bool,
 }
 
@@ -63,6 +68,7 @@ impl DocTab {
             path: None,
             title,
             dirty: false,
+            decode_lossy: false,
             encoding: Encoding::Utf8,
             line_ending: LineEnding::Lf,
             view_mode,
@@ -76,10 +82,14 @@ impl DocTab {
             active_block: None,
             block_editor: None,
             live_scroll: ScrollHandle::new(),
+            read_scroll: ScrollHandle::new(),
+            split_scroll: ScrollHandle::new(),
             large_scroll: UniformListScrollHandle::new(),
             find_matches: Vec::new(),
             find_current: 0,
             revision: 0,
+            derived_revision: 0,
+            blocks_synced_revision: 0,
             suppressing_editor_sync: false,
         }
     }
@@ -104,6 +114,7 @@ impl DocTab {
                 text,
                 encoding,
                 line_ending,
+                lossy,
                 ..
             } => {
                 let view_mode = if is_md {
@@ -117,14 +128,25 @@ impl DocTab {
                     st
                 });
                 let preview_state = cx.new(|cx| {
-                    TextViewState::markdown(&text, cx)
-                        .selectable(true)
-                        .hit_testable(true)
+                    if is_md && view_mode != ViewMode::Source {
+                        TextViewState::markdown(&text, cx)
+                            .selectable(true)
+                            .hit_testable(true)
+                    } else {
+                        TextViewState::markdown("", cx)
+                            .selectable(true)
+                            .hit_testable(true)
+                    }
                 });
-                let blocks = if is_md {
+                let blocks = if is_md && view_mode != ViewMode::Source {
                     split_blocks(&text)
                 } else {
                     Vec::new()
+                };
+                let blocks_synced_revision = if is_md && view_mode == ViewMode::Source {
+                    u64::MAX
+                } else {
+                    0
                 };
                 let outline = if is_md {
                     extract_outline(&text)
@@ -137,6 +159,7 @@ impl DocTab {
                     path: Some(path),
                     title,
                     dirty: false,
+                    decode_lossy: lossy,
                     encoding,
                     line_ending,
                     view_mode,
@@ -150,15 +173,20 @@ impl DocTab {
                     active_block: None,
                     block_editor: None,
                     live_scroll: ScrollHandle::new(),
+                    read_scroll: ScrollHandle::new(),
+                    split_scroll: ScrollHandle::new(),
                     large_scroll: UniformListScrollHandle::new(),
                     find_matches: Vec::new(),
                     find_current: 0,
                     revision: 0,
+                    derived_revision: 0,
+                    blocks_synced_revision,
                     suppressing_editor_sync: false,
                 }
             }
             LoadedFile::LargeReadOnly(mmap) => {
                 let encoding = mmap.encoding();
+                let line_ending = mmap.line_ending();
                 let total_lines = mmap.line_count();
                 let editor_state = cx.new(|cx| EditorState::new(window, cx));
                 let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
@@ -167,8 +195,9 @@ impl DocTab {
                     path: Some(path),
                     title,
                     dirty: false,
+                    decode_lossy: false,
                     encoding,
-                    line_ending: LineEnding::Lf,
+                    line_ending,
                     view_mode: ViewMode::Source,
                     content: String::new(),
                     large_file: Some(Arc::new(mmap)),
@@ -183,10 +212,14 @@ impl DocTab {
                     active_block: None,
                     block_editor: None,
                     live_scroll: ScrollHandle::new(),
+                    read_scroll: ScrollHandle::new(),
+                    split_scroll: ScrollHandle::new(),
                     large_scroll: UniformListScrollHandle::new(),
                     find_matches: Vec::new(),
                     find_current: 0,
                     revision: 0,
+                    derived_revision: 0,
+                    blocks_synced_revision: 0,
                     suppressing_editor_sync: false,
                 }
             }
@@ -202,24 +235,72 @@ impl DocTab {
     }
 
     pub fn base_dir(&self) -> Option<PathBuf> {
-        self.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf))
+        self.path
+            .as_ref()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
     }
 
-    /// Recomputes parsed blocks, outline, stats, and preview `TextViewState` from `self.content`.
-    pub fn sync_derived_from_content(&mut self, cx: &mut App) {
-        self.stats = compute_stats(&self.content);
-        if self.is_markdown() {
+    /// Returns the UTF-8 byte offset of the start of 1-based line `line_no`.
+    pub fn byte_offset_for_line(&self, line_no: usize) -> usize {
+        if self.is_large_read_only() || line_no <= 1 {
+            return 0;
+        }
+        let mut cur = 1usize;
+        for (idx, b) in self.content.bytes().enumerate() {
+            if b == b'\n' {
+                cur += 1;
+                if cur == line_no {
+                    return idx + 1;
+                }
+            }
+        }
+        self.content.len()
+    }
+
+    /// Recomputes derived metadata (`stats`, `outline`) and, when not in `ViewMode::Source`,
+    /// `blocks` + `preview_state` from `self.content`.
+    pub fn sync_derived_for_mode(&mut self, cx: &mut App) {
+        if self.is_large_read_only() {
+            return;
+        }
+        if self.derived_revision != self.revision {
+            self.stats = compute_stats(&self.content);
+            if self.is_markdown() {
+                self.outline = extract_outline(&self.content);
+            }
+            self.derived_revision = self.revision;
+        }
+        if self.is_markdown()
+            && self.view_mode != ViewMode::Source
+            && self.blocks_synced_revision != self.revision
+        {
             self.blocks = split_blocks(&self.content);
-            self.outline = extract_outline(&self.content);
             let snapshot = self.content.clone();
             self.preview_state.update(cx, |st, cx| {
                 st.set_text(&snapshot, cx);
             });
+            self.blocks_synced_revision = self.revision;
         }
     }
 
+    /// Flushes any deferred derived computation for the current mode immediately.
+    pub fn ensure_derived_synced(&mut self, cx: &mut App) {
+        self.sync_derived_for_mode(cx);
+    }
+
+    /// Recomputes parsed blocks, outline, stats, and preview `TextViewState` from `self.content`.
+    pub fn sync_derived_from_content(&mut self, cx: &mut App) {
+        self.sync_derived_for_mode(cx);
+    }
+
     /// Replaces `self.content` programmatically and keeps EditorState + Preview + Outline in sync.
-    pub fn set_content(&mut self, new_content: String, mark_dirty: bool, window: &mut Window, cx: &mut App) {
+    pub fn set_content(
+        &mut self,
+        new_content: String,
+        mark_dirty: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if self.content == new_content {
             return;
         }
@@ -228,15 +309,21 @@ impl DocTab {
             self.dirty = true;
         }
         self.revision = self.revision.wrapping_add(1);
+        self.find_matches.clear();
+        self.find_current = 0;
+        self.active_block = None;
+        self.block_editor = None;
         self.suppressing_editor_sync = true;
         self.editor_state.update(cx, |ed, cx| {
             ed.set_value(new_content, window, cx);
         });
         self.suppressing_editor_sync = false;
-        self.sync_derived_from_content(cx);
+        self.sync_derived_for_mode(cx);
     }
 
     /// Called when the Source/Split `EditorState` emits `InputEvent::Change`.
+    /// Intentionally defers heavy full-doc `split_blocks` / `extract_outline` / `compute_stats`
+    /// / `preview_state.set_text` work to the debounced / on-demand sync path.
     pub fn pull_from_editor(&mut self, cx: &mut App) -> bool {
         if self.suppressing_editor_sync || self.is_large_read_only() {
             return false;
@@ -248,9 +335,10 @@ impl DocTab {
         self.content = text;
         self.dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.find_matches.clear();
+        self.find_current = 0;
         self.active_block = None;
         self.block_editor = None;
-        self.sync_derived_from_content(cx);
         true
     }
 
@@ -259,11 +347,29 @@ impl DocTab {
         if self.is_large_read_only() {
             return;
         }
+        self.ensure_derived_synced(cx);
         if self.active_block == Some(block_idx) && self.block_editor.is_some() {
             return;
         }
-        self.commit_active_block(window, cx);
-        let Some(block) = self.blocks.get(block_idx) else {
+        let prev_idx = self.active_block;
+        let prev_len = self.content.len();
+        let target_start = self.blocks.get(block_idx).map(|b| b.byte_range.start);
+        let committed = self.commit_active_block(window, cx);
+        let resolved_idx = if committed
+            && let Some(prev) = prev_idx
+            && let Some(orig_start) = target_start
+        {
+            if prev < block_idx {
+                let delta = self.content.len() as isize - prev_len as isize;
+                let shifted = (orig_start as isize + delta).max(0) as usize;
+                block_index_for_offset(&self.blocks, shifted).unwrap_or(block_idx)
+            } else {
+                block_index_for_offset(&self.blocks, orig_start).unwrap_or(block_idx)
+            }
+        } else {
+            block_idx
+        };
+        let Some(block) = self.blocks.get(resolved_idx) else {
             return;
         };
         let raw = block.raw.clone();
@@ -273,7 +379,7 @@ impl DocTab {
                 .default_value_at_end(raw, cx)
         });
         ta.update(cx, |st, cx| st.focus(window, cx));
-        self.active_block = Some(block_idx);
+        self.active_block = Some(resolved_idx);
         self.block_editor = Some(ta);
     }
 
@@ -302,6 +408,7 @@ impl DocTab {
     /// Appends a new blank editable block at the bottom of the document and focuses it.
     pub fn append_new_block(&mut self, initial: &str, window: &mut Window, cx: &mut App) {
         self.commit_active_block(window, cx);
+        self.ensure_derived_synced(cx);
         let mut updated = self.content.clone();
         if !updated.is_empty() {
             if !updated.ends_with('\n') {
@@ -346,11 +453,17 @@ impl DocTab {
             return;
         };
         self.commit_active_block(window, cx);
+        if idx >= self.blocks.len() {
+            return;
+        }
         let target = idx as isize + delta;
-        if target < 0 || target as usize >= self.blocks.len() {
+        if target < 0 || (target as usize) >= self.blocks.len() {
             return;
         }
         let target = target as usize;
+        if idx == target {
+            return;
+        }
         let (a, b) = if idx < target {
             (idx, target)
         } else {
@@ -360,6 +473,9 @@ impl DocTab {
         let raw_b = self.blocks[b].raw.clone();
         let range_a = self.blocks[a].byte_range.clone();
         let range_b = self.blocks[b].byte_range.clone();
+        if range_a.end > range_b.start {
+            return;
+        }
         let mut updated = replace_block(&self.content, range_b, &raw_a);
         updated = replace_block(&updated, range_a, &raw_b);
         self.set_content(updated, true, window, cx);
@@ -399,19 +515,37 @@ impl DocTab {
                 }
             }
         } else {
-            let hay = self.content.to_lowercase();
             let needle = query.to_lowercase();
             if needle.is_empty() {
                 return;
             }
-            // Only map byte ranges directly when lengths align safely (ASCII/standard UTF-8).
-            if hay.len() == self.content.len() {
-                for (idx, _) in hay.match_indices(&needle) {
-                    if self.content.is_char_boundary(idx)
-                        && self.content.is_char_boundary(idx + needle.len())
-                    {
-                        self.find_matches.push(idx..idx + needle.len());
+            let mut folded = String::with_capacity(self.content.len());
+            let mut orig_boundaries: Vec<Option<usize>> =
+                Vec::with_capacity(self.content.len() + 1);
+            for (orig_byte, ch) in self.content.char_indices() {
+                let mut first = true;
+                for lc in ch.to_lowercase() {
+                    let len_before = folded.len();
+                    folded.push(lc);
+                    let added = folded.len() - len_before;
+                    orig_boundaries.push(if first { Some(orig_byte) } else { None });
+                    for _ in 1..added {
+                        orig_boundaries.push(None);
                     }
+                    first = false;
+                }
+            }
+            orig_boundaries.push(Some(self.content.len()));
+
+            for (idx, _) in folded.match_indices(&needle) {
+                if let (Some(Some(orig_start)), Some(Some(orig_end))) = (
+                    orig_boundaries.get(idx).copied(),
+                    orig_boundaries.get(idx + needle.len()).copied(),
+                ) && orig_start <= orig_end
+                    && self.content.is_char_boundary(orig_start)
+                    && self.content.is_char_boundary(orig_end)
+                {
+                    self.find_matches.push(orig_start..orig_end);
                     if self.find_matches.len() >= 5000 {
                         break;
                     }
@@ -421,13 +555,67 @@ impl DocTab {
     }
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+fn parse_file_uri(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix("file://")?;
+    let (host, tail) = if let Some(after_slash) = rest.strip_prefix('/') {
+        ("", after_slash)
+    } else if let Some(after_localhost) = rest.strip_prefix("localhost/") {
+        ("", after_localhost)
+    } else {
+        let slash = rest.find('/')?;
+        (&rest[..slash], &rest[slash + 1..])
+    };
+    let decoded = percent_decode_utf8(tail);
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let normalized = if cfg!(windows) {
+            decoded.replace('/', "\\")
+        } else {
+            decoded
+        };
+        return Some(PathBuf::from(normalized));
+    }
+    if !host.is_empty() && cfg!(windows) {
+        let unc = format!(r"\\{host}\{}", decoded.replace('/', "\\"));
+        return Some(PathBuf::from(unc));
+    }
+    let abs = format!("/{decoded}");
+    Some(PathBuf::from(abs))
+}
+
 /// Resolves relative Markdown image URLs against the document's parent folder.
 pub fn resolve_markdown_image(base_dir: Option<PathBuf>, uri: &SharedUri) -> ImageSource {
     let raw = uri.as_ref();
     if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("data:") {
         return ImageSource::from(uri.clone());
     }
-    let path = Path::new(raw);
+    if let Some(file_path) = parse_file_uri(raw) {
+        return ImageSource::from(file_path);
+    }
+    let decoded = percent_decode_utf8(raw);
+    let path = Path::new(&decoded);
     if path.is_absolute() {
         return ImageSource::from(path.to_path_buf());
     }

@@ -124,7 +124,11 @@ impl Palette {
     }
 
     pub fn shadow_card(&self) -> Vec<BoxShadow> {
-        let (a1, a2) = if self.dark { (0.36, 0.22) } else { (0.045, 0.025) };
+        let (a1, a2) = if self.dark {
+            (0.36, 0.22)
+        } else {
+            (0.045, 0.025)
+        };
         vec![
             BoxShadow {
                 color: hsla(0., 0., 0., a1),
@@ -144,7 +148,11 @@ impl Palette {
     }
 
     pub fn shadow_soft(&self) -> Vec<BoxShadow> {
-        let (a1, a2) = if self.dark { (0.42, 0.24) } else { (0.055, 0.03) };
+        let (a1, a2) = if self.dark {
+            (0.42, 0.24)
+        } else {
+            (0.055, 0.03)
+        };
         vec![
             BoxShadow {
                 color: hsla(0., 0., 0., a1),
@@ -164,7 +172,11 @@ impl Palette {
     }
 
     pub fn shadow_elevated(&self) -> Vec<BoxShadow> {
-        let (a1, a2) = if self.dark { (0.50, 0.28) } else { (0.07, 0.035) };
+        let (a1, a2) = if self.dark {
+            (0.50, 0.28)
+        } else {
+            (0.07, 0.035)
+        };
         vec![
             BoxShadow {
                 color: hsla(0., 0., 0., a1),
@@ -194,7 +206,11 @@ impl Palette {
     }
 
     pub fn shadow_brand(&self) -> Vec<BoxShadow> {
-        let (drop_a, glow_a) = if self.dark { (0.45, 0.18) } else { (0.10, 0.12) };
+        let (drop_a, glow_a) = if self.dark {
+            (0.45, 0.18)
+        } else {
+            (0.10, 0.12)
+        };
         let sat = if self.brand.s < 0.08 { 0.0 } else { 1.0 };
         vec![
             BoxShadow {
@@ -215,7 +231,11 @@ impl Palette {
     }
 
     pub fn shadow_pop(&self) -> Vec<BoxShadow> {
-        let (a1, a2) = if self.dark { (0.55, 0.40) } else { (0.14, 0.08) };
+        let (a1, a2) = if self.dark {
+            (0.55, 0.40)
+        } else {
+            (0.14, 0.08)
+        };
         vec![
             BoxShadow {
                 color: hsla(0., 0., 0., a1),
@@ -331,40 +351,41 @@ impl Palette {
 
     /// Portix-tuned Typora Markdown typography style for `gpui_component::text::TextView`.
     pub fn markdown_style(&self, base_px: f32, cx: &App) -> TextViewStyle {
-        let mut style = TextViewStyle::default();
-        style.paragraph_gap = rems(0.85);
-        style.heading_base_font_size = px(base_px);
-        style.heading_font_size = Some(Arc::new(|level, base| {
-            let mult = match level {
-                1 => 1.80,
-                2 => 1.44,
-                3 => 1.22,
-                4 => 1.08,
-                _ => 1.00,
-            };
-            base * mult
-        }));
-        style.is_dark = self.dark;
-        style.highlight_theme = Theme::global(cx).highlight_theme.clone();
-        style.inline_code = HighlightStyle {
-            color: Some(self.accent),
-            background_color: Some(alpha(self.accent, if self.dark { 0.14 } else { 0.09 })),
+        TextViewStyle {
+            paragraph_gap: rems(0.85),
+            heading_base_font_size: px(base_px),
+            heading_font_size: Some(Arc::new(|level, base| {
+                let mult = match level {
+                    1 => 1.80,
+                    2 => 1.44,
+                    3 => 1.22,
+                    4 => 1.08,
+                    _ => 1.00,
+                };
+                base * mult
+            })),
+            is_dark: self.dark,
+            highlight_theme: Theme::global(cx).highlight_theme.clone(),
+            inline_code: HighlightStyle {
+                color: Some(self.accent),
+                background_color: Some(alpha(self.accent, if self.dark { 0.14 } else { 0.09 })),
+                ..Default::default()
+            },
+            code_block: StyleRefinement::default()
+                .bg(if self.dark { self.raised } else { self.chrome })
+                .border_1()
+                .border_color(alpha(self.border, 0.85))
+                .rounded(px(RADIUS_LG))
+                .p(px(14.)),
+            table: StyleRefinement::default()
+                .border_1()
+                .border_color(alpha(self.border, 0.85))
+                .rounded(px(RADIUS_MD)),
+            table_head: StyleRefinement::default()
+                .bg(if self.dark { self.raised } else { self.chrome })
+                .text_color(self.text),
             ..Default::default()
-        };
-        style.code_block = StyleRefinement::default()
-            .bg(if self.dark { self.raised } else { self.chrome })
-            .border_1()
-            .border_color(alpha(self.border, 0.85))
-            .rounded(px(RADIUS_LG))
-            .p(px(14.));
-        style.table = StyleRefinement::default()
-            .border_1()
-            .border_color(alpha(self.border, 0.85))
-            .rounded(px(RADIUS_MD));
-        style.table_head = StyleRefinement::default()
-            .bg(if self.dark { self.raised } else { self.chrome })
-            .text_color(self.text);
-        style
+        }
     }
 
     pub fn apply(settings: &NibSettings, window: &mut Window, cx: &mut App) {

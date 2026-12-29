@@ -183,12 +183,7 @@ pub fn glyph(ico: Ico, size_px: f32, color: Hsla) -> Icon {
         .text_color(color)
 }
 
-pub fn icon_button(
-    id: impl Into<ElementId>,
-    ico: Ico,
-    tip: &'static str,
-    color: Hsla,
-) -> Button {
+pub fn icon_button(id: impl Into<ElementId>, ico: Ico, tip: &'static str, color: Hsla) -> Button {
     icon_button_sized(id, ico, tip, color, ICON_BTN, ICON_SM)
 }
 

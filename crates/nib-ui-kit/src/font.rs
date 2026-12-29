@@ -16,7 +16,11 @@ fn is_css_generic_font(name: &str) -> bool {
 
 pub fn parse_font_candidates(raw: &str) -> Vec<String> {
     raw.split(',')
-        .map(|part| part.trim().trim_matches(|ch| ch == '\'' || ch == '"').trim())
+        .map(|part| {
+            part.trim()
+                .trim_matches(|ch| ch == '\'' || ch == '"')
+                .trim()
+        })
         .filter(|name| !name.is_empty() && !is_css_generic_font(name))
         .map(str::to_owned)
         .collect()

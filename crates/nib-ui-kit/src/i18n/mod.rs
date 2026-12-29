@@ -40,11 +40,51 @@ impl Locale {
 }
 
 pub fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
-    pairs
-        .iter()
-        .fold(template.to_owned(), |text, (name, value)| {
-            text.replace(&format!("{{{name}}}"), value)
-        })
+    let mut out = String::with_capacity(template.len());
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                out.push('{');
+                i += 2;
+                continue;
+            }
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                let end = i + 1 + rel_end;
+                let name = &template[i + 1..end];
+                if !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !name.as_bytes()[0].is_ascii_digit()
+                {
+                    if let Some((_, val)) = pairs.iter().find(|(k, _)| *k == name) {
+                        out.push_str(val);
+                    } else {
+                        out.push_str(&template[i..=end]);
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+            out.push('{');
+            i += 1;
+        } else if bytes[i] == b'}' {
+            out.push('}');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            let next = bytes[i..]
+                .iter()
+                .position(|&b| b == b'{' || b == b'}')
+                .map_or(bytes.len(), |offset| i + offset);
+            out.push_str(&template[i..next]);
+            i = next;
+        }
+    }
+    out
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {
@@ -63,7 +103,10 @@ mod tests {
         assert_eq!(Locale::default(), Locale::ZhCn);
         assert!(placeholders::is_valid_ident("StatusWords"));
         assert_eq!(
-            placeholders::names("共 {n} 字").unwrap().into_iter().collect::<Vec<_>>(),
+            placeholders::names("共 {n} 字")
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
             vec!["n"]
         );
         assert_eq!(
@@ -84,7 +127,10 @@ mod tests {
         assert_eq!(t(Locale::EnUs, Key::SettingsOff), "Off");
         assert_eq!(t(Locale::ZhCn, Key::SettingsDismiss), "关闭");
         assert_eq!(t(Locale::EnUs, Key::SettingsDismiss), "Close");
-        assert_eq!(t(Locale::ZhCn, Key::SettingsThemeEmerald), "翡翠绿 (Emerald)");
+        assert_eq!(
+            t(Locale::ZhCn, Key::SettingsThemeEmerald),
+            "翡翠绿 (Emerald)"
+        );
         assert_eq!(t(Locale::EnUs, Key::SettingsThemeEmerald), "Emerald");
     }
 
@@ -99,5 +145,35 @@ mod tests {
                 "locale copy must not mention third-party brand names"
             );
         }
+    }
+
+    #[test]
+    fn fill_handles_escaped_braces_and_prevents_re_expansion() {
+        // Escaped literal braces {{ and }}
+        assert_eq!(fill("{{literal}}", &[]), "{literal}");
+        assert_eq!(fill("{{{n}}}", &[("n", "42")]), "{42}");
+        assert_eq!(
+            fill("{{ {a} }} -> {{b}}", &[("a", "1"), ("b", "2")]),
+            "{ 1 } -> {b}"
+        );
+
+        // Sequential placeholder values must never be re-expanded by later pairs
+        assert_eq!(
+            fill(
+                "{first} then {second}",
+                &[("first", "{second}"), ("second", "BOOM")]
+            ),
+            "{second} then BOOM"
+        );
+        assert_eq!(
+            fill("{a} {b}", &[("a", "{{escaped}}"), ("b", "{a}")]),
+            "{{escaped}} {a}"
+        );
+
+        // Unknown placeholders, unmatched braces, and UTF-8 text pass through safely
+        assert_eq!(
+            fill("中文 {known} {unknown} }", &[("known", "测试")]),
+            "中文 测试 {unknown} }"
+        );
     }
 }

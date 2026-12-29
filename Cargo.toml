@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.100.1"
@@ -53,6 +53,7 @@ encoding_rs = "0.8"
 memchr = "2"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Memory",
 ] }
 
@@ -73,7 +74,7 @@ codegen-units = 1
 
 # Active minimal Windows patches ported from Portix v3:
 # - gpui_platform_windows: 2D symmetric DirectWrite antialiasing, ClearType clamping,
-#   modern CJK fallback chain, and preserved 500/600 font weights.
+#   modern CJK fallback chain, preserved 500/600 font weights, and clipboard OpenClipboard retry.
 # - gpui_renderer_d3d11: DXGI GPU memory trim on minimize.
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }

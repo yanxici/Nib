@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use nib_core::search::{find_all, replace_all, SearchOptions};
+use criterion::{Criterion, criterion_group, criterion_main};
+use nib_core::search::{SearchOptions, find_all, replace_all};
 
 fn synthetic_source(lines: usize) -> String {
     let mut text = String::with_capacity(lines * 64);

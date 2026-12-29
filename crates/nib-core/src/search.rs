@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use regex::{Regex, RegexBuilder};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -36,6 +38,45 @@ pub fn find_all(
     let mut truncated = false;
     let mut byte_cursor = 0usize;
     let mut char_cursor = 0usize;
+
+    if options.regex && options.whole_word {
+        let anchored = build_anchored_regex(query, options)?;
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let Some(found) = regex.find_at(text, pos) else {
+                break;
+            };
+            let (s, e) = (found.start(), found.end());
+            if s == e {
+                pos = next_char_boundary(text, s);
+                continue;
+            }
+            let match_end = if whole_word_match(text, s, e) {
+                Some(e)
+            } else if !before_is_word(text, s) && after_is_word(text, e) {
+                let w_end = word_end_after(text, e);
+                (w_end > e && anchored.is_match(&text[s..w_end])).then_some(w_end)
+            } else {
+                None
+            };
+            if let Some(end_byte) = match_end {
+                let start = char_cursor + text[byte_cursor..s].chars().count();
+                let end = start + text[s..end_byte].chars().count();
+                byte_cursor = end_byte;
+                char_cursor = end;
+                if matches.len() == limit {
+                    truncated = true;
+                    break;
+                }
+                matches.push(SearchMatch { start, end });
+                pos = end_byte;
+            } else {
+                pos = next_char_boundary(text, s);
+            }
+        }
+        return Ok(SearchResult { matches, truncated });
+    }
+
     for found in regex.find_iter(text) {
         if found.start() == found.end() {
             continue;
@@ -69,6 +110,52 @@ pub fn replace_all(
     let mut output = String::with_capacity(text.len());
     let mut last = 0usize;
     let mut count = 0usize;
+
+    if options.regex && options.whole_word {
+        let anchored = build_anchored_regex(query, options)?;
+        let mut pos = 0usize;
+        while pos < text.len() {
+            let Some(captures) = regex.captures_at(text, pos) else {
+                break;
+            };
+            let Some(found) = captures.get(0) else {
+                break;
+            };
+            let (s, e) = (found.start(), found.end());
+            if s == e {
+                pos = next_char_boundary(text, s);
+                continue;
+            }
+            if whole_word_match(text, s, e) {
+                output.push_str(&text[last..s]);
+                captures.expand(replacement, &mut output);
+                last = e;
+                count += 1;
+                pos = e;
+            } else if !before_is_word(text, s) && after_is_word(text, e) {
+                let w_end = word_end_after(text, e);
+                if w_end > e
+                    && let Some(alt_caps) = anchored.captures(&text[s..w_end])
+                {
+                    output.push_str(&text[last..s]);
+                    alt_caps.expand(replacement, &mut output);
+                    last = w_end;
+                    count += 1;
+                    pos = w_end;
+                } else {
+                    pos = next_char_boundary(text, s);
+                }
+            } else {
+                pos = next_char_boundary(text, s);
+            }
+        }
+        if count == 0 {
+            return Ok((text.to_string(), 0));
+        }
+        output.push_str(&text[last..]);
+        return Ok((output, count));
+    }
+
     for captures in regex.captures_iter(text) {
         let Some(found) = captures.get(0) else {
             continue;
@@ -110,6 +197,36 @@ pub fn replace_one(
     let mut output = String::with_capacity(text.len());
     let mut last = 0usize;
     let mut replaced = false;
+
+    if options.regex && options.whole_word {
+        let anchored = build_anchored_regex(query, options)?;
+        if let Some(captures) = regex.captures_at(text, target_byte)
+            && let Some(found) = captures.get(0)
+            && found.start() == target_byte
+            && found.start() != found.end()
+        {
+            let (s, e) = (found.start(), found.end());
+            if whole_word_match(text, s, e) {
+                output.push_str(&text[..s]);
+                captures.expand(replacement, &mut output);
+                output.push_str(&text[e..]);
+                return Ok(Some(output));
+            }
+            if !before_is_word(text, s) && after_is_word(text, e) {
+                let w_end = word_end_after(text, e);
+                if w_end > e
+                    && let Some(alt_caps) = anchored.captures(&text[s..w_end])
+                {
+                    output.push_str(&text[..s]);
+                    alt_caps.expand(replacement, &mut output);
+                    output.push_str(&text[w_end..]);
+                    return Ok(Some(output));
+                }
+            }
+        }
+        return Ok(None);
+    }
+
     for captures in regex.captures_iter(text) {
         let Some(found) = captures.get(0) else {
             continue;
@@ -151,14 +268,59 @@ fn build_regex(query: &str, options: SearchOptions) -> Result<Regex, String> {
         .map_err(|error| format!("正则错误: {error}"))
 }
 
+fn build_anchored_regex(query: &str, options: SearchOptions) -> Result<Regex, String> {
+    let pattern = format!(r"\A(?:{query})\z");
+    RegexBuilder::new(&pattern)
+        .case_insensitive(!options.case_sensitive)
+        .build()
+        .map_err(|error| format!("正则错误: {error}"))
+}
+
+fn next_char_boundary(text: &str, pos: usize) -> usize {
+    if pos >= text.len() {
+        return text.len();
+    }
+    pos + text[pos..].chars().next().map_or(1, char::len_utf8)
+}
+
+fn word_end_after(text: &str, pos: usize) -> usize {
+    let mut end = pos;
+    for ch in text[pos..].chars() {
+        if is_word(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn before_is_word(text: &str, start: usize) -> bool {
+    text[..start].chars().next_back().is_some_and(is_word)
+}
+
+fn after_is_word(text: &str, end: usize) -> bool {
+    text[end..].chars().next().is_some_and(is_word)
+}
+
 fn whole_word_match(text: &str, start: usize, end: usize) -> bool {
-    let before = text[..start].chars().next_back();
-    let after = text[end..].chars().next();
-    !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    !before_is_word(text, start) && !after_is_word(text, end)
+}
+
+fn is_combining_mark(ch: char) -> bool {
+    static COMBINING_MARK_RE: OnceLock<Regex> = OnceLock::new();
+    if ch.is_ascii() {
+        return false;
+    }
+    let re = COMBINING_MARK_RE
+        .get_or_init(|| Regex::new(r"^\p{M}$").expect("valid combining mark regex"));
+    let mut buf = [0u8; 4];
+    let s = ch.encode_utf8(&mut buf);
+    re.is_match(s)
 }
 
 fn is_word(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
+    character.is_alphanumeric() || character == '_' || is_combining_mark(character)
 }
 
 fn char_to_byte(text: &str, char_offset: usize) -> usize {
@@ -228,5 +390,36 @@ mod tests {
         let found = find_all("a a a a", "a", SearchOptions::default(), 2).unwrap();
         assert_eq!(found.matches.len(), 2);
         assert!(found.truncated);
+    }
+
+    #[test]
+    fn regex_whole_word_matches_longer_alternation_branch() {
+        let options = SearchOptions {
+            regex: true,
+            whole_word: true,
+            case_sensitive: true,
+        };
+        let res = find_all("ab", "a|ab", options, 100).unwrap();
+        assert_eq!(res.matches, vec![SearchMatch { start: 0, end: 2 }]);
+
+        let (replaced, count) = replace_all("ab cd ab", "(a)|(ab)", "[$1|$2]", options).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(replaced, "[|ab] cd [|ab]");
+
+        let one = replace_one("ab ab", "(a)|(ab)", "<$2>", options, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(one, "ab <ab>");
+    }
+
+    #[test]
+    fn whole_word_treats_unicode_combining_marks_as_word_chars() {
+        let options = SearchOptions {
+            whole_word: true,
+            case_sensitive: true,
+            ..SearchOptions::default()
+        };
+        let res = find_all("cafe\u{301} cafe", "cafe", options, 100).unwrap();
+        assert_eq!(res.matches, vec![SearchMatch { start: 6, end: 10 }]);
     }
 }

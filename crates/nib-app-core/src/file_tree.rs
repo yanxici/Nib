@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::document::is_markdown_path;
+use crate::document::{decode_bytes, is_markdown_path};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -39,11 +40,23 @@ pub fn list_directory(dir: &Path) -> Vec<FileEntry> {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') && name == ".git" {
+        if name == ".git" {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
+        };
+        // Follow symlinks and Windows NTFS directory junctions (reparse points).
+        let meta = if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            meta
+        } else {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            meta
         };
         let is_dir = meta.is_dir();
         if is_dir && SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
@@ -70,8 +83,12 @@ pub fn search_folder(root: &Path, query: &str, max_hits: usize) -> Vec<SearchHit
     if needle.is_empty() || max_hits == 0 {
         return Vec::new();
     }
+    let mut visited = HashSet::new();
+    if let Ok(canon) = fs::canonicalize(root) {
+        visited.insert(canon);
+    }
     let mut hits = Vec::new();
-    search_recursive(root, &needle, max_hits, 0, &mut hits);
+    search_recursive(root, &needle, max_hits, 0, &mut visited, &mut hits);
     hits
 }
 
@@ -80,23 +97,42 @@ fn search_recursive(
     needle: &str,
     max_hits: usize,
     depth: usize,
+    visited: &mut HashSet<PathBuf>,
     hits: &mut Vec<SearchHit>,
 ) {
     if depth > 6 || hits.len() >= max_hits {
         return;
     }
+    let needle_is_ascii = needle.is_ascii();
+    let needle_bytes = needle.as_bytes();
     for entry in list_directory(dir) {
         if hits.len() >= max_hits {
             break;
         }
         if entry.is_dir {
-            search_recursive(&entry.path, needle, max_hits, depth + 1, hits);
-        } else if entry.size <= 2 * 1024 * 1024 {
-            let Ok(text) = fs::read_to_string(&entry.path) else {
+            let Ok(canon) = fs::canonicalize(&entry.path) else {
                 continue;
             };
+            if !visited.insert(canon) {
+                continue;
+            }
+            search_recursive(&entry.path, needle, max_hits, depth + 1, visited, hits);
+        } else if entry.size <= 2 * 1024 * 1024 {
+            let Ok(raw) = fs::read(&entry.path) else {
+                continue;
+            };
+            let (text, _) = decode_bytes(&raw);
             for (idx, line) in text.lines().enumerate() {
-                if line.to_lowercase().contains(needle) {
+                let matched = if needle_is_ascii && line.is_ascii() {
+                    line.len() >= needle_bytes.len()
+                        && line
+                            .as_bytes()
+                            .windows(needle_bytes.len())
+                            .any(|w| w.eq_ignore_ascii_case(needle_bytes))
+                } else {
+                    line.to_lowercase().contains(needle)
+                };
+                if matched {
                     let trimmed = line.trim();
                     let preview: String = trimmed.chars().take(120).collect();
                     hits.push(SearchHit {
@@ -111,5 +147,132 @@ fn search_recursive(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{Encoding, LineEnding, encode_bytes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("nib_tree_{prefix}_{}_{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn search_folder_decodes_gb18030_and_utf16() {
+        let dir = TempDir::new("encodings");
+        let gb_path = dir.path().join("notes_gb.md");
+        let u16_path = dir.path().join("notes_u16.txt");
+        fs::write(
+            &gb_path,
+            encode_bytes(
+                "第一行\n查找关键词 NeedleGB\n",
+                Encoding::Gb18030,
+                LineEnding::Lf,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &u16_path,
+            encode_bytes("alpha\nNeedleU16\n", Encoding::Utf16Le, LineEnding::Lf),
+        )
+        .unwrap();
+
+        let hits_gb = search_folder(dir.path(), "needlegb", 10);
+        assert_eq!(hits_gb.len(), 1);
+        assert_eq!(hits_gb[0].line, 2);
+
+        let hits_u16 = search_folder(dir.path(), "needleu16", 10);
+        assert_eq!(hits_u16.len(), 1);
+        assert_eq!(hits_u16[0].line, 2);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn list_directory_and_search_handle_ntfs_junctions_and_cycles() {
+        use std::process::Command;
+
+        let dir = TempDir::new("junction");
+        let real_sub = dir.path().join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::write(real_sub.join("target.md"), "unique_junction_token\n").unwrap();
+
+        // Junction inside root -> real_sub
+        let j_sub = dir.path().join("j_sub");
+        let st1 = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &j_sub.to_string_lossy(),
+                &real_sub.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st1.status.success(), "mklink /J failed: {:?}", st1);
+
+        // Cycle junction inside real_sub -> root
+        let j_loop = real_sub.join("loop_to_root");
+        let st2 = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &j_loop.to_string_lossy(),
+                &dir.path().to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st2.status.success(), "mklink /J loop failed: {:?}", st2);
+
+        // Broken junction -> nonexistent dir (must be skipped cleanly)
+        let missing = dir.path().join("deleted_target");
+        fs::create_dir_all(&missing).unwrap();
+        let j_broken = dir.path().join("j_broken");
+        let st3 = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &j_broken.to_string_lossy(),
+                &missing.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st3.status.success());
+        fs::remove_dir(&missing).unwrap();
+
+        let entries = list_directory(dir.path());
+        let j_entry = entries.iter().find(|e| e.name == "j_sub").unwrap();
+        assert!(j_entry.is_dir);
+        assert_eq!(j_entry.size, 0);
+        assert!(entries.iter().all(|e| e.name != "j_broken"));
+
+        // Must terminate without cycle blowup and find target.md once.
+        let hits = search_folder(dir.path(), "unique_junction_token", 50);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].file_name, "target.md");
     }
 }

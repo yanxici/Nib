@@ -3,7 +3,7 @@
   #define MyAppVersion AppVersion
 #else
   #ifndef MyAppVersion
-    #define MyAppVersion "0.2.0"
+    #define MyAppVersion "0.2.1"
   #endif
 #endif
 #ifndef ExeSource
@@ -44,6 +44,7 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 [Files]
 Source: "{#ExeSource}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.en.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 

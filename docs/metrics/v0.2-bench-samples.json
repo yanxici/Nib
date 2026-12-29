@@ -1,0 +1,48 @@
+﻿{
+    "generated_at":  "2026-12-30T00:14:07.7766900+08:00",
+    "runs":  3,
+    "sample_size":  60,
+    "measurement_time_seconds":  6,
+    "affinity_mask":  1,
+    "aggregate":  "median",
+    "cooldown_seconds":  30,
+    "measurements":  [
+                         {
+                             "run":  1,
+                             "measurements":  {
+                                                  "find literal over 120k lines":  5188195.538461538,
+                                                  "find regex over 120k lines":  1417830.5555555555,
+                                                  "line_text at 50k":  189.27594952028869,
+                                                  "position_to_char at 50k":  69.568806748190283,
+                                                  "replace regex capture over 120k lines":  27574300
+                                              }
+                         },
+                         {
+                             "run":  2,
+                             "measurements":  {
+                                                  "find literal over 120k lines":  5206693.5741864312,
+                                                  "find regex over 120k lines":  1502108.9126559717,
+                                                  "line_text at 50k":  197.0796454867272,
+                                                  "position_to_char at 50k":  76.469317982792433,
+                                                  "replace regex capture over 120k lines":  27694500
+                                              }
+                         },
+                         {
+                             "run":  3,
+                             "measurements":  {
+                                                  "find literal over 120k lines":  5229625.9259259254,
+                                                  "find regex over 120k lines":  1389975.6349206348,
+                                                  "line_text at 50k":  203.09774517041961,
+                                                  "position_to_char at 50k":  70.7885470061764,
+                                                  "replace regex capture over 120k lines":  28753162.5
+                                              }
+                         }
+                     ],
+    "aggregate_ns":  {
+                         "find literal over 120k lines":  5206693.5741864312,
+                         "find regex over 120k lines":  1417830.5555555555,
+                         "line_text at 50k":  197.0796454867272,
+                         "position_to_char at 50k":  70.7885470061764,
+                         "replace regex capture over 120k lines":  27694500
+                     }
+}

@@ -1,0 +1,16 @@
+﻿{
+    "generated_at":  "2026-12-29T23:49:56.6782605+08:00",
+    "runs":  1,
+    "sample_size":  60,
+    "measurement_time_seconds":  6,
+    "affinity_mask":  1,
+    "aggregate":  "median",
+    "cooldown_seconds":  0,
+    "measurements":  {
+                         "find literal over 120k lines":  7438509.6590909092,
+                         "find regex over 120k lines":  1565852.3333333335,
+                         "line_text at 50k":  192.61163055068428,
+                         "position_to_char at 50k":  91.167630306553377,
+                         "replace regex capture over 120k lines":  31040850
+                     }
+}

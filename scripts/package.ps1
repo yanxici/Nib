@@ -123,9 +123,9 @@ New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $portableDir "NibData") | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $portableDir "Nib.exe") -Force
 Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination $portableDir -Force
+Copy-Item -LiteralPath (Join-Path $root "README.en.md") -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $root "LICENSE-MIT") -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $root "LICENSE-APACHE") -Destination $portableDir -Force
-Set-Content -LiteralPath (Join-Path $portableDir "portable.ini") -Value "[Nib]`nportable = true`n" -Encoding ascii
 Set-Content -LiteralPath (Join-Path $portableDir "NibData\README.txt") `
     -Value "Nib portable data. settings.json and session.json are created here.`r`n" -Encoding ascii
 Compress-Archive -Path $portableDir -DestinationPath $portableZip -CompressionLevel Optimal
@@ -148,6 +148,9 @@ if ($null -eq $iscc) {
     }
 }
 $setup = Join-Path $dist "Nib-Setup-$version.exe"
+if (Test-Path -LiteralPath $setup) {
+    Remove-Item -LiteralPath $setup -Force
+}
 if ($null -ne $iscc) {
     & $iscc "/DAppVersion=$version" "/DExeSource=$exe" (Join-Path $root "packaging\nib.iss")
     if ($LASTEXITCODE -ne 0) {

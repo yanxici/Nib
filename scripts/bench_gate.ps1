@@ -1,6 +1,6 @@
 param(
-    [string]$Baseline = "docs\metrics\m4-bench-baseline.json",
-    [string]$Samples = "docs\metrics\m4-bench-samples.json",
+    [string]$Baseline = "docs\metrics\v0.2-bench-baseline.json",
+    [string]$Samples = "docs\metrics\v0.2-bench-samples.json",
     [double]$Threshold = 0.10,
     [ValidateRange(1, 9)]
     [int]$Runs = 3,
@@ -14,27 +14,66 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
 $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
 if (-not (Test-Path -LiteralPath $cargo)) {
-    $cargo = "cargo"
+    $cmd = Get-Command cargo -ErrorAction Stop
+    $cargo = $cmd.Source
 }
 
 $benches = @(
     @("-p", "nib-core", "--bench", "buffer"),
-    @("-p", "nib-core", "--bench", "search"),
-    @("-p", "nib-ui", "--bench", "viewport"),
-    @("-p", "nib-app", "--bench", "editing")
+    @("-p", "nib-core", "--bench", "search")
 )
 
+function Get-ActiveBenchNames {
+    $names = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($target in $benches) {
+        $listArgs = @("bench") + $target + @("--", "--list")
+        $lines = & $cargo @listArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "criterion bench --list failed ($LASTEXITCODE): $($target -join ' ')"
+        }
+        foreach ($line in $lines) {
+            if ($line -match '^(?<name>.+?):\s+benchmark\s*$') {
+                $null = $names.Add($Matches["name"].Trim())
+            }
+        }
+    }
+    if ($names.Count -eq 0) {
+        throw "no active criterion benchmarks discovered"
+    }
+    return $names
+}
+
 function Get-CriterionMeasurements {
+    param(
+        [System.Collections.Generic.HashSet[string]]$ActiveNames
+    )
+    $criterionRoot = [System.IO.Path]::GetFullPath((Join-Path $root "target\criterion"))
+    if (-not (Test-Path -LiteralPath $criterionRoot)) {
+        throw "missing criterion output directory: $criterionRoot"
+    }
     $values = [ordered]@{}
-    foreach ($file in Get-ChildItem -LiteralPath "target\criterion" -Filter "estimates.json" -Recurse) {
+    foreach ($file in (Get-ChildItem -LiteralPath $criterionRoot -Filter "estimates.json" -Recurse | Sort-Object FullName)) {
         if ($file.Directory.Name -ne "new") {
             continue
         }
-        $name = $file.Directory.Parent.Name
+        $benchDir = $file.Directory.Parent.FullName
+        if (-not $benchDir.StartsWith($criterionRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $relName = $benchDir.Substring($criterionRoot.Length).TrimStart('\', '/').Replace('\', '/')
+        if (-not $ActiveNames.Contains($relName)) {
+            continue
+        }
         $data = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json
-        $values[$name] = [double]$data.median.point_estimate
+        $values[$relName] = [double]$data.median.point_estimate
+    }
+    foreach ($expected in $ActiveNames) {
+        if (-not $values.Contains($expected)) {
+            throw "missing criterion measurement for active benchmark: $expected"
+        }
     }
     return $values
 }
@@ -56,6 +95,8 @@ function Get-Aggregate {
     }
     return Get-Median $Values
 }
+
+$activeBenchNames = Get-ActiveBenchNames
 
 $runSamples = @()
 for ($run = 1; $run -le $Runs; $run++) {
@@ -96,7 +137,7 @@ for ($run = 1; $run -le $Runs; $run++) {
     }
     $runSamples += [pscustomobject]@{
         run = $run
-        measurements = Get-CriterionMeasurements
+        measurements = Get-CriterionMeasurements -ActiveNames $activeBenchNames
     }
 }
 

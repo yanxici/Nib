@@ -1,13 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use nib_app_core::{
-    NibSettings, SearchHit, SessionState, ViewMode, load_file, record_recent, save_file_atomic,
-    search_folder,
+    FileEntry, NibSettings, SearchHit, SessionState, ViewMode, list_directory, load_file,
+    record_recent, save_file_atomic, search_folder,
 };
 use nib_markdown::{
-    block_index_for_offset, export_standalone_html, toggle_heading_line, wrap_inline,
+    block_index_for_offset, export_standalone_html, toggle_heading_line, try_replace_block,
+    wrap_inline,
 };
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
@@ -56,6 +57,7 @@ pub struct WorkspaceView {
     pub next_tab_id: u64,
     pub left_panel: Option<LeftPanel>,
     pub expanded_dirs: HashSet<PathBuf>,
+    pub cached_dirs: HashMap<PathBuf, Vec<FileEntry>>,
     pub tree_revision: u64,
     pub focus_mode: bool,
     pub settings_open: bool,
@@ -63,7 +65,10 @@ pub struct WorkspaceView {
     pub settings_ui: SettingsUiState,
     pub find_open: bool,
     pub find_match_case: bool,
-    pub pending_close_tab: Option<usize>,
+    pub pending_close_tab_id: Option<u64>,
+    pub pending_close_window: bool,
+    pub closing_confirmed: bool,
+    pub suppress_next_escape: bool,
     pub toast: Option<(String, bool, u64)>,
     pub toast_seq: u64,
     pub file_filter_input: Entity<InputState>,
@@ -73,7 +78,7 @@ pub struct WorkspaceView {
     pub replace_input: Entity<InputState>,
     pub tab_scroll: ScrollHandle,
     pub resize_drag_start: Option<(f32, f32)>,
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: Vec<(Option<u64>, Subscription)>,
 }
 
 impl WorkspaceView {
@@ -84,7 +89,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = NibSettings::load();
+        let mut settings = NibSettings::load();
+        deduplicate_shortcuts(&mut settings.shortcuts);
         let session = SessionState::load();
         Palette::apply(&settings, window, cx);
         let lang = Locale::parse(&settings.locale);
@@ -92,15 +98,12 @@ impl WorkspaceView {
         let file_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(lang, Key::FilesFilterPlaceholder))
         });
-        let folder_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(lang, Key::SearchPlaceholder))
-        });
-        let find_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(lang, Key::FindPlaceholder))
-        });
-        let replace_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(lang, Key::ReplacePlaceholder))
-        });
+        let folder_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, Key::SearchPlaceholder)));
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, Key::FindPlaceholder)));
+        let replace_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, Key::ReplacePlaceholder)));
 
         let mut shortcut_inputs = BTreeMap::new();
         for def in SHORTCUTS {
@@ -109,18 +112,18 @@ impl WorkspaceView {
             shortcut_inputs.insert(def.code, input);
         }
 
-        let mut subs = Vec::new();
-        subs.push(cx.subscribe(
-            &file_filter_input,
-            |_this, _, ev: &InputEvent, cx| {
+        let mut subs: Vec<(Option<u64>, Subscription)> = Vec::new();
+        subs.push((
+            None,
+            cx.subscribe(&file_filter_input, |_this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
                 }
-            },
+            }),
         ));
-        subs.push(cx.subscribe(
-            &folder_search_input,
-            |this, input, ev: &InputEvent, cx| {
+        subs.push((
+            None,
+            cx.subscribe(&folder_search_input, |this, input, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
                     let q = input.read(cx).value().to_string();
                     this.folder_search_hits = this
@@ -131,18 +134,21 @@ impl WorkspaceView {
                         .unwrap_or_default();
                     cx.notify();
                 }
-            },
+            }),
         ));
-        subs.push(cx.subscribe_in(
-            &find_input,
-            window,
-            |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => this.refresh_find_matches(cx),
-                InputEvent::PressEnter { shift, .. } => {
-                    this.step_find_match(if *shift { -1 } else { 1 }, window, cx);
-                }
-                _ => {}
-            },
+        subs.push((
+            None,
+            cx.subscribe_in(
+                &find_input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| match ev {
+                    InputEvent::Change => this.refresh_find_matches(cx),
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_find_match(if *shift { -1 } else { 1 }, window, cx);
+                    }
+                    _ => {}
+                },
+            ),
         ));
 
         let left_panel = if settings.sidebar_open {
@@ -160,6 +166,7 @@ impl WorkspaceView {
             next_tab_id: 1,
             left_panel,
             expanded_dirs: HashSet::new(),
+            cached_dirs: HashMap::new(),
             tree_revision: 0,
             focus_mode: false,
             settings_open: false,
@@ -171,7 +178,10 @@ impl WorkspaceView {
             },
             find_open: false,
             find_match_case: false,
-            pending_close_tab: None,
+            pending_close_tab_id: None,
+            pending_close_window: false,
+            closing_confirmed: false,
+            suppress_next_escape: false,
             toast: None,
             toast_seq: 0,
             file_filter_input,
@@ -184,18 +194,49 @@ impl WorkspaceView {
             _subscriptions: subs,
         };
 
+        let weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak_close
+                .update(cx, |this, cx| this.handle_window_should_close(window, cx))
+                .unwrap_or(true)
+        });
+
+        let win_handle = window.window_handle();
+        let weak_esc = cx.entity().downgrade();
+        let esc_sub = cx.intercept_keystrokes(move |ev, window, cx| {
+            if window.window_handle() == win_handle && ev.keystroke.key == "escape" {
+                let _ = weak_esc.update(cx, |this, cx| {
+                    this.suppress_next_escape = this.is_any_input_composing(cx);
+                });
+            }
+        });
+        view._subscriptions.push((None, esc_sub));
+
         for def in SHORTCUTS {
             let Some(input) = view.settings_ui.inputs.get(def.code).cloned() else {
                 continue;
             };
             let code = def.code;
-            let sub = cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    let value = input.read(cx).value().to_string();
-                    this.commit_shortcut_text(code, &value, window, cx);
-                }
-            });
-            view._subscriptions.push(sub);
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        let value = input.read(cx).value().to_string();
+                        this.commit_shortcut_text(code, &value, window, cx);
+                    }
+                },
+            );
+            view._subscriptions.push((None, sub));
+        }
+
+        let had_cli_paths = !initial_paths.is_empty();
+        for p in initial_paths {
+            if p.is_dir() {
+                view.session.workspace_folder = Some(p);
+            } else {
+                view.open_file_path(p, window, cx);
+            }
         }
 
         if open_sample {
@@ -203,15 +244,7 @@ impl WorkspaceView {
             view.left_panel = Some(LeftPanel::Outline);
         } else if open_welcome {
             view.active_tab = None;
-        } else if !initial_paths.is_empty() {
-            for p in initial_paths {
-                if p.is_dir() {
-                    view.session.workspace_folder = Some(p);
-                } else if p.is_file() {
-                    view.open_file_path(p, window, cx);
-                }
-            }
-        } else {
+        } else if !had_cli_paths {
             let restore = view.session.open_files.clone();
             let saved_active = view.session.active_index;
             for p in restore {
@@ -224,6 +257,7 @@ impl WorkspaceView {
             }
         }
 
+        view.refresh_dir_cache_silent();
         view
     }
 
@@ -239,22 +273,85 @@ impl WorkspaceView {
         self.active_tab.and_then(|idx| self.tabs.get_mut(idx))
     }
 
+    #[cfg(test)]
+    pub(crate) fn subscription_count(&self) -> usize {
+        self._subscriptions.len()
+    }
+
     fn alloc_tab_id(&mut self) -> u64 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         id
     }
 
-    fn subscribe_editor(&mut self, tab_id: u64, editor: &Entity<EditorState>, cx: &mut Context<Self>) {
+    fn subscribe_editor(
+        &mut self,
+        tab_id: u64,
+        editor: &Entity<EditorState>,
+        cx: &mut Context<Self>,
+    ) {
         let sub = cx.subscribe(editor, move |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change)
                 && let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
                 && tab.pull_from_editor(cx)
             {
+                let target_rev = tab.revision;
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                            && tab.revision == target_rev
+                        {
+                            tab.sync_derived_for_mode(cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
                 cx.notify();
             }
         });
-        self._subscriptions.push(sub);
+        self._subscriptions.push((Some(tab_id), sub));
+    }
+
+    fn refresh_dir_cache_silent(&mut self) {
+        self.cached_dirs.clear();
+        let Some(root) = self.session.workspace_folder.clone() else {
+            return;
+        };
+        self.cached_dirs.insert(root.clone(), list_directory(&root));
+        for dir in &self.expanded_dirs {
+            if !self.cached_dirs.contains_key(dir) {
+                self.cached_dirs.insert(dir.clone(), list_directory(dir));
+            }
+        }
+    }
+
+    pub fn refresh_dir_cache(&mut self, cx: &mut Context<Self>) {
+        self.refresh_dir_cache_silent();
+        self.tree_revision = self.tree_revision.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn toggle_dir_expanded(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.expanded_dirs.remove(&dir) {
+            self.expanded_dirs.insert(dir.clone());
+            self.cached_dirs
+                .entry(dir.clone())
+                .or_insert_with(|| list_directory(&dir));
+        }
+        cx.notify();
+    }
+
+    fn invalidate_dir_for_path(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let parent_buf = parent.to_path_buf();
+            if self.cached_dirs.contains_key(&parent_buf) {
+                self.cached_dirs.insert(parent_buf, list_directory(parent));
+            }
+        }
     }
 
     pub fn new_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,12 +398,22 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub fn open_file_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(existing) = self.tabs.iter().position(|t| t.path.as_ref() == Some(&path)) {
+    pub fn open_file_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = normalized_path_key(&path);
+        if let Some(existing) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref().map(normalized_path_key).as_ref() == Some(&key))
+        {
             self.active_tab = Some(existing);
             self.tab_scroll.scroll_to_item(existing);
             cx.notify();
-            return;
+            return true;
         }
         match load_file(&path) {
             Ok(loaded) => {
@@ -330,9 +437,11 @@ impl WorkspaceView {
                     && let Some(parent) = path.parent()
                 {
                     self.session.workspace_folder = Some(parent.to_path_buf());
+                    self.refresh_dir_cache_silent();
                 }
                 self.persist_session();
                 cx.notify();
+                true
             }
             Err(err) => {
                 let msg = fill(
@@ -340,6 +449,7 @@ impl WorkspaceView {
                     &[("err", &err.to_string())],
                 );
                 self.show_toast(msg, true, cx);
+                false
             }
         }
     }
@@ -352,6 +462,9 @@ impl WorkspaceView {
             prev.commit_active_block(window, cx);
         }
         self.active_tab = Some(idx);
+        if let Some(next) = self.active_tab_mut() {
+            next.ensure_derived_synced(cx);
+        }
         self.tab_scroll.scroll_to_item(idx);
         self.persist_session();
         cx.notify();
@@ -361,7 +474,8 @@ impl WorkspaceView {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.commit_active_block(window, cx);
             if tab.dirty {
-                self.pending_close_tab = Some(idx);
+                self.pending_close_window = false;
+                self.pending_close_tab_id = Some(tab.id);
                 cx.notify();
                 return;
             }
@@ -373,23 +487,122 @@ impl WorkspaceView {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
-        self.active_tab = if self.tabs.is_empty() {
-            None
-        } else {
-            Some(idx.min(self.tabs.len() - 1))
+        let removed = self.tabs.remove(idx);
+        self._subscriptions
+            .retain(|(tab_id, _)| *tab_id != Some(removed.id));
+        self.active_tab = match self.active_tab {
+            None => None,
+            Some(a) if a < idx => Some(a),
+            Some(a) if a > idx => Some(a - 1),
+            Some(_) => {
+                if self.tabs.is_empty() {
+                    None
+                } else {
+                    Some(idx.min(self.tabs.len() - 1))
+                }
+            }
         };
         self.persist_session();
         cx.notify();
     }
 
-    pub fn set_active_view_mode(&mut self, mode: ViewMode, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn force_close_tab_by_id(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            self.force_close_tab(idx, window, cx);
+        }
+    }
+
+    pub fn handle_window_should_close(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.closing_confirmed {
+            return true;
+        }
+        for tab in &mut self.tabs {
+            tab.commit_active_block(window, cx);
+        }
+        if let Some((idx, tab_id)) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.dirty)
+            .map(|(idx, t)| (idx, t.id))
+        {
+            self.pending_close_window = true;
+            self.pending_close_tab_id = Some(tab_id);
+            self.active_tab = Some(idx);
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn continue_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pending_close_window {
+            return;
+        }
+        if let Some((idx, tab_id)) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.dirty)
+            .map(|(idx, t)| (idx, t.id))
+        {
+            self.pending_close_tab_id = Some(tab_id);
+            self.active_tab = Some(idx);
+            cx.notify();
+        } else {
+            self.pending_close_window = false;
+            self.pending_close_tab_id = None;
+            self.closing_confirmed = true;
+            window.remove_window();
+        }
+    }
+
+    pub fn cancel_pending_close(&mut self, cx: &mut Context<Self>) {
+        self.pending_close_tab_id = None;
+        self.pending_close_window = false;
+        cx.notify();
+    }
+
+    pub fn discard_pending_close(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_close_tab_id = None;
+        self.force_close_tab_by_id(tab_id, window, cx);
+        self.continue_window_close(window, cx);
+    }
+
+    pub fn save_pending_close(&mut self, tab_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close_tab_id = None;
+        let continue_window = self.pending_close_window;
+        self.save_tab_by_id_for_close(tab_id, continue_window, window, cx);
+    }
+
+    pub fn set_active_view_mode(
+        &mut self,
+        mode: ViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tab) = self.active_tab_mut() {
             if !tab.is_markdown() {
                 return;
             }
             tab.commit_active_block(window, cx);
             tab.view_mode = mode;
+            tab.ensure_derived_synced(cx);
             cx.notify();
         }
     }
@@ -417,7 +630,12 @@ impl WorkspaceView {
             self.left_panel = Some(panel);
             self.settings.sidebar_open = true;
             if panel == LeftPanel::Search {
-                self.folder_search_input.update(cx, |st, cx| st.focus(window, cx));
+                self.folder_search_input
+                    .update(cx, |st, cx| st.focus(window, cx));
+            } else if panel == LeftPanel::Outline
+                && let Some(tab) = self.active_tab_mut()
+            {
+                tab.ensure_derived_synced(cx);
             }
         }
         let _ = self.settings.save();
@@ -495,6 +713,7 @@ impl WorkspaceView {
             let _ = weak.update(cx, |this, cx| {
                 this.session.workspace_folder = Some(dir);
                 this.expanded_dirs.clear();
+                this.refresh_dir_cache_silent();
                 this.left_panel = Some(LeftPanel::Files);
                 this.settings.sidebar_open = true;
                 this.persist_session();
@@ -513,14 +732,58 @@ impl WorkspaceView {
         let Some(idx) = self.active_tab else {
             return;
         };
+        let tab_id = self.tabs[idx].id;
+        self.save_tab_by_id(tab_id, force_save_as, false, false, window, cx);
+    }
+
+    fn save_tab_by_id_for_close(
+        &mut self,
+        tab_id: u64,
+        continue_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_tab_by_id(tab_id, false, true, continue_window, window, cx);
+    }
+
+    fn save_tab_by_id(
+        &mut self,
+        tab_id: u64,
+        force_save_as: bool,
+        close_after_save: bool,
+        continue_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            if continue_window {
+                self.continue_window_close(window, cx);
+            }
+            return;
+        };
         if let Some(tab) = self.tabs.get_mut(idx) {
             if tab.is_large_read_only() {
+                if close_after_save {
+                    self.force_close_tab_by_id(tab_id, window, cx);
+                }
+                if continue_window {
+                    self.continue_window_close(window, cx);
+                }
                 return;
             }
             tab.commit_active_block(window, cx);
+            tab.ensure_derived_synced(cx);
         }
+
         let existing_path = self.tabs[idx].path.clone();
         if !force_save_as && let Some(path) = existing_path {
+            if self.tabs[idx].decode_lossy {
+                let name = self.tabs[idx].title.clone();
+                let msg = fill(t(self.locale(), Key::LossySaveBlocked), &[("name", &name)]);
+                self.pending_close_window = false;
+                self.show_toast(msg, true, cx);
+                return;
+            }
             let res = save_file_atomic(
                 &path,
                 &self.tabs[idx].content,
@@ -531,10 +794,18 @@ impl WorkspaceView {
                 Ok(()) => {
                     self.tabs[idx].dirty = false;
                     let name = self.tabs[idx].title.clone();
+                    self.invalidate_dir_for_path(&path);
                     let msg = fill(t(self.locale(), Key::ToastSaved), &[("name", &name)]);
                     self.show_toast(msg, false, cx);
+                    if close_after_save {
+                        self.force_close_tab_by_id(tab_id, window, cx);
+                    }
+                    if continue_window {
+                        self.continue_window_close(window, cx);
+                    }
                 }
                 Err(err) => {
+                    self.pending_close_window = false;
                     let msg = fill(
                         t(self.locale(), Key::ToastSaveError),
                         &[("err", &err.to_string())],
@@ -555,27 +826,52 @@ impl WorkspaceView {
         let picker = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn_in(window, async move |weak, cx| {
             let Ok(Ok(Some(path))) = picker.await else {
+                if continue_window {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.pending_close_window = false;
+                        cx.notify();
+                    });
+                }
                 return;
             };
-            let _ = weak.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.get_mut(idx) else {
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let Some(idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
+                    if continue_window {
+                        this.continue_window_close(window, cx);
+                    }
                     return;
                 };
-                match save_file_atomic(&path, &tab.content, tab.encoding, tab.line_ending) {
+                let (content, encoding, line_ending) = {
+                    let tab = &this.tabs[idx];
+                    (tab.content.clone(), tab.encoding, tab.line_ending)
+                };
+                match save_file_atomic(&path, &content, encoding, line_ending) {
                     Ok(()) => {
-                        tab.title = path
+                        let name = path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_else(|| path.display().to_string());
-                        tab.path = Some(path.clone());
-                        tab.dirty = false;
+                        {
+                            let tab = &mut this.tabs[idx];
+                            tab.title = name.clone();
+                            tab.path = Some(path.clone());
+                            tab.dirty = false;
+                            tab.decode_lossy = false;
+                        }
                         record_recent(&mut this.session.recent_files, &path);
-                        let name = tab.title.clone();
+                        this.invalidate_dir_for_path(&path);
                         this.persist_session();
                         let msg = fill(t(this.locale(), Key::ToastSaved), &[("name", &name)]);
                         this.show_toast(msg, false, cx);
+                        if close_after_save {
+                            this.force_close_tab_by_id(tab_id, window, cx);
+                        }
+                        if continue_window {
+                            this.continue_window_close(window, cx);
+                        }
                     }
                     Err(err) => {
+                        this.pending_close_window = false;
                         let msg = fill(
                             t(this.locale(), Key::ToastSaveError),
                             &[("err", &err.to_string())],
@@ -597,6 +893,7 @@ impl WorkspaceView {
             return;
         }
         tab.commit_active_block(window, cx);
+        tab.ensure_derived_synced(cx);
         let title = tab.title.trim_end_matches(".md").to_owned();
         let html = export_standalone_html(&title, &tab.content, dark);
         let dir = tab
@@ -613,6 +910,7 @@ impl WorkspaceView {
             let write_res = std::fs::write(&path, html.as_bytes());
             let _ = weak.update(cx, |this, cx| match write_res {
                 Ok(()) => {
+                    this.invalidate_dir_for_path(&path);
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
@@ -648,19 +946,26 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
+        tab.ensure_derived_synced(cx);
         match tab.view_mode {
             ViewMode::Live => {
                 if let Some(blk_idx) = block_index_for_offset(&tab.blocks, byte_offset) {
                     tab.activate_block(blk_idx, window, cx);
+                    tab.live_scroll.scroll_to_top_of_item(blk_idx);
                 }
             }
             ViewMode::Read => {
-                let end = (byte_offset + 1).min(tab.content.len());
-                tab.preview_state.update(cx, |st, cx| {
-                    let _ = st.reveal_range(byte_offset..end, cx);
-                });
+                reveal_preview_source_line(tab, byte_offset, cx);
             }
-            ViewMode::Split | ViewMode::Source => {
+            ViewMode::Split => {
+                let row = line_no.saturating_sub(1) as u32;
+                tab.editor_state.update(cx, |ed, cx| {
+                    ed.set_cursor_position(Position::new(row, 0), window, cx);
+                    ed.focus(window, cx);
+                });
+                reveal_preview_source_line(tab, byte_offset, cx);
+            }
+            ViewMode::Source => {
                 let row = line_no.saturating_sub(1) as u32;
                 tab.editor_state.update(cx, |ed, cx| {
                     ed.set_cursor_position(Position::new(row, 0), window, cx);
@@ -680,6 +985,10 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        if !tab.is_markdown() || tab.view_mode == ViewMode::Read {
+            return;
+        }
+        tab.ensure_derived_synced(cx);
         if tab.view_mode == ViewMode::Live {
             if let Some(ta) = tab.block_editor.clone() {
                 let cur = ta.read(cx).value().to_string();
@@ -694,8 +1003,14 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let prefix = format!("{} ", "#".repeat(level as usize));
-        self.insert_markdown_snippet(&prefix, window, cx);
+        let pos = tab.editor_state.read(cx).cursor_position();
+        let line_idx = pos.line as usize;
+        let updated = toggle_heading_at_line(&tab.content, line_idx, level);
+        tab.set_content(updated, true, window, cx);
+        tab.editor_state.update(cx, |ed, cx| {
+            ed.set_cursor_position(Position::new(pos.line, 0), window, cx);
+        });
+        cx.notify();
     }
 
     pub fn apply_markdown_wrap(
@@ -705,46 +1020,43 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.locale();
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        if !tab.is_markdown() || tab.view_mode == ViewMode::Read {
+            return;
+        }
+        tab.ensure_derived_synced(cx);
         if tab.view_mode == ViewMode::Live {
             if let Some(ta) = tab.block_editor.clone() {
-                let sel = ta.read(cx).selected_value().to_string();
-                let target = if sel.is_empty() {
-                    format!("{prefix}文本{suffix}")
+                let sel_range = ta.read(cx).selected_range();
+                let val = ta.read(cx).value().to_string();
+                let sel = val.get(sel_range).unwrap_or("");
+                let snippet = if sel.is_empty() {
+                    format!("{prefix}{}{suffix}", t(lang, Key::MdWrapPlaceholder))
                 } else {
-                    wrap_inline(&sel, prefix, suffix)
+                    wrap_inline(sel, prefix, suffix)
                 };
-                if sel.is_empty() {
-                    let mut cur = ta.read(cx).value().to_string();
-                    cur.push_str(&target);
-                    ta.update(cx, |st, cx| {
-                        st.set_value(cur, window, cx);
-                        st.move_cursor_to_end(cx);
-                    });
-                } else {
-                    let cur = ta.read(cx).value().to_string();
-                    let next = cur.replacen(&sel, &target, 1);
-                    ta.update(cx, |st, cx| st.set_value(next, window, cx));
-                }
+                ta.update(cx, |st, cx| {
+                    st.replace(snippet, window, cx);
+                });
                 cx.notify();
             }
             return;
         }
-        let sel = tab.editor_state.read(cx).selected_value().to_string();
+        let sel_range = tab.editor_state.read(cx).selected_range();
+        let sel = tab.content.get(sel_range).unwrap_or("").to_owned();
         let snippet = if sel.is_empty() {
-            format!("{prefix}{suffix}")
+            format!("{prefix}{}{suffix}", t(lang, Key::MdWrapPlaceholder))
         } else {
             wrap_inline(&sel, prefix, suffix)
         };
-        let cur = tab.content.clone();
-        let updated = if sel.is_empty() {
-            format!("{cur}{snippet}")
-        } else {
-            cur.replacen(&sel, &snippet, 1)
-        };
-        tab.set_content(updated, true, window, cx);
+        tab.editor_state.update(cx, |ed, cx| {
+            ed.replace(snippet, window, cx);
+        });
+        tab.pull_from_editor(cx);
+        tab.ensure_derived_synced(cx);
         cx.notify();
     }
 
@@ -757,6 +1069,10 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        if !tab.is_markdown() || tab.view_mode == ViewMode::Read {
+            return;
+        }
+        tab.ensure_derived_synced(cx);
         if tab.view_mode == ViewMode::Live {
             tab.append_new_block(snippet, window, cx);
             cx.notify();
@@ -787,16 +1103,40 @@ impl WorkspaceView {
     }
 
     pub fn step_find_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let match_case = self.find_match_case;
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        let committed = tab.commit_active_block(window, cx);
+        tab.ensure_derived_synced(cx);
+        if committed || (tab.find_matches.is_empty() && !query.is_empty()) {
+            tab.recompute_find(&query, match_case);
+        }
         if tab.find_matches.is_empty() {
             return;
         }
         let len = tab.find_matches.len() as isize;
-        tab.find_current = (tab.find_current as isize + delta).rem_euclid(len) as usize;
+        let next_idx = (tab.find_current as isize + delta).rem_euclid(len) as usize;
+        let candidate = tab.find_matches[next_idx].clone();
+        if candidate.end > tab.content.len()
+            || !tab.content.is_char_boundary(candidate.start)
+            || !tab.content.is_char_boundary(candidate.end)
+        {
+            tab.recompute_find(&query, match_case);
+            if tab.find_matches.is_empty() {
+                return;
+            }
+            tab.find_current = 0;
+        } else {
+            tab.find_current = next_idx;
+        }
         let range = tab.find_matches[tab.find_current].clone();
-        let line_no = tab.content[..range.start].bytes().filter(|&b| b == b'\n').count() + 1;
+        let line_no = tab.content[..range.start]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1;
         let start = range.start;
         self.jump_to_heading(start, line_no, window, cx);
     }
@@ -807,8 +1147,17 @@ impl WorkspaceView {
         let match_case = self.find_match_case;
         if let Some(tab) = self.active_tab_mut() {
             tab.commit_active_block(window, cx);
-            if let Some(range) = tab.find_matches.get(tab.find_current).cloned() {
-                let updated = nib_markdown::replace_block(&tab.content, range, &replacement);
+            tab.ensure_derived_synced(cx);
+            if !query.is_empty() {
+                let prev_cur = tab.find_current;
+                tab.recompute_find(&query, match_case);
+                if !tab.find_matches.is_empty() {
+                    tab.find_current = prev_cur.min(tab.find_matches.len() - 1);
+                }
+            }
+            if let Some(range) = tab.find_matches.get(tab.find_current).cloned()
+                && let Some(updated) = try_replace_block(&tab.content, range, &replacement)
+            {
                 tab.set_content(updated, true, window, cx);
                 tab.recompute_find(&query, match_case);
             }
@@ -825,9 +1174,13 @@ impl WorkspaceView {
         let match_case = self.find_match_case;
         if let Some(tab) = self.active_tab_mut() {
             tab.commit_active_block(window, cx);
+            tab.ensure_derived_synced(cx);
+            tab.recompute_find(&query, match_case);
             let mut updated = tab.content.clone();
             for range in tab.find_matches.iter().rev() {
-                updated = nib_markdown::replace_block(&updated, range.clone(), &replacement);
+                if let Some(next) = try_replace_block(&updated, range.clone(), &replacement) {
+                    updated = next;
+                }
             }
             tab.set_content(updated, true, window, cx);
             tab.recompute_find(&query, match_case);
@@ -835,10 +1188,16 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.settings_ui.error = None;
+            for def in SHORTCUTS {
+                if let Some(input) = self.settings_ui.inputs.get(def.code).cloned() {
+                    let eff = effective(&self.settings.shortcuts, def.id);
+                    input.update(cx, |st, cx| st.set_value(eff, window, cx));
+                }
+            }
         }
         cx.notify();
     }
@@ -851,9 +1210,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(input) = self.settings_ui.inputs.get(code).cloned() {
-            input.update(cx, |st, cx| st.set_value(recorded.clone(), window, cx));
-        }
         self.commit_shortcut_text(code, &recorded, window, cx);
     }
 
@@ -880,6 +1236,10 @@ impl WorkspaceView {
             }
             Err(err) => {
                 self.settings_ui.error = Some(shortcut_error_text(self.locale(), err));
+                if let Some(input) = self.settings_ui.inputs.get(code).cloned() {
+                    let current = effective(&self.settings.shortcuts, def.id);
+                    input.update(cx, |st, cx| st.set_value(current, window, cx));
+                }
                 cx.notify();
             }
         }
@@ -895,9 +1255,6 @@ impl WorkspaceView {
             return;
         };
         let default = def.default;
-        // Route through the normal validator so resetting to a default that is
-        // currently occupied by another action reports a conflict instead of
-        // silently producing duplicate bindings.
         self.commit_shortcut_text(code, default, window, cx);
     }
 
@@ -919,9 +1276,7 @@ impl WorkspaceView {
         self.toast = Some((msg, is_error, seq));
         cx.notify();
         cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_secs(3))
-                .await;
+            cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = weak.update(cx, |this, cx| {
                 if this.toast.as_ref().is_some_and(|t| t.2 == seq) {
                     this.toast = None;
@@ -933,13 +1288,21 @@ impl WorkspaceView {
     }
 
     fn persist_session(&mut self) {
-        self.session.open_files = self
-            .tabs
-            .iter()
-            .filter_map(|t| t.path.clone())
-            .collect();
+        self.session.open_files = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
         self.session.active_index = self.active_tab.unwrap_or(0);
         let _ = self.session.save();
+    }
+
+    fn is_any_input_composing(&self, cx: &App) -> bool {
+        self.active_tab().is_some_and(|t| {
+            t.editor_state.read(cx).is_composing()
+                || t.block_editor
+                    .as_ref()
+                    .is_some_and(|ta| ta.read(cx).is_composing())
+        }) || self.find_input.read(cx).is_composing()
+            || self.replace_input.read(cx).is_composing()
+            || self.file_filter_input.read(cx).is_composing()
+            || self.folder_search_input.read(cx).is_composing()
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -948,18 +1311,24 @@ impl WorkspaceView {
         let ctrl = mods.control || mods.platform;
 
         if key == "escape" {
+            let was_composing = std::mem::take(&mut self.suppress_next_escape);
+            if was_composing || self.is_any_input_composing(cx) {
+                return;
+            }
             if self.settings_open {
                 self.settings_open = false;
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
-            if self.pending_close_tab.is_some() {
-                self.pending_close_tab = None;
-                cx.notify();
+            if self.pending_close_tab_id.is_some() {
+                self.cancel_pending_close(cx);
+                cx.stop_propagation();
                 return;
             }
             if self.find_open {
                 self.find_open = false;
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
@@ -967,20 +1336,21 @@ impl WorkspaceView {
                 && tab.active_block.is_some()
             {
                 tab.commit_active_block(window, cx);
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
             if self.focus_mode {
                 self.focus_mode = false;
+                cx.stop_propagation();
                 cx.notify();
                 return;
             }
         }
 
-        // Never steal shortcuts while a modal (settings, unsaved dialog) is open:
-        // the Shortcuts editor records chords such as Ctrl+S / Ctrl+W / Ctrl+, in
-        // its own inputs before they reach this handler.
-        if self.settings_open || self.pending_close_tab.is_some() {
+        // Never steal shortcuts while a modal (settings, unsaved dialog) is open,
+        // or when Windows AltGr / character input should win.
+        if self.settings_open || self.pending_close_tab_id.is_some() || ev.prefer_character_input {
             return;
         }
 
@@ -1009,15 +1379,21 @@ impl WorkspaceView {
                 let target = self.left_panel.unwrap_or(LeftPanel::Files);
                 self.toggle_left_panel(target, window, cx);
             }
-            ActionId::OpenSettings => self.toggle_settings(cx),
+            ActionId::OpenSettings => self.toggle_settings(window, cx),
             ActionId::ExportHtml => self.export_active_html(window, cx),
             ActionId::MdBold => {
-                if self.active_tab().is_some_and(|t| t.is_markdown()) {
+                if self
+                    .active_tab()
+                    .is_some_and(|t| t.is_markdown() && t.view_mode != ViewMode::Read)
+                {
                     self.apply_markdown_wrap("**", "**", window, cx);
                 }
             }
             ActionId::MdItalic => {
-                if self.active_tab().is_some_and(|t| t.is_markdown()) {
+                if self
+                    .active_tab()
+                    .is_some_and(|t| t.is_markdown() && t.view_mode != ViewMode::Read)
+                {
                     self.apply_markdown_wrap("*", "*", window, cx);
                 }
             }
@@ -1027,6 +1403,85 @@ impl WorkspaceView {
         }
         cx.stop_propagation();
     }
+}
+
+fn deduplicate_shortcuts(overrides: &mut BTreeMap<String, String>) {
+    let mut cleaned = BTreeMap::new();
+    for def in SHORTCUTS {
+        let eff = effective(overrides, def.id);
+        if eff != def.default {
+            cleaned.insert(def.code.to_owned(), eff);
+        }
+    }
+    *overrides = cleaned;
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = target.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(windows)]
+    {
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
+fn reveal_preview_source_line(tab: &DocTab, byte_offset: usize, cx: &mut App) {
+    let start = byte_offset.min(tab.content.len());
+    let source_end = tab.content[start..]
+        .find('\n')
+        .map(|rel| start + rel)
+        .unwrap_or(tab.content.len())
+        .max((start + 1).min(tab.content.len()));
+    tab.preview_state.update(cx, |st, cx| {
+        if let Some(target) = st.rendered_text().range_for_source(start..source_end) {
+            let _ = st.reveal_range(target, cx);
+        }
+    });
+}
+
+fn toggle_heading_at_line(content: &str, target_line: usize, level: u8) -> String {
+    let mut line_start = 0usize;
+    let mut cur_line = 0usize;
+    let bytes = content.as_bytes();
+    while cur_line < target_line && line_start <= bytes.len() {
+        if let Some(rel) = bytes[line_start..].iter().position(|&b| b == b'\n') {
+            line_start += rel + 1;
+            cur_line += 1;
+        } else {
+            return content.to_owned();
+        }
+    }
+    if cur_line != target_line || line_start > content.len() {
+        return content.to_owned();
+    }
+    let line_end = bytes[line_start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(content.len(), |rel| line_start + rel);
+    let raw_line = &content[line_start..line_end];
+    let (body, cr) = if let Some(stripped) = raw_line.strip_suffix('\r') {
+        (stripped, "\r")
+    } else {
+        (raw_line, "")
+    };
+    let toggled = toggle_heading_line(body, level);
+    let mut out = String::with_capacity(content.len() + 8);
+    out.push_str(&content[..line_start]);
+    out.push_str(&toggled);
+    out.push_str(cr);
+    out.push_str(&content[line_end..]);
+    out
 }
 
 impl Focusable for WorkspaceView {
@@ -1160,9 +1615,13 @@ impl Render for WorkspaceView {
                     .flex()
                     .flex_col()
                     .size_full()
-                    .when(!self.focus_mode, |d| d.child(render_title_bar(self, p, lang, cx)))
+                    .when(!self.focus_mode, |d| {
+                        d.child(render_title_bar(self, p, lang, cx))
+                    })
                     .child(center_row)
-                    .when(!self.focus_mode, |d| d.child(render_status_bar(self, p, lang))),
+                    .when(!self.focus_mode, |d| {
+                        d.child(render_status_bar(self, p, lang))
+                    }),
             )
             .when(self.focus_mode, |d| {
                 d.child(
@@ -1209,8 +1668,8 @@ impl Render for WorkspaceView {
             .when(self.settings_open, |d| {
                 d.child(render_settings_modal(self, p, lang, cx))
             })
-            .when_some(self.pending_close_tab, |d, idx| {
-                d.child(render_unsaved_dialog(self, idx, p, lang, cx))
+            .when_some(self.pending_close_tab_id, |d, tab_id| {
+                d.child(render_unsaved_dialog(self, tab_id, p, lang, cx))
             })
             .when_some(self.toast.as_ref(), |d, (msg, is_err, _)| {
                 d.child(render_toast(msg, *is_err, p))

@@ -35,10 +35,11 @@ pub use gpui_base::{
 };
 
 pub use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeMode, TitleBar,
-    WindowExt,
+    ActiveTheme, Disableable, Icon, IconName, Root, Sizable, Theme, ThemeMode, TitleBar, WindowExt,
     button::{Button, ButtonVariants},
-    input::{Editor, EditorState, Input, InputEvent, InputState, Position, Textarea, TextareaState},
+    input::{
+        Editor, EditorState, Input, InputEvent, InputState, Position, Textarea, TextareaState,
+    },
     scroll::{Scrollbar, ScrollbarMode},
     set_locale,
     text::{FrontmatterPlugin, TextView, TextViewState, TextViewStyle},
@@ -54,21 +55,13 @@ pub mod component {
 }
 
 pub trait InputCursorExt: Sized {
-    fn default_value_at_end(
-        self,
-        value: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> Self;
+    fn default_value_at_end(self, value: impl Into<SharedString>, cx: &mut Context<Self>) -> Self;
 
     fn move_cursor_to_end(&mut self, cx: &mut Context<Self>);
 }
 
 impl InputCursorExt for InputState {
-    fn default_value_at_end(
-        self,
-        value: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn default_value_at_end(self, value: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         let mut state = self.default_value(value);
         state.move_cursor_to_end(cx);
         state
@@ -83,11 +76,7 @@ impl InputCursorExt for InputState {
 }
 
 impl InputCursorExt for TextareaState {
-    fn default_value_at_end(
-        self,
-        value: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn default_value_at_end(self, value: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         let mut state = self.default_value(value);
         state.move_cursor_to_end(cx);
         state

@@ -32,6 +32,7 @@ pub fn render_editor_stage(
     let mode = tab.view_mode;
 
     let show_toolbar = !view.focus_mode && !is_large && is_md && mode != ViewMode::Read;
+    let show_lossy_banner = !is_large && tab.decode_lossy;
 
     let body: AnyElement = if is_large {
         render_large_file_view(tab, p, lang).into_any_element()
@@ -85,7 +86,36 @@ pub fn render_editor_stage(
         .when(view.find_open && !is_large, |d| {
             d.child(render_find_bar(view, tab, p, lang, cx))
         })
+        .when(show_lossy_banner, |d| {
+            d.child(render_lossy_banner(tab, p, lang))
+        })
         .child(body)
+}
+
+fn render_lossy_banner(tab: &DocTab, p: Palette, lang: Locale) -> Div {
+    let text = fill(
+        t(lang, Key::LossyDecodeBanner),
+        &[("encoding", tab.encoding.label())],
+    );
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(6.))
+        .bg(alpha(p.warning, if p.dark { 0.14 } else { 0.10 }))
+        .border_b_1()
+        .border_color(alpha(p.warning, 0.35))
+        .child(glyph(Ico::TriangleAlert, ICON_XS, p.warning))
+        .child(
+            div()
+                .text_size(px(TEXT_2XS))
+                .line_height(px(LINE_2XS))
+                .font_weight(WEIGHT_UI_LABEL)
+                .text_color(p.text)
+                .child(text),
+        )
 }
 
 fn toolbar_btn(id: &'static str, ico: Ico, tip: String, color: Hsla) -> Button {
@@ -230,10 +260,15 @@ fn render_markdown_toolbar(
                     ),
                 )
                 .child(
-                    icon_button("fmt-fence", Ico::FileCode, t(lang, Key::FmtCodeBlock), p.muted)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.insert_markdown_snippet("```rust\n\n```", window, cx);
-                        })),
+                    icon_button(
+                        "fmt-fence",
+                        Ico::FileCode,
+                        t(lang, Key::FmtCodeBlock),
+                        p.muted,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_markdown_snippet("```rust\n\n```", window, cx);
+                    })),
                 ),
         )
         .child(
@@ -293,7 +328,11 @@ fn render_find_bar(
         .bg(if p.dark { p.raised } else { p.chrome })
         .border_b_1()
         .border_color(p.hairline())
-        .child(div().w(px(210.)).child(Input::new(&view.find_input).small()))
+        .child(
+            div()
+                .w(px(210.))
+                .child(Input::new(&view.find_input).small()),
+        )
         .child(
             div()
                 .w(px(170.))
@@ -402,21 +441,22 @@ fn render_live_markdown(
     let base_dir = tab.base_dir();
     let entity_handle = cx.entity().downgrade();
 
-    let mut paper = div()
+    let mut scroll_container = div()
+        .id(("nib-live-scroll", tab.id))
+        .track_scroll(&tab.live_scroll)
         .flex()
         .flex_col()
+        .items_center()
+        .flex_1()
         .w_full()
-        .max_w(px(max_w))
-        .px(px(36.))
-        .pt(px(26.))
-        .pb(px(64.))
-        .gap(px(10.));
+        .min_h_0()
+        .overflow_y_scroll();
 
     for block in &tab.blocks {
         let block_idx = block.index;
         let is_active = tab.active_block == Some(block_idx);
 
-        if is_active && let Some(ta) = tab.block_editor.clone() {
+        let block_el: AnyElement = if is_active && let Some(ta) = tab.block_editor.clone() {
             let (font_size, is_mono, is_bold) = match &block.kind {
                 BlockKind::Heading(1) => (base_fs * 1.45, false, true),
                 BlockKind::Heading(2) => (base_fs * 1.25, false, true),
@@ -427,7 +467,7 @@ fn render_live_markdown(
                 _ => (base_fs, false, false),
             };
 
-            let editor_card = surface_card(p, RADIUS_LG)
+            surface_card(p, RADIUS_LG)
                 .flex()
                 .flex_col()
                 .w_full()
@@ -470,12 +510,14 @@ fn render_live_markdown(
                                         t(lang, Key::LiveMoveUp),
                                         p.muted,
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(tab) = this.active_tab_mut() {
-                                            tab.move_active_block(-1, window, cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            if let Some(tab) = this.active_tab_mut() {
+                                                tab.move_active_block(-1, window, cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     icon_button(
@@ -484,12 +526,14 @@ fn render_live_markdown(
                                         t(lang, Key::LiveMoveDown),
                                         p.muted,
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(tab) = this.active_tab_mut() {
-                                            tab.move_active_block(1, window, cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            if let Some(tab) = this.active_tab_mut() {
+                                                tab.move_active_block(1, window, cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     icon_button(
@@ -498,12 +542,14 @@ fn render_live_markdown(
                                         t(lang, Key::LiveDeleteBlock),
                                         p.danger,
                                     )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(tab) = this.active_tab_mut() {
-                                            tab.delete_active_block(window, cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            if let Some(tab) = this.active_tab_mut() {
+                                                tab.delete_active_block(window, cx);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     Button::new("blk-done")
@@ -526,9 +572,8 @@ fn render_live_markdown(
                         .when(is_mono, |d| d.font_family(FONT_MONO))
                         .when(is_bold, |d| d.font_weight(WEIGHT_SEMIBOLD))
                         .child(Textarea::new(&ta).appearance(false).w_full()),
-                );
-
-            paper = paper.child(editor_card);
+                )
+                .into_any_element()
         } else if matches!(block.kind, BlockKind::Frontmatter) {
             let meta_lines: Vec<String> = block
                 .raw
@@ -562,13 +607,11 @@ fn render_live_markdown(
                     }
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(badge_pill(p, BadgeTone::Subtle, "YAML")),
-                );
+                .child(div().flex().items_center().gap(px(6.)).child(badge_pill(
+                    p,
+                    BadgeTone::Subtle,
+                    "YAML",
+                )));
 
             for line in meta_lines {
                 if let Some((k, v)) = line.split_once(':') {
@@ -594,7 +637,7 @@ fn render_live_markdown(
                 }
             }
 
-            paper = paper.child(card);
+            card.into_any_element()
         } else {
             let block_start = block.byte_range.start;
             let weak = entity_handle.clone();
@@ -631,7 +674,7 @@ fn render_live_markdown(
                 );
             }
 
-            let rendered_wrapper = div()
+            div()
                 .id(("nib-live-blk", block_idx))
                 .w_full()
                 .px(px(10.))
@@ -653,51 +696,58 @@ fn render_live_markdown(
                     }
                     cx.notify();
                 }))
-                .child(tv);
+                .child(tv)
+                .into_any_element()
+        };
 
-            paper = paper.child(rendered_wrapper);
-        }
+        // Direct child index `block_idx` inside `nib-live-scroll` so
+        // `live_scroll.scroll_to_top_of_item(blk_idx)` targets the exact block.
+        scroll_container = scroll_container.child(
+            div()
+                .w_full()
+                .max_w(px(max_w))
+                .px(px(36.))
+                .when(block_idx == 0, |d| d.pt(px(26.)))
+                .pb(px(10.))
+                .child(block_el),
+        );
     }
 
-    paper = paper.child(
+    scroll_container.child(
         div()
-            .id("nib-live-add-block")
-            .flex()
-            .items_center()
-            .justify_center()
-            .mt(px(12.))
-            .h(px(34.))
-            .rounded(px(RADIUS_MD))
-            .border_1()
-            .border_color(alpha(p.border, 0.55))
-            .cursor_pointer()
-            .text_size(px(TEXT_XS))
-            .text_color(p.muted)
-            .hover(move |s| {
-                s.border_color(alpha(p.accent, 0.5))
-                    .bg(alpha(p.hover, 0.5))
-                    .text_color(p.accent)
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(tab) = this.active_tab_mut() {
-                    tab.append_new_block("", window, cx);
-                }
-                cx.notify();
-            }))
-            .child(t(lang, Key::LiveAddBlock)),
-    );
-
-    div()
-        .id(("nib-live-scroll", tab.id))
-        .track_scroll(&tab.live_scroll)
-        .flex()
-        .flex_col()
-        .items_center()
-        .flex_1()
-        .w_full()
-        .min_h_0()
-        .overflow_y_scroll()
-        .child(paper)
+            .w_full()
+            .max_w(px(max_w))
+            .px(px(36.))
+            .pt(px(12.))
+            .pb(px(64.))
+            .child(
+                div()
+                    .id("nib-live-add-block")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w_full()
+                    .h(px(34.))
+                    .rounded(px(RADIUS_MD))
+                    .border_1()
+                    .border_color(alpha(p.border, 0.55))
+                    .cursor_pointer()
+                    .text_size(px(TEXT_XS))
+                    .text_color(p.muted)
+                    .hover(move |s| {
+                        s.border_color(alpha(p.accent, 0.5))
+                            .bg(alpha(p.hover, 0.5))
+                            .text_color(p.accent)
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(tab) = this.active_tab_mut() {
+                            tab.append_new_block("", window, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(t(lang, Key::LiveAddBlock)),
+            ),
+    )
 }
 
 fn render_read_markdown(
@@ -713,12 +763,23 @@ fn render_read_markdown(
     let base_dir = tab.base_dir();
     let weak = cx.entity().downgrade();
 
+    let read_scroll = tab.read_scroll.clone();
     let tv = TextView::new(&tab.preview_state)
         .style(md_style)
         .selectable(true)
         .markdown_extensions(base::text::MarkdownExtensions::default().frontmatter())
         .plugin(FrontmatterPlugin)
         .image_source(move |uri| resolve_markdown_image(base_dir.clone(), uri))
+        .on_reveal(move |line, _, _| {
+            let viewport = read_scroll.bounds();
+            let mut offset = read_scroll.offset();
+            if line.bottom() > viewport.bottom() {
+                offset.y -= line.bottom() - viewport.bottom();
+            } else if line.top() < viewport.top() {
+                offset.y += viewport.top() - line.top();
+            }
+            read_scroll.set_offset(offset);
+        })
         .blockquote_style(
             StyleRefinement::default()
                 .border_l(px(3.))
@@ -742,6 +803,7 @@ fn render_read_markdown(
 
     div()
         .id(("nib-read-scroll", tab.id))
+        .track_scroll(&tab.read_scroll)
         .flex()
         .flex_col()
         .items_center()
@@ -774,12 +836,23 @@ fn render_split_markdown(
     let base_dir = tab.base_dir();
     let weak = cx.entity().downgrade();
 
+    let split_scroll = tab.split_scroll.clone();
     let preview = TextView::new(&tab.preview_state)
         .style(md_style)
         .selectable(true)
         .markdown_extensions(base::text::MarkdownExtensions::default().frontmatter())
         .plugin(FrontmatterPlugin)
         .image_source(move |uri| resolve_markdown_image(base_dir.clone(), uri))
+        .on_reveal(move |line, _, _| {
+            let viewport = split_scroll.bounds();
+            let mut offset = split_scroll.offset();
+            if line.bottom() > viewport.bottom() {
+                offset.y -= line.bottom() - viewport.bottom();
+            } else if line.top() < viewport.top() {
+                offset.y += viewport.top() - line.top();
+            }
+            split_scroll.set_offset(offset);
+        })
         .blockquote_style(
             StyleRefinement::default()
                 .border_l(px(3.))
@@ -827,6 +900,7 @@ fn render_split_markdown(
         .child(
             div()
                 .id(("nib-split-preview", tab.id))
+                .track_scroll(&tab.split_scroll)
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -916,6 +990,27 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale) -> Div {
     .flex_1()
     .w_full();
 
+    let list_container: AnyElement = if mmap.max_line_bytes() > 100 {
+        let min_content_w = ((mmap.max_line_bytes().min(8192) as f32) * 7.8 + 120.0).max(900.0);
+        div()
+            .id(("nib-large-hscroll", tab.id))
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_x_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .h_full()
+                    .min_w(px(min_content_w))
+                    .child(list_el),
+            )
+            .into_any_element()
+    } else {
+        list_el.into_any_element()
+    };
+
     div()
         .flex()
         .flex_col()
@@ -943,7 +1038,7 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale) -> Div {
                         .child(banner_text),
                 ),
         )
-        .child(list_el)
+        .child(list_container)
 }
 
 fn block_kind_tag(kind: &BlockKind) -> SharedString {
@@ -971,7 +1066,10 @@ mod tests {
     fn source_and_split_editors_follow_editor_font_size() {
         let src = include_str!("live_view.rs");
         assert!(
-            src.contains(concat!(".text_size(px(view.settings.", "editor_font_size))")),
+            src.contains(concat!(
+                ".text_size(px(view.settings.",
+                "editor_font_size))"
+            )),
             "split editor must apply the editor font size setting"
         );
         assert!(

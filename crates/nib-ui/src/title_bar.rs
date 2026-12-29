@@ -32,12 +32,7 @@ fn controls() -> Div {
         })
 }
 
-fn title_btn(
-    id: &'static str,
-    ico: Ico,
-    tip: impl Into<SharedString>,
-    color: Hsla,
-) -> Button {
+fn title_btn(id: &'static str, ico: Ico, tip: impl Into<SharedString>, color: Hsla) -> Button {
     let tip = tip.into();
     Button::new(id)
         .ghost()
@@ -48,7 +43,12 @@ fn title_btn(
         .tooltip(tip)
 }
 
-fn shortcut_tip(lang: Locale, label: Key, overrides: &std::collections::BTreeMap<String, String>, id: ActionId) -> String {
+fn shortcut_tip(
+    lang: Locale,
+    label: Key,
+    overrides: &std::collections::BTreeMap<String, String>,
+    id: ActionId,
+) -> String {
     format!("{}  {}", t(lang, label), effective(overrides, id))
 }
 
@@ -117,10 +117,13 @@ pub fn render_title_bar(
     let brand = controls()
         .gap(px(7.))
         .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-            this.active_tab = None;
-            cx.notify();
-        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.active_tab = None;
+                cx.notify();
+            }),
+        )
         .child(brand_mark(p, 20., BrandVariant::Subtle))
         .child(
             div()
@@ -220,9 +223,12 @@ pub fn render_title_bar(
                     window.prevent_default();
                     cx.stop_propagation();
                 })
-                .on_mouse_up(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
-                    this.request_close_tab(idx, window, cx);
-                }))
+                .on_mouse_up(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        this.request_close_tab(idx, window, cx);
+                    }),
+                )
                 .tooltip(move |window, cx| {
                     nib_ui_kit::ui_kit::gpui_component::tooltip::Tooltip::new(tip.clone())
                         .build(window, cx)
@@ -238,7 +244,11 @@ pub fn render_title_bar(
                     )
                 })
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
-                .child(glyph(ico, ICON_XS, if is_active { p.accent } else { p.muted }))
+                .child(glyph(
+                    ico,
+                    ICON_XS,
+                    if is_active { p.accent } else { p.muted },
+                ))
                 .child(div().min_w_0().flex_1().truncate().child(tab.title.clone()))
                 .child(
                     div()
@@ -249,7 +259,9 @@ pub fn render_title_bar(
                         .justify_center()
                         .size(px(18.))
                         .rounded(px(4.))
-                        .when(!is_active, |d| d.invisible().group_hover("tab", |s| s.visible()))
+                        .when(!is_active, |d| {
+                            d.invisible().group_hover("tab", |s| s.visible())
+                        })
                         .hover(move |s| s.bg(p.hover))
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
@@ -335,22 +347,37 @@ pub fn render_title_bar(
         controls().mr(px(6.)).child(
             seg_track(p)
                 .child(
-                    seg_item("mode-live", p, cur == ViewMode::Live, t(lang, Key::ModeLive))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_active_view_mode(ViewMode::Live, window, cx);
-                        })),
+                    seg_item(
+                        "mode-live",
+                        p,
+                        cur == ViewMode::Live,
+                        t(lang, Key::ModeLive),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_active_view_mode(ViewMode::Live, window, cx);
+                    })),
                 )
                 .child(
-                    seg_item("mode-split", p, cur == ViewMode::Split, t(lang, Key::ModeSplit))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_active_view_mode(ViewMode::Split, window, cx);
-                        })),
+                    seg_item(
+                        "mode-split",
+                        p,
+                        cur == ViewMode::Split,
+                        t(lang, Key::ModeSplit),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_active_view_mode(ViewMode::Split, window, cx);
+                    })),
                 )
                 .child(
-                    seg_item("mode-read", p, cur == ViewMode::Read, t(lang, Key::ModeRead))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_active_view_mode(ViewMode::Read, window, cx);
-                        })),
+                    seg_item(
+                        "mode-read",
+                        p,
+                        cur == ViewMode::Read,
+                        t(lang, Key::ModeRead),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_active_view_mode(ViewMode::Read, window, cx);
+                    })),
                 )
                 .child(
                     seg_item(
@@ -434,7 +461,14 @@ pub fn render_title_bar(
                 })),
             ),
         )
-        .child(div().flex_none().w(px(1.)).h(px(14.)).mx(px(4.)).bg(p.hairline()));
+        .child(
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(14.))
+                .mx(px(4.))
+                .bg(p.hairline()),
+        );
 
     div()
         .relative()

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nib_ui_kit::{
-    i18n::{Locale, fill, t, Key},
+    i18n::{Key, Locale, fill, t},
     shortcuts::{Chord, ShortcutDef, ShortcutError, validate},
     ui_kit::*,
 };
@@ -51,11 +51,11 @@ pub fn commit_override(
     value: &str,
 ) -> Result<String, ShortcutError> {
     let trimmed = value.trim();
+    let chord = Chord::parse(trimmed).ok_or(ShortcutError::Invalid(def.label))?;
+    let canonical = chord.recorded().ok_or(ShortcutError::Invalid(def.label))?;
     let mut candidate = overrides.clone();
-    candidate.insert(def.code.to_owned(), trimmed.to_owned());
+    candidate.insert(def.code.to_owned(), canonical.clone());
     validate(&candidate)?;
-    let chord = Chord::parse(trimmed).expect("validated shortcut must parse");
-    let canonical = chord.recorded().unwrap_or_else(|| def.default.to_owned());
     if canonical == def.default {
         overrides.remove(def.code);
     } else {
@@ -81,10 +81,7 @@ mod tests {
         let mut overrides = BTreeMap::new();
         let out = commit_override(&mut overrides, def("save"), " alt + k ").unwrap();
         assert_eq!(out, "Alt+K");
-        assert_eq!(
-            overrides.get("save").map(String::as_str),
-            Some("Alt+K")
-        );
+        assert_eq!(overrides.get("save").map(String::as_str), Some("Alt+K"));
     }
 
     #[test]

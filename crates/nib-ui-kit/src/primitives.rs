@@ -32,7 +32,11 @@ pub fn badge_pill(p: Palette, tone: BadgeTone, text: impl Into<SharedString>) ->
             false,
             true,
             alpha(p.border, if p.dark { 0.92 } else { 0.85 }),
-            if p.dark { alpha(p.raised, 0.95) } else { p.surface },
+            if p.dark {
+                alpha(p.raised, 0.95)
+            } else {
+                p.surface
+            },
             p.body,
         ),
         BadgeTone::Accent => (
@@ -133,7 +137,11 @@ pub fn seg_item(
         .text_size(px(TEXT_XS))
         .line_height(px(LINE_XS))
         .whitespace_nowrap()
-        .font_weight(if active { WEIGHT_UI_LABEL } else { FontWeight::NORMAL })
+        .font_weight(if active {
+            WEIGHT_UI_LABEL
+        } else {
+            FontWeight::NORMAL
+        })
         .text_color(if active { p.text } else { p.muted })
         .when(active, |d| {
             d.bg(if p.dark { p.raised } else { p.surface })

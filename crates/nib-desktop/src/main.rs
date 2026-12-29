@@ -1,11 +1,122 @@
 #![windows_subsystem = "windows"]
 
+mod cli;
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Mutex;
 
-use gpui_kit::*;
+use cli::{CliOutcome, parse_cli_args};
 use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::*;
 use nib_ui::WorkspaceView;
+
+const MAX_LOG_BYTES: u64 = 512 * 1024;
+
+struct RotatingFileLogger {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl RotatingFileLogger {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+}
+
+impl log::Log for RotatingFileLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let Ok(_guard) = self.lock.lock() else {
+            return;
+        };
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(meta) = fs::metadata(&self.path)
+            && meta.len() >= MAX_LOG_BYTES
+        {
+            let rotated = self.path.with_extension("log.1");
+            let _ = fs::remove_file(&rotated);
+            let _ = fs::rename(&self.path, &rotated);
+        }
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(
+                file,
+                "[{secs}] [{}] [{}] {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_file_logger() {
+    let Some(dir) = nib_app_core::settings::data_dir() else {
+        return;
+    };
+    let logger = Box::new(RotatingFileLogger::new(dir.join("nib.log")));
+    if log::set_boxed_logger(logger).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console() {}
+
+#[cfg(target_os = "windows")]
+fn show_fatal_error_dialog(message: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::PCWSTR;
+
+    let title: Vec<u16> = OsStr::new("Nib").encode_wide().chain(Some(0)).collect();
+    let body: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn show_fatal_error_dialog(message: &str) {
+    eprintln!("{message}");
+}
 
 gpui_kit::assets::icon_assets!(
     NibIcons,
@@ -94,20 +205,33 @@ impl gpui_kit::AssetSource for NibAssets {
 }
 
 fn main() -> ExitCode {
+    init_file_logger();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let open_sample = args.iter().any(|a| a == "--sample");
-    let open_welcome = args.iter().any(|a| a == "--welcome");
-    let initial_paths: Vec<PathBuf> = args
-        .into_iter()
-        .filter(|s| !s.starts_with('-'))
-        .map(PathBuf::from)
-        .collect();
+    let cwd = std::env::current_dir().ok();
+    let cfg = match parse_cli_args(&args, cwd.as_deref()) {
+        CliOutcome::ExitSuccess(msg) => {
+            attach_parent_console();
+            println!("{msg}");
+            return ExitCode::SUCCESS;
+        }
+        CliOutcome::ExitError { code, message } => {
+            attach_parent_console();
+            eprintln!("{message}");
+            return ExitCode::from(code);
+        }
+        CliOutcome::Launch(cfg) => cfg,
+    };
+
+    let open_sample = cfg.open_sample;
+    let open_welcome = cfg.open_welcome;
+    let initial_paths = cfg.initial_paths;
 
     gpui_kit::application()
         .with_assets(NibAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let _ = cx.text_system().add_fonts(vec![
+            if let Err(err) = cx.text_system().add_fonts(vec![
                 std::borrow::Cow::Borrowed(include_bytes!(
                     "../assets/fonts/JetBrainsMono-Regular.ttf"
                 )),
@@ -120,7 +244,9 @@ fn main() -> ExitCode {
                 std::borrow::Cow::Borrowed(include_bytes!(
                     "../assets/fonts/JetBrainsMono-BoldItalic.ttf"
                 )),
-            ]);
+            ]) {
+                log::error!("Failed to load embedded JetBrains Mono fonts: {err:#}");
+            }
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -141,12 +267,21 @@ fn main() -> ExitCode {
             };
 
             let cli_paths = initial_paths.clone();
-            cx.open_window(options, move |window, cx| {
-                let workspace =
-                    cx.new(|cx| WorkspaceView::new(cli_paths, open_sample, open_welcome, window, cx));
+            let open_task = cx.open_window(options, move |window, cx| {
+                let workspace = cx
+                    .new(|cx| WorkspaceView::new(cli_paths, open_sample, open_welcome, window, cx));
                 cx.new(|cx| Root::new(workspace, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(err) = open_task.await {
+                    log::error!("Failed to open Nib main window: {err:#}");
+                    show_fatal_error_dialog(&format!(
+                        "Nib failed to initialize the application window:\n\n{err:#}"
+                    ));
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
             cx.activate(true);
         });
 

@@ -159,7 +159,7 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
             .line_height(px(LINE_2XS))
             .text_color(p.faint)
             .whitespace_nowrap()
-            .child("Nib v0.2.0 · GPUI")
+            .child(concat!("Nib v", env!("CARGO_PKG_VERSION"), " · GPUI"))
     };
 
     div()

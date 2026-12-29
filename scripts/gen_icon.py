@@ -1,7 +1,8 @@
 """Generate multi-resolution Windows ICO for Nib Logo C (Nib x Caret).
 
 Pure Python stdlib (no Pillow required): renders 4x supersampled anti-aliased
-RGBA frames at 16, 24, 32, 48, and 256 px and packs PNG-in-ICO to packaging/nib.ico.
+RGBA frames at 16, 24, 32, 48, and 256 px and packs PNG-in-ICO to
+packaging/nib.ico and crates/nib-desktop/assets/nib.ico.
 """
 
 from pathlib import Path
@@ -155,6 +156,10 @@ def write_ico(path: Path) -> None:
 
 
 if __name__ == "__main__":
-    out = Path(__file__).resolve().parent.parent / "packaging" / "nib.ico"
-    write_ico(out)
-    print(f"Wrote {out} ({out.stat().st_size} bytes, sizes={SIZES})")
+    root = Path(__file__).resolve().parent.parent
+    for out in (
+        root / "packaging" / "nib.ico",
+        root / "crates" / "nib-desktop" / "assets" / "nib.ico",
+    ):
+        write_ico(out)
+        print(f"Wrote {out} ({out.stat().st_size} bytes, sizes={SIZES})")

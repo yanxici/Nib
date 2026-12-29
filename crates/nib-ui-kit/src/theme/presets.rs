@@ -134,9 +134,9 @@ const MONO_DARK: Variant = Variant {
 #[rustfmt::skip]
 const SOLARIZED_LIGHT: Variant = Variant {
     chrome: 0xe7e0cb, app: 0xfdf6e3, panel: 0xf0ead8, raised: 0xfbf7ea, hover: 0xe9e2cd,
-    edge: 0xd3cbb5, edge_soft: 0xe4ddc8, ink: 0x002b36, ink2: 0x4d6269, ink3: 0x708082,
+    edge: 0xd3cbb5, edge_soft: 0xe4ddc8, ink: 0x002b36, ink2: 0x4d6269, ink3: 0x51666b,
     faint: None, brand: 0x2aa198, on_brand: 0x001e1c, select: 0xdee9e7,
-    accent: 0x1974b2, on_accent: 0xffffff, success: 0x657b00, warning: 0x967100, danger: 0xcb2b28,
+    accent: 0x126299, on_accent: 0xffffff, success: 0x657b00, warning: 0x967100, danger: 0xcb2b28,
     on_danger: 0xffffff, info: 0x268bd2,
     glow: GlowPreset {
         left: 0x2aa198, right: 0x2589e5,
@@ -147,9 +147,9 @@ const SOLARIZED_LIGHT: Variant = Variant {
 #[rustfmt::skip]
 const SOLARIZED_DARK: Variant = Variant {
     chrome: 0x00222c, app: 0x002b36, panel: 0x073642, raised: 0x0e3f4c, hover: 0x144a58,
-    edge: 0x235866, edge_soft: 0x0e3f4c, ink: 0xfdf6e3, ink2: 0xa0acac, ink3: 0x809494,
+    edge: 0x235866, edge_soft: 0x0e3f4c, ink: 0xfdf6e3, ink2: 0xa0acac, ink3: 0x95a8a8,
     faint: None, brand: 0x2aa198, on_brand: 0x001e1c, select: 0x125460,
-    accent: 0x60a8e3, on_accent: 0x001c2a, success: 0x859900, warning: 0xb58900, danger: 0xdc322f,
+    accent: 0x63abe5, on_accent: 0x001c2a, success: 0x859900, warning: 0xb58900, danger: 0xdc322f,
     on_danger: 0xffffff, info: 0x268bd2,
     glow: GlowPreset {
         left: 0x4fc2b8, right: 0x60a8e3,
@@ -160,7 +160,7 @@ const SOLARIZED_DARK: Variant = Variant {
 #[rustfmt::skip]
 const DRACULA_LIGHT: Variant = Variant {
     chrome: 0xece9f5, app: 0xf9f8fc, panel: 0xf4f2fa, raised: 0xffffff, hover: 0xeae7f5,
-    edge: 0xd8d4e8, edge_soft: 0xe9e6f3, ink: 0x282a36, ink2: 0x626476, ink3: 0x74768a,
+    edge: 0xd8d4e8, edge_soft: 0xe9e6f3, ink: 0x282a36, ink2: 0x626476, ink3: 0x65677a,
     faint: None, brand: 0xbd93f9, on_brand: 0x200e38, select: 0xe8e2f8,
     accent: 0xa82878, on_accent: 0xffffff, success: 0x148c3e, warning: 0x9c7400, danger: 0xc82832,
     on_danger: 0xffffff, info: 0x7c4dc7,
@@ -173,7 +173,7 @@ const DRACULA_LIGHT: Variant = Variant {
 #[rustfmt::skip]
 const DRACULA_DARK: Variant = Variant {
     chrome: 0x181922, app: 0x1e1f29, panel: 0x282a36, raised: 0x343646, hover: 0x3c3e50,
-    edge: 0x44475a, edge_soft: 0x343746, ink: 0xf8f8f2, ink2: 0xb1b4c4, ink3: 0x8e92a8,
+    edge: 0x44475a, edge_soft: 0x343746, ink: 0xf8f8f2, ink2: 0xb1b4c4, ink3: 0x9ca0b6,
     faint: None, brand: 0xbd93f9, on_brand: 0x200e38, select: 0x3e2c60,
     accent: 0xff79c6, on_accent: 0x240a1c, success: 0x50fa7b, warning: 0xf1fa8c, danger: 0xff5555,
     on_danger: 0x000000, info: 0x8be9fd,
@@ -182,3 +182,66 @@ const DRACULA_DARK: Variant = Variant {
         stage_a: 0.17, glass_welcome_a: 0.085, backdrop_left_a: 0.20, backdrop_right_a: 0.16,
     },
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relative_luminance(rgb: u32) -> f64 {
+        let linear = |shift: u32| -> f64 {
+            let c = ((rgb >> shift) & 0xff) as f64 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_eight_presets_meet_wcag_aa_contrast() {
+        for id in ThemeId::ALL {
+            for dark in [false, true] {
+                let v = id.variant(dark);
+                let surfaces = [
+                    ("chrome", v.chrome),
+                    ("panel", v.panel),
+                    ("app", v.app),
+                    ("raised", v.raised),
+                ];
+                let foregrounds = [
+                    ("ink", v.ink),
+                    ("ink2", v.ink2),
+                    ("ink3", v.ink3),
+                    ("accent", v.accent),
+                ];
+                for (fg_name, fg) in foregrounds {
+                    for (bg_name, bg) in surfaces {
+                        let ratio = contrast_ratio(fg, bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?} (dark={dark}) {fg_name} (#{fg:06x}) on {bg_name} (#{bg:06x}) has contrast {ratio:.2}:1 (< 4.5:1)",
+                            id,
+                        );
+                    }
+                }
+                let on_accent_ratio = contrast_ratio(v.on_accent, v.accent);
+                assert!(
+                    on_accent_ratio >= 4.5,
+                    "{:?} (dark={dark}) on_accent (#{:06x}) on accent (#{:06x}) has contrast {on_accent_ratio:.2}:1 (< 4.5:1)",
+                    id,
+                    v.on_accent,
+                    v.accent,
+                );
+            }
+        }
+    }
+}

@@ -124,7 +124,11 @@ pub fn render_settings_modal(
                 let tp = Palette::resolve(tid, p.dark, false, false);
                 // Keep the two preview dots distinguishable for every theme,
                 // including Mono where brand/text/accent collapse to one color.
-                let dot1 = if tp.brand == tp.text { tp.muted } else { tp.brand };
+                let dot1 = if tp.brand == tp.text {
+                    tp.muted
+                } else {
+                    tp.brand
+                };
                 let dot2 = if tp.brand == tp.accent {
                     tp.text
                 } else {
@@ -294,22 +298,19 @@ pub fn render_settings_modal(
                                 !s.glass_enabled,
                                 t(lang, Key::SettingsOff),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.glass_enabled = false;
-                                this.apply_and_save_settings(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.settings.glass_enabled = false;
+                                    this.apply_and_save_settings(window, cx);
+                                },
+                            )),
                         )
                         .child(
-                            seg_item(
-                                "st-glass-on",
-                                p,
-                                s.glass_enabled,
-                                t(lang, Key::SettingsOn),
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.glass_enabled = true;
-                                this.apply_and_save_settings(window, cx);
-                            })),
+                            seg_item("st-glass-on", p, s.glass_enabled, t(lang, Key::SettingsOn))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.settings.glass_enabled = true;
+                                    this.apply_and_save_settings(window, cx);
+                                })),
                         ),
                 ),
                 setting_row(
@@ -324,10 +325,12 @@ pub fn render_settings_modal(
                                 s.text_rendering == TextRendering::Grayscale,
                                 t(lang, Key::SettingsGrayscale),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.text_rendering = TextRendering::Grayscale;
-                                this.apply_and_save_settings(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.settings.text_rendering = TextRendering::Grayscale;
+                                    this.apply_and_save_settings(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             seg_item(
@@ -336,10 +339,12 @@ pub fn render_settings_modal(
                                 s.text_rendering == TextRendering::Subpixel,
                                 t(lang, Key::SettingsSubpixel),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.text_rendering = TextRendering::Subpixel;
-                                this.apply_and_save_settings(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.settings.text_rendering = TextRendering::Subpixel;
+                                    this.apply_and_save_settings(window, cx);
+                                },
+                            )),
                         ),
                 ),
                 setting_row(
@@ -354,10 +359,12 @@ pub fn render_settings_modal(
                                 s.motion_mode == MotionMode::System,
                                 t(lang, Key::SettingsMotionSystem),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.motion_mode = MotionMode::System;
-                                this.apply_and_save_settings(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.settings.motion_mode = MotionMode::System;
+                                    this.apply_and_save_settings(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             seg_item(
@@ -366,10 +373,12 @@ pub fn render_settings_modal(
                                 s.motion_mode == MotionMode::Allow,
                                 t(lang, Key::SettingsMotionAllow),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.motion_mode = MotionMode::Allow;
-                                this.apply_and_save_settings(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.settings.motion_mode = MotionMode::Allow;
+                                    this.apply_and_save_settings(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             seg_item(
@@ -378,10 +387,12 @@ pub fn render_settings_modal(
                                 s.motion_mode == MotionMode::Reduce,
                                 t(lang, Key::SettingsMotionReduce),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.motion_mode = MotionMode::Reduce;
-                                this.apply_and_save_settings(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.settings.motion_mode = MotionMode::Reduce;
+                                    this.apply_and_save_settings(window, cx);
+                                },
+                            )),
                         ),
                 ),
             ],
@@ -526,11 +537,12 @@ pub fn render_settings_modal(
                             })),
                     )
                     .child(
-                        seg_item("st-wrap-on", p, s.word_wrap, t(lang, Key::SettingsOn))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        seg_item("st-wrap-on", p, s.word_wrap, t(lang, Key::SettingsOn)).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.settings.word_wrap = true;
                                 this.apply_and_save_settings(window, cx);
-                            })),
+                            }),
+                        ),
                     ),
             ),
             setting_row(
@@ -614,16 +626,22 @@ pub fn render_settings_modal(
                                 .font_family(FONT_MONO)
                                 .capture_key_down(cx.listener(
                                     move |this, ev: &KeyDownEvent, window, cx| {
+                                        if ev.prefer_character_input {
+                                            return;
+                                        }
                                         let m = ev.keystroke.modifiers;
                                         if m.control || m.platform || m.alt {
-                                            window.prevent_default();
-                                            cx.stop_propagation();
                                             let chord = Chord::new(
                                                 m.control || m.platform,
                                                 m.shift,
                                                 m.alt,
                                                 &ev.keystroke.key,
                                             );
+                                            if chord.reserved() {
+                                                return;
+                                            }
+                                            window.prevent_default();
+                                            cx.stop_propagation();
                                             if let Some(recorded) = chord.recorded() {
                                                 this.record_shortcut(code, recorded, window, cx);
                                             }
@@ -765,10 +783,18 @@ pub fn render_settings_modal(
         .items_center()
         .justify_center()
         .bg(p.overlay)
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-            this.settings_open = false;
-            cx.notify();
-        }))
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.settings_open = false;
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             surface_card(p, RADIUS_XL)
                 .flex()
@@ -804,11 +830,16 @@ pub fn render_settings_modal(
                                 ),
                         )
                         .child(
-                            icon_button("st-close-x", Ico::X, t(lang, Key::SettingsDismiss), p.muted)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_open = false;
-                                    cx.notify();
-                                })),
+                            icon_button(
+                                "st-close-x",
+                                Ico::X,
+                                t(lang, Key::SettingsDismiss),
+                                p.muted,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = false;
+                                cx.notify();
+                            })),
                         ),
                 )
                 .child(
@@ -900,14 +931,15 @@ pub fn render_settings_modal(
 
 pub fn render_unsaved_dialog(
     view: &WorkspaceView,
-    tab_idx: usize,
+    tab_id: u64,
     p: Palette,
     lang: Locale,
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
     let name = view
         .tabs
-        .get(tab_idx)
+        .iter()
+        .find(|t| t.id == tab_id)
         .map(|t| t.title.clone())
         .unwrap_or_default();
     let desc = fill(t(lang, Key::UnsavedDesc), &[("name", &name)]);
@@ -920,6 +952,11 @@ pub fn render_unsaved_dialog(
         .items_center()
         .justify_center()
         .bg(p.overlay)
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .child(
             surface_card(p, RADIUS_XL)
                 .flex()
@@ -928,6 +965,7 @@ pub fn render_unsaved_dialog(
                 .p(px(18.))
                 .gap(px(14.))
                 .shadow(p.shadow_elevated())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
                         .flex()
@@ -961,8 +999,7 @@ pub fn render_unsaved_dialog(
                                 .small()
                                 .label(t(lang, Key::UnsavedCancel))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pending_close_tab = None;
-                                    cx.notify();
+                                    this.cancel_pending_close(cx);
                                 })),
                         )
                         .child(
@@ -971,8 +1008,7 @@ pub fn render_unsaved_dialog(
                                 .small()
                                 .label(t(lang, Key::UnsavedDiscard))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pending_close_tab = None;
-                                    this.force_close_tab(tab_idx, window, cx);
+                                    this.discard_pending_close(tab_id, window, cx);
                                 })),
                         )
                         .child(
@@ -981,12 +1017,7 @@ pub fn render_unsaved_dialog(
                                 .small()
                                 .label(t(lang, Key::UnsavedSave))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.pending_close_tab = None;
-                                    this.active_tab = Some(tab_idx);
-                                    this.save_active_document(false, window, cx);
-                                    if this.tabs.get(tab_idx).is_some_and(|t| !t.dirty) {
-                                        this.force_close_tab(tab_idx, window, cx);
-                                    }
+                                    this.save_pending_close(tab_id, window, cx);
                                 })),
                         ),
                 ),
@@ -995,37 +1026,33 @@ pub fn render_unsaved_dialog(
 
 pub fn render_toast(msg: &str, is_error: bool, p: Palette) -> Div {
     let tone = if is_error { p.danger } else { p.success };
-    div()
-        .absolute()
-        .top(px(48.))
-        .right(px(16.))
-        .child(
-            surface_card(p, RADIUS_MD + 2.)
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(12.))
-                .py(px(8.))
-                .border_color(alpha(tone, 0.45))
-                .shadow(p.shadow_pop())
-                .child(glyph(
-                    if is_error {
-                        Ico::CircleAlert
-                    } else {
-                        Ico::CircleCheck
-                    },
-                    14.,
-                    tone,
-                ))
-                .child(
-                    div()
-                        .max_w(px(360.))
-                        .text_size(px(TEXT_XS))
-                        .line_height(px(LINE_XS))
-                        .text_color(p.text)
-                        .child(msg.to_owned()),
-                ),
-        )
+    div().absolute().top(px(48.)).right(px(16.)).child(
+        surface_card(p, RADIUS_MD + 2.)
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_color(alpha(tone, 0.45))
+            .shadow(p.shadow_pop())
+            .child(glyph(
+                if is_error {
+                    Ico::CircleAlert
+                } else {
+                    Ico::CircleCheck
+                },
+                14.,
+                tone,
+            ))
+            .child(
+                div()
+                    .max_w(px(360.))
+                    .text_size(px(TEXT_XS))
+                    .line_height(px(LINE_XS))
+                    .text_color(p.text)
+                    .child(msg.to_owned()),
+            ),
+    )
 }
 
 fn setting_row(

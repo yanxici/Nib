@@ -1,2 +1,1 @@
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "link-arg=/DEBUG:NONE"]
+# Keep debug/test PDB symbols intact; release/dist builds strip via Cargo.toml.

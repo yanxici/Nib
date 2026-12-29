@@ -12,3 +12,6 @@ mod workspace;
 
 pub use nib_ui_kit::icons::Ico;
 pub use workspace::WorkspaceView;
+
+#[cfg(test)]
+mod tests;

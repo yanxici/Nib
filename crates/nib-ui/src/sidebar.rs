@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use nib_app_core::{FileEntry, list_directory};
+use nib_app_core::FileEntry;
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph, icon_button},
@@ -15,45 +15,66 @@ use nib_ui_kit::{
 
 use crate::workspace::{LeftPanel, WorkspaceView};
 
-struct FlatTreeRow {
+pub(crate) struct FlatTreeRow {
     entry: FileEntry,
     depth: usize,
     expanded: bool,
 }
 
-fn collect_tree_rows(
+pub(crate) fn collect_tree_rows(
     dir: &Path,
     depth: usize,
     expanded: &HashSet<PathBuf>,
-    filter: &str,
+    cached_dirs: &HashMap<PathBuf, Vec<FileEntry>>,
+    visited_ancestors: &mut HashSet<PathBuf>,
+    filter_lower: &str,
     out: &mut Vec<FlatTreeRow>,
 ) {
     if depth > 6 || out.len() > 600 {
         return;
     }
-    for entry in list_directory(dir) {
-        let is_exp = entry.is_dir && expanded.contains(&entry.path);
-        let name_matches =
-            filter.is_empty() || entry.name.to_lowercase().contains(&filter.to_lowercase());
-        if entry.is_dir {
-            if filter.is_empty() || name_matches || is_exp {
-                let path = entry.path.clone();
-                out.push(FlatTreeRow {
-                    entry,
-                    depth,
-                    expanded: is_exp,
-                });
-                if is_exp {
-                    collect_tree_rows(&path, depth + 1, expanded, filter, out);
+    let canon = std::fs::canonicalize(dir).ok();
+    if let Some(ref c) = canon
+        && !visited_ancestors.insert(c.clone())
+    {
+        return;
+    }
+    if let Some(entries) = cached_dirs.get(dir) {
+        for entry in entries {
+            let is_exp = entry.is_dir && expanded.contains(&entry.path);
+            let name_matches =
+                filter_lower.is_empty() || entry.name.to_lowercase().contains(filter_lower);
+            if entry.is_dir {
+                if filter_lower.is_empty() || name_matches || is_exp {
+                    let path = entry.path.clone();
+                    out.push(FlatTreeRow {
+                        entry: entry.clone(),
+                        depth,
+                        expanded: is_exp,
+                    });
+                    if is_exp {
+                        collect_tree_rows(
+                            &path,
+                            depth + 1,
+                            expanded,
+                            cached_dirs,
+                            visited_ancestors,
+                            filter_lower,
+                            out,
+                        );
+                    }
                 }
+            } else if name_matches {
+                out.push(FlatTreeRow {
+                    entry: entry.clone(),
+                    depth,
+                    expanded: false,
+                });
             }
-        } else if name_matches {
-            out.push(FlatTreeRow {
-                entry,
-                depth,
-                expanded: false,
-            });
         }
+    }
+    if let Some(c) = canon {
+        visited_ancestors.remove(&c);
     }
 }
 
@@ -124,8 +145,7 @@ fn render_files_panel(
                     p.muted,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.tree_revision = this.tree_revision.wrapping_add(1);
-                    cx.notify();
+                    this.refresh_dir_cache(cx);
                 })),
             ),
     );
@@ -164,9 +184,18 @@ fn render_files_panel(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.display().to_string());
-    let filter_text = view.file_filter_input.read(cx).value().to_string();
+    let filter_text = view.file_filter_input.read(cx).value().to_lowercase();
     let mut rows = Vec::new();
-    collect_tree_rows(&root, 0, &view.expanded_dirs, &filter_text, &mut rows);
+    let mut visited_ancestors = HashSet::new();
+    collect_tree_rows(
+        &root,
+        0,
+        &view.expanded_dirs,
+        &view.cached_dirs,
+        &mut visited_ancestors,
+        &filter_text,
+        &mut rows,
+    );
 
     let active_path = view.active_tab().and_then(|t| t.path.clone());
 
@@ -215,10 +244,7 @@ fn render_files_panel(
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if is_dir {
-                    if !this.expanded_dirs.remove(&path_clone) {
-                        this.expanded_dirs.insert(path_clone.clone());
-                    }
-                    cx.notify();
+                    this.toggle_dir_expanded(path_clone.clone(), cx);
                 } else {
                     this.open_file_path(path_clone.clone(), window, cx);
                 }
@@ -475,8 +501,13 @@ fn render_search_panel(
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_file_path(path.clone(), window, cx);
-                        this.jump_to_heading(0, line, window, cx);
+                        if this.open_file_path(path.clone(), window, cx) {
+                            let byte_offset = this
+                                .active_tab()
+                                .map(|t| t.byte_offset_for_line(line))
+                                .unwrap_or(0);
+                            this.jump_to_heading(byte_offset, line, window, cx);
+                        }
                     }))
                     .child(
                         div()

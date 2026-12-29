@@ -38,11 +38,7 @@ fn quick_card(
         })
         .hover(move |s| {
             s.border_color(alpha(p.accent, 0.55))
-                .bg(if p.dark {
-                    alpha(p.hover, 0.9)
-                } else {
-                    p.hover
-                })
+                .bg(if p.dark { alpha(p.hover, 0.9) } else { p.hover })
                 .shadow(p.shadow_soft())
         })
         .child(
@@ -57,7 +53,11 @@ fn quick_card(
                     if primary { p.brand } else { p.accent },
                     if p.dark { 0.14 } else { 0.10 },
                 ))
-                .child(glyph(ico, ICON_MD, if primary { p.brand } else { p.accent })),
+                .child(glyph(
+                    ico,
+                    ICON_MD,
+                    if primary { p.brand } else { p.accent },
+                )),
         )
         .child(
             div()
@@ -128,7 +128,11 @@ pub fn render_welcome(
                         .text_color(p.text)
                         .child(t(lang, Key::AppName)),
                 )
-                .child(badge_pill(p, BadgeTone::VersionPill, "v0.2.0")),
+                .child(badge_pill(
+                    p,
+                    BadgeTone::VersionPill,
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                )),
         )
         .child(
             div()
@@ -356,7 +360,15 @@ pub fn render_welcome(
                 .py(px(44.))
                 .gap(px(20.))
                 .child(hero)
-                .child(div().flex().flex_col().w_full().gap(px(10.)).child(bento_row1).child(bento_row2))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w_full()
+                        .gap(px(10.))
+                        .child(bento_row1)
+                        .child(bento_row2),
+                )
                 .child(recent_section),
         )
 }

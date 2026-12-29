@@ -146,7 +146,8 @@ pub struct Chord {
 
 impl Chord {
     pub fn new(ctrl: bool, shift: bool, alt: bool, key: &str) -> Self {
-        let key = match key.trim().to_lowercase().as_str() {
+        let lower = key.trim().to_lowercase();
+        let normalized_key = match lower.as_str() {
             "arrowleft" => "left",
             "arrowright" => "right",
             "arrowup" => "up",
@@ -157,13 +158,40 @@ impl Chord {
             "slash" => "/",
             "plus" => "+",
             other => other,
-        }
-        .to_owned();
+        };
+        let (shift, key) = if shift {
+            match normalized_key {
+                "`" | "~" => (false, "~"),
+                "1" | "!" => (false, "!"),
+                "2" | "@" => (false, "@"),
+                "3" | "#" => (false, "#"),
+                "4" | "$" => (false, "$"),
+                "5" | "%" => (false, "%"),
+                "6" | "^" => (false, "^"),
+                "7" | "&" => (false, "&"),
+                "8" | "*" => (false, "*"),
+                "9" | "(" => (false, "("),
+                "0" | ")" => (false, ")"),
+                "-" | "_" => (false, "_"),
+                "=" | "+" => (false, "+"),
+                "[" | "{" => (false, "{"),
+                "]" | "}" => (false, "}"),
+                "\\" | "|" => (false, "|"),
+                ";" | ":" => (false, ":"),
+                "'" | "\"" => (false, "\""),
+                "," | "<" => (false, "<"),
+                "." | ">" => (false, ">"),
+                "/" | "?" => (false, "?"),
+                _ => (true, normalized_key),
+            }
+        } else {
+            (false, normalized_key)
+        };
         Self {
             ctrl,
             shift,
             alt,
-            key,
+            key: key.to_owned(),
         }
     }
 
@@ -212,16 +240,25 @@ impl Chord {
             text.push_str("Alt+");
         }
         let mut chars = self.key.chars();
-        text.extend(chars.next()?.to_uppercase());
+        let first = chars.next()?;
+        if first.is_ascii_alphabetic() {
+            text.push(first.to_ascii_uppercase());
+        } else {
+            text.push(first);
+        }
         text.extend(chars);
         (Self::parse(&text).as_ref() == Some(self)).then_some(text)
     }
 
-    fn reserved(&self) -> bool {
-        self.ctrl
+    pub fn reserved(&self) -> bool {
+        (self.ctrl
             && !self.alt
             && !self.shift
-            && matches!(self.key.as_str(), "c" | "v" | "x" | "a" | "z" | "y")
+            && matches!(
+                self.key.as_str(),
+                "c" | "v" | "x" | "a" | "z" | "y" | "backspace" | "delete"
+            ))
+            || (self.alt && !self.ctrl && !self.shift && self.key == "f4")
     }
 }
 
@@ -248,25 +285,100 @@ pub fn shortcut_def(id: ActionId) -> &'static ShortcutDef {
 
 type Overrides = BTreeMap<String, String>;
 
-fn resolved_value<'a>(overrides: &'a Overrides, def: &ShortcutDef) -> (&'a str, Chord) {
-    if let Some(value) = overrides.get(def.code)
-        && let Some(chord) = Chord::parse(value)
-        && !chord.reserved()
-    {
-        return (value, chord);
+struct ResolvedSlot {
+    id: ActionId,
+    default_chord: Chord,
+    default_text: String,
+    override_choice: Option<(Chord, String)>,
+}
+
+fn resolve_all(overrides: &Overrides) -> Vec<(ActionId, Chord, String)> {
+    let mut slots: Vec<ResolvedSlot> = SHORTCUTS
+        .iter()
+        .map(|def| {
+            let default_chord = Chord::parse(def.default).expect("invalid default shortcut");
+            let default_text = default_chord
+                .recorded()
+                .expect("invalid default shortcut display");
+            let override_choice = overrides
+                .get(def.code)
+                .and_then(|value| Chord::parse(value))
+                .filter(|chord| !chord.reserved())
+                .and_then(|chord| chord.recorded().map(|text| (chord, text)));
+            ResolvedSlot {
+                id: def.id,
+                default_chord,
+                default_text,
+                override_choice,
+            }
+        })
+        .collect();
+
+    loop {
+        let mut dropped = false;
+        for i in 0..slots.len() {
+            let Some((ref ov_chord, _)) = slots[i].override_choice else {
+                continue;
+            };
+            let hits_default = slots.iter().enumerate().any(|(j, other)| {
+                j != i && other.override_choice.is_none() && &other.default_chord == ov_chord
+            });
+            if hits_default {
+                slots[i].override_choice = None;
+                dropped = true;
+                break;
+            }
+        }
+        if dropped {
+            continue;
+        }
+
+        for i in 0..slots.len() {
+            let Some((ref ov_chord, _)) = slots[i].override_choice else {
+                continue;
+            };
+            let dup_idx = (i + 1..slots.len()).find(|&j| {
+                slots[j]
+                    .override_choice
+                    .as_ref()
+                    .is_some_and(|(other, _)| other == ov_chord)
+            });
+            if let Some(j) = dup_idx {
+                slots[j].override_choice = None;
+                dropped = true;
+                break;
+            }
+        }
+        if !dropped {
+            break;
+        }
     }
-    (
-        def.default,
-        Chord::parse(def.default).expect("invalid default shortcut"),
-    )
+
+    slots
+        .into_iter()
+        .map(|slot| {
+            let (chord, text) = slot
+                .override_choice
+                .unwrap_or((slot.default_chord, slot.default_text));
+            (slot.id, chord, text)
+        })
+        .collect()
 }
 
 pub fn effective(overrides: &Overrides, id: ActionId) -> String {
-    resolved_value(overrides, shortcut_def(id)).0.to_owned()
+    resolve_all(overrides)
+        .into_iter()
+        .find(|(slot_id, _, _)| *slot_id == id)
+        .expect("missing shortcut definition")
+        .2
 }
 
 pub fn effective_chord(overrides: &Overrides, id: ActionId) -> Chord {
-    resolved_value(overrides, shortcut_def(id)).1
+    resolve_all(overrides)
+        .into_iter()
+        .find(|(slot_id, _, _)| *slot_id == id)
+        .expect("missing shortcut definition")
+        .1
 }
 
 pub fn validate(overrides: &Overrides) -> Result<(), ShortcutError> {
@@ -274,6 +386,9 @@ pub fn validate(overrides: &Overrides) -> Result<(), ShortcutError> {
     for def in SHORTCUTS {
         let value = overrides.get(def.code).map_or(def.default, String::as_str);
         let chord = Chord::parse(value).ok_or(ShortcutError::Invalid(def.label))?;
+        if chord.recorded().is_none() {
+            return Err(ShortcutError::Invalid(def.label));
+        }
         if chord.reserved() {
             return Err(ShortcutError::Reserved {
                 action: def.label,
@@ -297,9 +412,9 @@ pub struct Bindings(Vec<(ActionId, Chord)>);
 impl Bindings {
     pub fn resolve(overrides: &Overrides) -> Self {
         Self(
-            SHORTCUTS
-                .iter()
-                .map(|def| (def.id, resolved_value(overrides, def).1))
+            resolve_all(overrides)
+                .into_iter()
+                .map(|(id, chord, _)| (id, chord))
                 .collect(),
         )
     }
@@ -433,6 +548,162 @@ mod tests {
         assert_eq!(
             bindings.lookup(&Chord::parse("Ctrl+F").unwrap()),
             Some(ActionId::Find)
+        );
+    }
+
+    #[test]
+    fn shift_digit_and_symbol_normalize_like_windows_keyboard() {
+        for (shifted_digit, symbol) in [
+            ("Ctrl+Shift+`", "Ctrl+~"),
+            ("Ctrl+Shift+1", "Ctrl+!"),
+            ("Ctrl+Shift+2", "Ctrl+@"),
+            ("Ctrl+Shift+3", "Ctrl+#"),
+            ("Ctrl+Shift+4", "Ctrl+$"),
+            ("Ctrl+Shift+5", "Ctrl+%"),
+            ("Ctrl+Shift+6", "Ctrl+^"),
+            ("Ctrl+Shift+7", "Ctrl+&"),
+            ("Ctrl+Shift+8", "Ctrl+*"),
+            ("Ctrl+Shift+9", "Ctrl+("),
+            ("Ctrl+Shift+0", "Ctrl+)"),
+            ("Ctrl+Shift+-", "Ctrl+_"),
+            ("Ctrl+Shift+=", "Ctrl++"),
+            ("Ctrl+Shift+[", "Ctrl+{"),
+            ("Ctrl+Shift+]", "Ctrl+}"),
+            ("Ctrl+Shift+\\", "Ctrl+|"),
+            ("Ctrl+Shift+;", "Ctrl+:"),
+            ("Ctrl+Shift+'", "Ctrl+\""),
+            ("Ctrl+Shift+,", "Ctrl+<"),
+            ("Ctrl+Shift+.", "Ctrl+>"),
+            ("Ctrl+Shift+/", "Ctrl+?"),
+        ] {
+            let from_digit = Chord::parse(shifted_digit).unwrap();
+            let from_symbol = Chord::parse(symbol).unwrap();
+            assert_eq!(from_digit, from_symbol, "{shifted_digit} vs {symbol}");
+            assert!(!from_digit.shift);
+            assert_eq!(from_digit.recorded().as_deref(), Some(symbol));
+        }
+
+        let from_new = Chord::new(true, true, false, "4");
+        let from_event = Chord::new(true, false, false, "$");
+        assert_eq!(from_new, from_event);
+        assert_eq!(from_new.recorded().as_deref(), Some("Ctrl+$"));
+
+        // Conflict detection catches Ctrl+Shift+4 vs Ctrl+$
+        let overrides = Overrides::from([
+            ("save".into(), "Ctrl+Shift+4".into()),
+            ("find".into(), "Ctrl+$".into()),
+        ]);
+        assert!(matches!(
+            validate(&overrides),
+            Err(ShortcutError::Conflict { .. })
+        ));
+    }
+
+    #[test]
+    fn non_ascii_keys_preserve_roundtrip_without_expanding() {
+        let chord = Chord::new(true, false, false, "ß");
+        assert_eq!(chord.recorded().as_deref(), Some("Ctrl+ß"));
+        assert_eq!(Chord::parse("Ctrl+ß"), Some(chord.clone()));
+
+        let upper_sharp_s = Chord::new(true, false, false, "ẞ");
+        assert_eq!(upper_sharp_s, chord);
+        assert_eq!(upper_sharp_s.recorded().as_deref(), Some("Ctrl+ß"));
+
+        let umlaut = Chord::new(true, true, false, "ä");
+        assert_eq!(umlaut.recorded().as_deref(), Some("Ctrl+Shift+ä"));
+        assert_eq!(Chord::parse("Ctrl+Shift+ä"), Some(umlaut));
+    }
+
+    #[test]
+    fn reserved_also_blocks_alt_f4_ctrl_backspace_and_ctrl_delete() {
+        for value in ["Alt+F4", "Ctrl+Backspace", "Ctrl+Delete"] {
+            let chord = Chord::parse(value).unwrap();
+            assert!(chord.reserved(), "{value} must be reserved");
+            let overrides = Overrides::from([("save".into(), value.into())]);
+            assert_eq!(
+                validate(&overrides),
+                Err(ShortcutError::Reserved {
+                    action: Key::ShortcutSave,
+                    chord: value.into(),
+                })
+            );
+            assert_eq!(Bindings::resolve(&overrides).lookup(&chord), None);
+            assert_eq!(effective(&overrides, ActionId::Save), "Ctrl+S");
+        }
+
+        // Ctrl+Alt+F4 and Ctrl+Shift+Backspace remain available.
+        assert!(!Chord::parse("Ctrl+Alt+F4").unwrap().reserved());
+        assert!(!Chord::parse("Ctrl+Shift+Backspace").unwrap().reserved());
+    }
+
+    #[test]
+    fn resolve_deduplicates_conflicts_and_returns_canonical_effective_text() {
+        // Uncanonical valid override is canonicalized in effective().
+        let overrides = Overrides::from([("save".into(), "cmd+shift+4".into())]);
+        assert_eq!(effective(&overrides, ActionId::Save), "Ctrl+$");
+
+        // Override colliding with another action's default falls back without shadowing.
+        let overrides = Overrides::from([("save".into(), "Ctrl+N".into())]);
+        let bindings = Bindings::resolve(&overrides);
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Ctrl+N").unwrap()),
+            Some(ActionId::NewDoc)
+        );
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Ctrl+S").unwrap()),
+            Some(ActionId::Save)
+        );
+        assert_eq!(effective(&overrides, ActionId::Save), "Ctrl+S");
+
+        // Two overrides colliding with each other: earlier wins, later falls back.
+        let overrides = Overrides::from([
+            ("newDoc".into(), "Alt+k".into()),
+            ("save".into(), "alt+K".into()),
+        ]);
+        let bindings = Bindings::resolve(&overrides);
+        assert_eq!(effective(&overrides, ActionId::NewDoc), "Alt+K");
+        assert_eq!(effective(&overrides, ActionId::Save), "Ctrl+S");
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Alt+K").unwrap()),
+            Some(ActionId::NewDoc)
+        );
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Ctrl+S").unwrap()),
+            Some(ActionId::Save)
+        );
+
+        // Two overrides both colliding with OpenFile's default: neither steals OpenFile's default.
+        let overrides = Overrides::from([
+            ("newDoc".into(), "Ctrl+O".into()),
+            ("openFile".into(), "Ctrl+O".into()),
+        ]);
+        let bindings = Bindings::resolve(&overrides);
+        assert_eq!(effective(&overrides, ActionId::NewDoc), "Ctrl+N");
+        assert_eq!(effective(&overrides, ActionId::OpenFile), "Ctrl+O");
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Ctrl+N").unwrap()),
+            Some(ActionId::NewDoc)
+        );
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Ctrl+O").unwrap()),
+            Some(ActionId::OpenFile)
+        );
+
+        // Valid swap remains fully honored.
+        let overrides = Overrides::from([
+            ("newDoc".into(), "Ctrl+S".into()),
+            ("save".into(), "Ctrl+N".into()),
+        ]);
+        let bindings = Bindings::resolve(&overrides);
+        assert_eq!(effective(&overrides, ActionId::NewDoc), "Ctrl+S");
+        assert_eq!(effective(&overrides, ActionId::Save), "Ctrl+N");
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Ctrl+S").unwrap()),
+            Some(ActionId::NewDoc)
+        );
+        assert_eq!(
+            bindings.lookup(&Chord::parse("Ctrl+N").unwrap()),
+            Some(ActionId::Save)
         );
     }
 }

@@ -1,0 +1,48 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -106,6 +106,7 @@ features = [
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D11",
+     "Win32_Graphics_DirectComposition",
++    "Win32_Graphics_Dxgi",
+     "Win32_Graphics_Dxgi_Common",
+ ]
+ 
+--- a/src/directx_renderer.rs
++++ b/src/directx_renderer.rs
+@@ -55,8 +55,8 @@ use windows::{
+                 },
+                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
+                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
+-                IDXGISwapChain1,
++                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3,
++                IDXGIFactory6, IDXGISwapChain1,
+             },
+         },
+     },
+@@ -243,6 +243,24 @@ impl D3D11Renderer {
+         self.atlas.clone()
+     }
+ 
++    /// Hints the DXGI driver to trim temporary/staging GPU memory (e.g. on minimize).
++    pub fn trim_gpu_memory(&self) {
++        let Some(devices) = &self.devices else {
++            return;
++        };
++        let dxgi3 = devices
++            .dxgi_device
++            .as_ref()
++            .and_then(|d| d.cast::<IDXGIDevice3>().ok())
++            .or_else(|| devices.device.cast::<IDXGIDevice3>().ok());
++        if let Some(dxgi3) = dxgi3 {
++            // SAFETY: `dxgi3` is a valid COM `IDXGIDevice3` queried from this renderer's live
++            // DXGI/D3D11 device; `Trim()` is safe to call on demand when the window is minimized
++            // and no draw calls are active.
++            unsafe { dxgi3.Trim() };
++        }
++    }
++
+     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+         let resources = self.resources.as_ref().expect("resources missing");
+         let device_context = &self

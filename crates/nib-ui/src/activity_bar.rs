@@ -3,7 +3,9 @@ use nib_ui_kit::{
     icons::{Ico, glyph},
     motion,
     shortcuts::{ActionId, effective},
-    theme::{ACTIVITY_BAR_W, ACTIVITY_ITEM_H, ACTIVITY_TILE, ICON_ACTIVITY, Palette, RADIUS_LG, alpha},
+    theme::{
+        ACTIVITY_BAR_W, ACTIVITY_ITEM_H, ACTIVITY_TILE, ICON_ACTIVITY, Palette, RADIUS_LG, alpha,
+    },
     ui_kit::*,
 };
 
@@ -167,10 +169,14 @@ pub fn render_activity_bar(
         "act-settings",
         Ico::Settings,
         settings_tip,
-        if view.settings_open { p.accent } else { p.muted },
+        if view.settings_open {
+            p.accent
+        } else {
+            p.muted
+        },
     )
-    .on_click(cx.listener(|this, _, _, cx| {
-        this.toggle_settings(cx);
+    .on_click(cx.listener(|this, _, window, cx| {
+        this.toggle_settings(window, cx);
     }));
 
     div()
@@ -192,9 +198,30 @@ pub fn render_activity_bar(
                 .when(ind_op > 0.01, |d| {
                     d.child(indicator_bar(p, f32::from(ind_y), ind_op))
                 })
-                .child(slot("nib-slot-files", p, files_active, btn_files, window, cx))
-                .child(slot("nib-slot-outline", p, outline_active, btn_outline, window, cx))
-                .child(slot("nib-slot-search", p, search_active, btn_search, window, cx)),
+                .child(slot(
+                    "nib-slot-files",
+                    p,
+                    files_active,
+                    btn_files,
+                    window,
+                    cx,
+                ))
+                .child(slot(
+                    "nib-slot-outline",
+                    p,
+                    outline_active,
+                    btn_outline,
+                    window,
+                    cx,
+                ))
+                .child(slot(
+                    "nib-slot-search",
+                    p,
+                    search_active,
+                    btn_search,
+                    window,
+                    cx,
+                )),
         )
         .child(div().flex_1())
         .child(div().flex_none().mx_3().my_1().h(px(1.)).bg(p.soft))
