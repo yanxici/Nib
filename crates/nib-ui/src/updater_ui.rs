@@ -18,7 +18,10 @@ pub enum UpdateState {
         percent: u8,
     },
     ReadyToInstall(PreparedUpdate),
-    Error(UpdateError),
+    Error {
+        error: UpdateError,
+        retry_release: Option<ReleaseInfo>,
+    },
 }
 
 impl UpdateState {
@@ -158,8 +161,8 @@ pub fn update_settings_presentation(
             busy: false,
             is_error: false,
         },
-        UpdateState::Error(err) => UpdateSettingsPresentation {
-            status: update_error_text(lang, err),
+        UpdateState::Error { error, .. } => UpdateSettingsPresentation {
+            status: update_error_text(lang, error),
             action_label: t(lang, Key::UpdateActionRetry).to_owned(),
             action_primary: false,
             busy: false,
@@ -211,7 +214,13 @@ mod tests {
                 None
             );
             assert_eq!(
-                update_badge_text(lang, &UpdateState::Error(UpdateError::RateLimited)),
+                update_badge_text(
+                    lang,
+                    &UpdateState::Error {
+                        error: UpdateError::RateLimited,
+                        retry_release: None,
+                    }
+                ),
                 None
             );
 
@@ -305,7 +314,13 @@ mod tests {
             assert!(!zh.is_empty() && !en.is_empty());
             assert!(!zh.contains('{') && !en.contains('{'));
             assert_ne!(zh, en, "error copy should be localized for {err:?}");
-            let pres = update_settings_presentation(Locale::EnUs, &UpdateState::Error(err.clone()));
+            let pres = update_settings_presentation(
+                Locale::EnUs,
+                &UpdateState::Error {
+                    error: err.clone(),
+                    retry_release: None,
+                },
+            );
             assert!(pres.is_error);
             assert!(!pres.busy);
             assert_eq!(pres.status, en);

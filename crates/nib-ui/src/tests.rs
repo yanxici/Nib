@@ -1773,7 +1773,10 @@ fn updater_settings_toggle_and_render_smoke(cx: &mut TestAppContext) {
             portable: true,
             sha256_verified: false,
         }),
-        crate::updater_ui::UpdateState::Error(nib_app_core::UpdateError::RateLimited),
+        crate::updater_ui::UpdateState::Error {
+            error: nib_app_core::UpdateError::RateLimited,
+            retry_release: None,
+        },
     ] {
         vcx.update(|_, cx| {
             ws.update(cx, |this, cx| {
@@ -1785,4 +1788,134 @@ fn updater_settings_toggle_and_render_smoke(cx: &mut TestAppContext) {
         });
         draw(vcx);
     }
+}
+
+#[gpui::test]
+fn updater_direct_window_close_clears_pending_install_update(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let prepared = nib_app_core::PreparedUpdate {
+        version: "0.2.4".into(),
+        asset_path: PathBuf::from(r"C:\Temp\Nib-Setup-0.2.4.exe"),
+        portable: false,
+        sha256_verified: true,
+    };
+
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.tabs[0].set_content("# Unsaved".into(), true, window, cx);
+            this.apply_download_result(Ok(prepared.clone()), cx);
+            this.confirm_install_update(window, cx);
+            assert_eq!(this.pending_install_update.as_ref(), Some(&prepared));
+        });
+    });
+
+    // A direct window close (X button / Alt+F4) must cancel any pending update install
+    // even while dirty tabs still block immediate close.
+    assert!(!vcx.simulate_close());
+    ws.read_with(vcx, |this, _| {
+        assert_eq!(this.pending_install_update, None);
+        assert!(!this.update_confirm_open);
+    });
+}
+
+#[gpui::test]
+fn updater_confirm_modal_blocks_keys_and_esc_dismisses_topmost_modal(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let dir = TempDir::new("modal_esc");
+    let prepared = nib_app_core::PreparedUpdate {
+        version: "0.2.4".into(),
+        asset_path: PathBuf::from(r"C:\Temp\Nib-Setup-0.2.4.exe"),
+        portable: false,
+        sha256_verified: true,
+    };
+
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.tabs[0].set_content("original".into(), false, window, cx);
+            this.tabs[0].view_mode = ViewMode::Source;
+            this.tabs[0]
+                .editor_state
+                .update(cx, |ed, cx| ed.focus(window, cx));
+            this.open_create_file_dialog(dir.path.clone(), window, cx);
+            assert!(this.file_dialog.is_some());
+
+            this.apply_download_result(Ok(prepared), cx);
+            assert!(this.update_confirm_open);
+        });
+    });
+    draw(vcx);
+
+    // Keystrokes must not leak into hidden editor or file dialog while confirm modal is open.
+    vcx.simulate_keystrokes("x enter");
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| {
+        assert_eq!(this.tabs[0].content, "original");
+        assert!(this.update_confirm_open);
+        assert!(this.file_dialog.is_some());
+    });
+
+    // Esc must dismiss the topmost visible update_confirm modal first, keeping file_dialog underneath.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| {
+        assert!(!this.update_confirm_open);
+        assert!(this.file_dialog.is_some());
+    });
+}
+
+#[gpui::test]
+fn updater_manual_trigger_promotes_silent_check_and_download_error_retains_retry_release(
+    cx: &mut TestAppContext,
+) {
+    let (ws, vcx) = open_workspace(cx);
+    let release = nib_app_core::ReleaseInfo {
+        tag: "v0.2.4".into(),
+        version: "0.2.4".into(),
+        html_url: "https://github.com/yanxici/Nib/releases/tag/v0.2.4".into(),
+        assets: Vec::new(),
+        synthesized_from_redirect: true,
+    };
+
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            // Simulate an in-flight silent startup check while user is on Settings -> Appearance.
+            this.settings_open = true;
+            this.settings_tab = crate::workspace::SettingsTab::Appearance;
+            this.update_state = crate::updater_ui::UpdateState::Checking { silent: true };
+
+            // Manual trigger promotes silent check to interactive so user gets feedback.
+            this.trigger_update_action(window, cx);
+            assert_eq!(
+                this.update_state,
+                crate::updater_ui::UpdateState::Checking { silent: false }
+            );
+
+            // Even though the background task originally passed silent=true, promoted state
+            // surfaces feedback (and shows toast because Settings is not on the General tab).
+            this.apply_check_outcome(
+                Ok(nib_app_core::CheckOutcome::UpToDate {
+                    latest: "0.2.3".into(),
+                }),
+                true,
+                cx,
+            );
+            assert!(this.toast.is_some());
+
+            // Download failure must retain ReleaseInfo so Retry can retry downloading directly.
+            this.update_state = crate::updater_ui::UpdateState::Downloading {
+                release: release.clone(),
+                percent: 30,
+            };
+            this.apply_download_result(Err(nib_app_core::UpdateError::Network("reset".into())), cx);
+            assert_eq!(
+                this.update_state,
+                crate::updater_ui::UpdateState::Error {
+                    error: nib_app_core::UpdateError::Network("reset".into()),
+                    retry_release: Some(release.clone()),
+                }
+            );
+        });
+    });
 }

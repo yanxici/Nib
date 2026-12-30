@@ -46,7 +46,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_REDIRECTS: usize = 5;
 #[cfg(target_os = "windows")]
 const MAX_JSON_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(target_os = "windows")]
 const MAX_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -147,7 +146,9 @@ pub fn check_latest_release() -> Result<CheckOutcome, UpdateError> {
     let latest_web_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
     match winhttp_head_redirect_location(&latest_web_url) {
         Ok((301 | 302 | 303 | 307 | 308, Some(location))) => {
-            if let Some(release) = parse_release_from_redirect(&location) {
+            let resolved = resolve_redirect_url(&latest_web_url, &location)
+                .ok_or(UpdateError::UntrustedUrl)?;
+            if let Some(release) = parse_release_from_redirect(&resolved) {
                 return if is_newer_version(CURRENT_VERSION, &release.version) {
                     Ok(CheckOutcome::Available(release))
                 } else {
@@ -156,7 +157,7 @@ pub fn check_latest_release() -> Result<CheckOutcome, UpdateError> {
                     })
                 };
             }
-            let clean = location.split(['?', '#']).next().unwrap_or("");
+            let clean = resolved.split(['?', '#']).next().unwrap_or("");
             if clean.trim_end_matches('/').ends_with("/releases") {
                 return Ok(CheckOutcome::NoRelease);
             }
@@ -210,6 +211,9 @@ where
         })?;
     if !is_allowed_update_url(&asset.download_url) {
         return Err(UpdateError::UntrustedUrl);
+    }
+    if !is_safe_asset_filename(&asset.name) {
+        return Err(UpdateError::InvalidPayload);
     }
 
     let update_dir = std::env::temp_dir().join("NibUpdate");
@@ -297,7 +301,7 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateErr
     let update_dir = std::env::temp_dir().join("NibUpdate");
     fs::create_dir_all(&update_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
     let script_path = update_dir.join("apply_portable_update.ps1");
-    let script = build_portable_update_script(pid, &prepared.asset_path, install_dir, &current_exe);
+    let script = build_portable_update_script();
     fs::write(&script_path, script).map_err(|e| UpdateError::Io(e.to_string()))?;
 
     let shell = if Command::new("pwsh")
@@ -312,13 +316,16 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateErr
     };
 
     Command::new(shell)
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script_path.to_string_lossy(),
-        ])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script_path)
+        .arg("-TargetPid")
+        .arg(pid.to_string())
+        .arg("-ZipPath")
+        .arg(&prepared.asset_path)
+        .arg("-InstallDir")
+        .arg(install_dir)
+        .arg("-ExePath")
+        .arg(&current_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| UpdateError::Io(e.to_string()))?;
@@ -330,66 +337,100 @@ pub fn launch_prepared_update(_prepared: &PreparedUpdate) -> Result<(), UpdateEr
     Err(UpdateError::UnsupportedPlatform)
 }
 
-pub fn build_portable_update_script(
-    pid: u32,
-    zip_path: &Path,
-    install_dir: &Path,
-    exe_path: &Path,
-) -> String {
-    let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
-    format!(
-        r#"$ErrorActionPreference = 'Stop'
-$targetPid = {pid}
-$zipPath = '{zip}'
-$installDir = '{dir}'
-$exePath = '{exe}'
+pub fn build_portable_update_script() -> String {
+    r#"param(
+    [Parameter(Mandatory = $true)][int]$TargetPid,
+    [Parameter(Mandatory = $true)][string]$ZipPath,
+    [Parameter(Mandatory = $true)][string]$InstallDir,
+    [Parameter(Mandatory = $true)][string]$ExePath
+)
+
+$ErrorActionPreference = 'Stop'
 $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ('NibUpdateStage_' + [guid]::NewGuid().ToString('N'))
 
-for ($i = 0; $i -lt 120; $i++) {{
-    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
+for ($i = 0; $i -lt 120; $i++) {
+    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
     Start-Sleep -Milliseconds 250
-}}
+}
 
-try {{
+try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $stageDir -Force
+    Expand-Archive -LiteralPath $ZipPath -DestinationPath $stageDir -Force
     $payloadDir = $stageDir
     $subdirs = @(Get-ChildItem -LiteralPath $stageDir -Directory)
-    if ($subdirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subdirs[0].FullName 'Nib.exe'))) {{
+    if ($subdirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subdirs[0].FullName 'Nib.exe'))) {
         $payloadDir = $subdirs[0].FullName
-    }}
-    foreach ($item in Get-ChildItem -LiteralPath $payloadDir -Force) {{
-        if ($item.Name -ieq 'portable.ini' -or $item.Name -ieq 'NibData') {{
+    }
+    foreach ($item in Get-ChildItem -LiteralPath $payloadDir -Force) {
+        if ($item.Name -ieq 'portable.ini' -or $item.Name -ieq 'NibData') {
             continue
-        }}
-        $dest = Join-Path $installDir $item.Name
-        for ($attempt = 0; $attempt -lt 15; $attempt++) {{
-            try {{
+        }
+        $dest = Join-Path $InstallDir $item.Name
+        for ($attempt = 0; $attempt -lt 15; $attempt++) {
+            try {
                 Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
                 break
-            }} catch {{
-                if ($attempt -eq 14) {{ throw }}
+            } catch {
+                if ($attempt -eq 14) { throw }
                 Start-Sleep -Milliseconds 250
-            }}
-        }}
-    }}
-    Start-Process -FilePath $exePath
-}} finally {{
+            }
+        }
+    }
+    Start-Process -FilePath $ExePath
+} finally {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
-}}
-"#,
-        pid = pid,
-        zip = esc(zip_path),
-        dir = esc(install_dir),
-        exe = esc(exe_path),
-    )
+    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+}
+"#
+    .to_owned()
+}
+
+pub fn is_safe_asset_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':'])
+        || name.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+pub fn validate_download_total(total: Option<u64>) -> Result<(), UpdateError> {
+    if let Some(total) = total
+        && total > MAX_DOWNLOAD_BYTES
+    {
+        return Err(UpdateError::DownloadTooLarge);
+    }
+    Ok(())
+}
+
+pub fn validate_download_written(total: Option<u64>, written: u64) -> Result<(), UpdateError> {
+    if written == 0 {
+        return Err(UpdateError::Network("empty download response".into()));
+    }
+    if let Some(expected) = total
+        && written != expected
+    {
+        return Err(UpdateError::Network(format!(
+            "download truncated ({written} of {expected} bytes)"
+        )));
+    }
+    Ok(())
 }
 
 pub fn parse_release_from_redirect(location: &str) -> Option<ReleaseInfo> {
     let clean = location.split(['?', '#']).next()?.trim_end_matches('/');
     let (_, tag) = clean.rsplit_once("/releases/tag/")?;
-    if tag.is_empty() || tag.contains('/') {
+    if tag.is_empty()
+        || tag.contains(['/', '\\'])
+        || tag.contains("..")
+        || tag
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
         return None;
     }
     let version = tag.trim_start_matches(['v', 'V']).to_string();
@@ -757,12 +798,13 @@ fn winhttp_single_request(
     // Disable automatic redirects so every hop is validated against our HTTPS host allowlist.
     let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
     unsafe {
-        let _ = WinHttpSetOption(
+        WinHttpSetOption(
             Some(request.0),
             WINHTTP_OPTION_DISABLE_FEATURE,
             Some(&disable_bytes),
-        );
+        )
     }
+    .map_err(|_| UpdateError::Network("WinHttpSetOption(DISABLE_REDIRECTS) failed".into()))?;
 
     let send_api_headers = github_api_headers && host.eq_ignore_ascii_case("api.github.com");
     let headers_w: Option<Vec<u16>> = if send_api_headers {
@@ -785,15 +827,16 @@ fn winhttp_single_request(
     let mut status_code: u32 = 0;
     let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
     unsafe {
-        let _ = WinHttpQueryHeaders(
+        WinHttpQueryHeaders(
             request.0,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some(&mut status_code as *mut u32 as *mut c_void),
             &mut status_len,
             std::ptr::null_mut(),
-        );
+        )
     }
+    .map_err(|_| UpdateError::Network("WinHttpQueryHeaders(STATUS_CODE) failed".into()))?;
 
     let location = winhttp_query_location(request.0);
     let total_bytes = winhttp_query_content_length(request.0);
@@ -887,6 +930,7 @@ where
             status: resp.status,
         });
     }
+    validate_download_total(resp.total_bytes)?;
     let mut file = File::create(dest).map_err(|e| UpdateError::Io(e.to_string()))?;
     let mut buf = [0u8; 32 * 1024];
     let mut written: u64 = 0;
@@ -933,6 +977,7 @@ where
         }
     }
     file.flush().map_err(|e| UpdateError::Io(e.to_string()))?;
+    validate_download_written(resp.total_bytes, written)?;
     Ok(())
 }
 
@@ -1343,19 +1388,76 @@ mod tests {
     }
 
     #[test]
-    fn portable_update_script_preserves_nibdata_escapes_quotes_and_retries_copy() {
-        let script = build_portable_update_script(
-            4321,
-            Path::new(r"C:\Temp\User's\Nib-0.2.4-portable.zip"),
-            Path::new(r"D:\Apps\O'Neil\Nib"),
-            Path::new(r"D:\Apps\O'Neil\Nib\Nib.exe"),
+    fn portable_update_script_is_pure_ascii_parameterized_without_embedded_paths() {
+        let script = build_portable_update_script();
+        assert!(
+            script.is_ascii(),
+            "PowerShell script must be pure ASCII so Windows PowerShell 5.1 never hits codepage mojibake"
         );
-        assert!(script.contains("$targetPid = 4321"));
-        assert!(script.contains("C:\\Temp\\User''s\\Nib-0.2.4-portable.zip"));
-        assert!(script.contains("D:\\Apps\\O''Neil\\Nib\\Nib.exe"));
+        assert!(script.contains("param("));
+        assert!(script.contains("[int]$TargetPid"));
+        assert!(script.contains("[string]$ZipPath"));
+        assert!(script.contains("[string]$InstallDir"));
+        assert!(script.contains("[string]$ExePath"));
         assert!(script.contains("'NibData'"));
         assert!(script.contains("'portable.ini'"));
         assert!(script.contains("Copy-Item"));
         assert!(script.contains("for ($attempt = 0;"));
+    }
+
+    #[test]
+    fn validate_download_length_rejects_oversized_empty_and_truncated_bodies() {
+        assert_eq!(validate_download_total(Some(1024)), Ok(()));
+        assert_eq!(validate_download_total(None), Ok(()));
+        assert_eq!(
+            validate_download_total(Some(MAX_DOWNLOAD_BYTES + 1)),
+            Err(UpdateError::DownloadTooLarge)
+        );
+
+        assert_eq!(validate_download_written(Some(100), 100), Ok(()));
+        assert_eq!(validate_download_written(None, 1), Ok(()));
+        assert!(matches!(
+            validate_download_written(None, 0),
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(
+            validate_download_written(Some(100), 99),
+            Err(UpdateError::Network(_))
+        ));
+        assert!(matches!(
+            validate_download_written(Some(100), 101),
+            Err(UpdateError::Network(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unsafe_asset_filenames_and_backslash_redirect_tags() {
+        assert!(is_safe_asset_filename("Nib-Setup-0.2.4.exe"));
+        assert!(is_safe_asset_filename("Nib-0.2.4-portable.zip"));
+        assert!(!is_safe_asset_filename(""));
+        assert!(!is_safe_asset_filename(".."));
+        assert!(!is_safe_asset_filename(r"..\Nib-Setup-0.2.4.exe"));
+        assert!(!is_safe_asset_filename("sub/Nib-Setup-0.2.4.exe"));
+        assert!(!is_safe_asset_filename(r"C:\Temp\Nib-Setup-0.2.4.exe"));
+        assert!(!is_safe_asset_filename("bad:name.exe"));
+
+        assert!(
+            parse_release_from_redirect(
+                r"https://github.com/yanxici/Nib/releases/tag/v0.2.4-\..\..\evil"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_release_from_redirect(
+                "https://github.com/yanxici/Nib/releases/tag/v0.2.4-beta%201"
+            )
+            .is_some()
+        );
+        assert!(
+            parse_release_from_redirect(
+                "https://github.com/yanxici/Nib/releases/tag/v0.2.4-bad tag"
+            )
+            .is_none()
+        );
     }
 }

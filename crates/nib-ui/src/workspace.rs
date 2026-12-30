@@ -1752,6 +1752,9 @@ impl WorkspaceView {
         if self.closing_confirmed {
             return true;
         }
+        // A direct window close cancels any pending update install or confirmation modal.
+        self.pending_install_update = None;
+        self.update_confirm_open = false;
         for tab in &mut self.tabs {
             tab.commit_active_block(window, cx);
         }
@@ -2468,19 +2471,39 @@ impl WorkspaceView {
         self.apply_and_save_settings(window, cx);
     }
 
+    fn is_viewing_update_settings(&self) -> bool {
+        self.settings_open && self.settings_tab == SettingsTab::General
+    }
+
     pub fn trigger_update_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         match self.update_state.clone() {
-            UpdateState::Checking { .. } | UpdateState::Downloading { .. } => {}
-            UpdateState::Available(release) => self.start_update_download(release, cx),
+            UpdateState::Checking { silent: true } => {
+                self.update_state = UpdateState::Checking { silent: false };
+                cx.notify();
+            }
+            UpdateState::Checking { silent: false } | UpdateState::Downloading { .. } => {}
+            UpdateState::Available(release)
+            | UpdateState::Error {
+                retry_release: Some(release),
+                ..
+            } => self.start_update_download(release, cx),
             UpdateState::ReadyToInstall(_) => self.open_update_confirm(cx),
             UpdateState::Idle
             | UpdateState::NoRelease
             | UpdateState::UpToDate { .. }
-            | UpdateState::Error(_) => self.start_update_check(false, cx),
+            | UpdateState::Error {
+                retry_release: None,
+                ..
+            } => self.start_update_check(false, cx),
         }
     }
 
     pub fn start_update_check(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if !silent && matches!(self.update_state, UpdateState::Checking { silent: true }) {
+            self.update_state = UpdateState::Checking { silent: false };
+            cx.notify();
+            return;
+        }
         if self.update_state.is_busy() {
             return;
         }
@@ -2537,12 +2560,17 @@ impl WorkspaceView {
         silent: bool,
         cx: &mut Context<Self>,
     ) {
+        let effective_silent = match self.update_state {
+            UpdateState::Checking { silent: current } => current,
+            _ => silent,
+        };
         let lang = self.locale();
+        let on_update_panel = self.is_viewing_update_settings();
         match result {
             Ok(CheckOutcome::Available(release)) => {
                 let ver = release.version.clone();
                 self.update_state = UpdateState::Available(release);
-                if !silent && !self.settings_open {
+                if !effective_silent && !on_update_panel {
                     let msg = fill(t(lang, Key::UpdateToastAvailable), &[("version", &ver)]);
                     self.show_toast(msg, false, cx);
                 } else {
@@ -2553,7 +2581,7 @@ impl WorkspaceView {
                 self.update_state = UpdateState::UpToDate {
                     latest: latest.clone(),
                 };
-                if !silent && !self.settings_open {
+                if !effective_silent && !on_update_panel {
                     let msg = fill(t(lang, Key::UpdateToastUpToDate), &[("version", &latest)]);
                     self.show_toast(msg, false, cx);
                 } else {
@@ -2561,25 +2589,28 @@ impl WorkspaceView {
                 }
             }
             Ok(CheckOutcome::NoRelease) => {
-                self.update_state = if silent {
+                self.update_state = if effective_silent {
                     UpdateState::Idle
                 } else {
                     UpdateState::NoRelease
                 };
-                if !silent && !self.settings_open {
+                if !effective_silent && !on_update_panel {
                     self.show_toast(t(lang, Key::UpdateToastNoRelease).to_owned(), false, cx);
                 } else {
                     cx.notify();
                 }
             }
             Err(err) => {
-                if silent {
+                if effective_silent {
                     self.update_state = UpdateState::Idle;
                     cx.notify();
                 } else {
                     let msg = update_error_text(lang, &err);
-                    self.update_state = UpdateState::Error(err);
-                    if !self.settings_open {
+                    self.update_state = UpdateState::Error {
+                        error: err,
+                        retry_release: None,
+                    };
+                    if !on_update_panel {
                         self.show_toast(msg, true, cx);
                     } else {
                         cx.notify();
@@ -2683,16 +2714,24 @@ impl WorkspaceView {
         result: Result<PreparedUpdate, UpdateError>,
         cx: &mut Context<Self>,
     ) {
+        let retry_release = match &self.update_state {
+            UpdateState::Downloading { release, .. } => Some(release.clone()),
+            _ => None,
+        };
         match result {
             Ok(prepared) => {
+                self.context_menu = None;
                 self.update_state = UpdateState::ReadyToInstall(prepared);
                 self.update_confirm_open = true;
                 cx.notify();
             }
             Err(err) => {
                 let msg = update_error_text(self.locale(), &err);
-                self.update_state = UpdateState::Error(err);
-                if !self.settings_open {
+                self.update_state = UpdateState::Error {
+                    error: err,
+                    retry_release,
+                };
+                if !self.is_viewing_update_settings() {
                     self.show_toast(msg, true, cx);
                 } else {
                     cx.notify();
@@ -2753,7 +2792,10 @@ impl WorkspaceView {
             }
             Err(err) => {
                 let msg = update_error_text(self.locale(), &err);
-                self.update_state = UpdateState::Error(err);
+                self.update_state = UpdateState::Error {
+                    error: err,
+                    retry_release: None,
+                };
                 self.show_toast(msg, true, cx);
             }
         }
@@ -2895,16 +2937,7 @@ impl WorkspaceView {
             if was_composing || self.is_any_input_composing(cx) {
                 return;
             }
-            if self.context_menu.is_some() {
-                self.close_context_menu(cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.file_dialog.is_some() {
-                self.close_file_dialog(cx);
-                cx.stop_propagation();
-                return;
-            }
+            // Dismiss overlays strictly in visual top-to-bottom z-order.
             if self.pending_close_tab_id.is_some() {
                 self.cancel_pending_close(cx);
                 cx.stop_propagation();
@@ -2919,6 +2952,16 @@ impl WorkspaceView {
                 self.settings_open = false;
                 cx.stop_propagation();
                 cx.notify();
+                return;
+            }
+            if self.file_dialog.is_some() {
+                self.close_file_dialog(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.context_menu.is_some() {
+                self.close_context_menu(cx);
+                cx.stop_propagation();
                 return;
             }
             if self.find_open {
@@ -2943,11 +2986,17 @@ impl WorkspaceView {
             }
         }
 
-        // Never steal shortcuts while a modal (settings, unsaved dialog, update confirm)
+        // Non-input blocking modals capture all remaining keystrokes so typing/Enter
+        // never leaks into hidden editors or dialogs underneath.
+        if self.pending_close_tab_id.is_some() || self.update_confirm_open {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+
+        // Never steal shortcuts while a modal (settings, file dialog, context menu)
         // is open, or when Windows AltGr / character input should win.
         if self.settings_open
-            || self.update_confirm_open
-            || self.pending_close_tab_id.is_some()
             || self.file_dialog.is_some()
             || self.context_menu.is_some()
             || ev.prefer_character_input
