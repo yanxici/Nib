@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -10,7 +10,10 @@ use anyhow::{Context, Result};
 use encoding_rs::GB18030;
 use memchr::memchr;
 
-use crate::format::{UnsupportedFileInfo, inspect_file};
+use crate::format::{
+    ContainerHint, SNIFF_BYTES_LEN, UnsupportedFileInfo, UnsupportedKind, format_header_hex,
+    inspect_file,
+};
 use crate::office_text::{ExtractedDocument, extract_office_text, is_extractable_document_kind};
 
 /// Files above 512 KB load asynchronously / stream on a background thread with a progress indicator.
@@ -21,9 +24,10 @@ pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 pub const LARGE_MARKDOWN_SOURCE_BYTES: usize = 512 * 1024;
 /// Editable files above 2 MB disable Tree-sitter syntax parsing for fast editor opening.
 pub const DISABLE_SYNTAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
-/// Files above 32 MB automatically open in zero-copy mmap read-only virtualized mode.
-/// Files between 512 KB and 32 MB stream directly into the editable editor in 256 KB chunks.
-pub const LARGE_FILE_READ_ONLY_BYTES: usize = 32 * 1024 * 1024;
+/// Text files above 256 MiB open in the read-only mmap viewer.
+pub const LARGE_FILE_READ_ONLY_BYTES: usize = 256 * 1024 * 1024;
+// Read ahead by at most 2 MiB of input while the UI appends a batch of chunks.
+const STREAM_QUEUE_DEPTH: usize = 8;
 const SPARSE_STRIDE: usize = 64;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -188,6 +192,8 @@ pub enum StreamEvent {
     },
     Chunk {
         text: String,
+        /// May change from UTF-8 to GB18030 after an all-ASCII prefix.
+        encoding: Encoding,
         received_bytes: u64,
         lossy: bool,
         done: bool,
@@ -258,9 +264,19 @@ pub fn spawn_file_stream(
     path: PathBuf,
     progress: Arc<LoadProgress>,
 ) -> mpsc::Receiver<StreamEvent> {
-    let (tx, rx) = mpsc::sync_channel(1);
+    spawn_file_stream_with_limit(path, progress, LARGE_FILE_READ_ONLY_BYTES)
+}
+
+/// Further cap the editable text size for this open. Zero forces read-only mmap,
+/// even for empty text files. Container inspection and extraction take precedence.
+pub fn spawn_file_stream_with_limit(
+    path: PathBuf,
+    progress: Arc<LoadProgress>,
+    editable_limit: usize,
+) -> mpsc::Receiver<StreamEvent> {
+    let (tx, rx) = mpsc::sync_channel(STREAM_QUEUE_DEPTH);
     std::thread::spawn(move || {
-        let result = stream_file(&path, &progress, &tx);
+        let result = stream_file(&path, &progress, &tx, editable_limit);
         let event = match result {
             _ if progress.is_cancelled() => StreamEvent::Cancelled,
             Ok(None) => return,
@@ -276,8 +292,9 @@ fn stream_file(
     path: &Path,
     progress: &LoadProgress,
     tx: &mpsc::SyncSender<StreamEvent>,
+    editable_limit: usize,
 ) -> Result<Option<StreamEvent>> {
-    let size = match prepare_file(path, Some(progress))? {
+    let size = match prepare_file(path, Some(progress), editable_limit)? {
         Prepared::Text(size) => size,
         Prepared::Extracted(doc) => return Ok(Some(StreamEvent::ExtractedText(doc))),
         Prepared::Unsupported(info) => return Ok(Some(StreamEvent::Unsupported(info))),
@@ -287,7 +304,8 @@ fn stream_file(
     let mut file = File::open(path)?;
     let mut block = vec![0; size.min(STREAM_CHUNK_BYTES)];
     file.read_exact(&mut block)?;
-    let (encoding, skip) = detect_encoding(&block, size == block.len());
+    let (mut encoding, skip) = detect_encoding(&block, size == block.len());
+    let header = block[..block.len().min(16)].to_vec();
     // encoding_rs keeps odd UTF-16 bytes and pending high surrogates across calls.
     let mut decoder = stream_decoder(encoding);
     let mut undecided = encoding == Encoding::Utf8;
@@ -301,6 +319,25 @@ fn stream_file(
             return Ok(Some(StreamEvent::Cancelled));
         }
         let done = received == size;
+        let unchecked = if first {
+            &block[block.len().min(SNIFF_BYTES_LEN)..]
+        } else {
+            &block[..]
+        };
+        if contains_binary_data(unchecked, encoding) {
+            progress.set_phase(LoadPhase::Done);
+            return Ok(Some(StreamEvent::Unsupported(UnsupportedFileInfo {
+                kind: UnsupportedKind::Binary,
+                container: ContainerHint::BinaryBytes,
+                extension: path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                byte_len: size as u64,
+                header_hex: format_header_hex(&header),
+            })));
+        }
         let bytes = if first { &block[skip..] } else { &block[..] };
         // ASCII is identical in both encodings. Keep only an incomplete first
         // character until the next block can distinguish UTF-8 from GB18030.
@@ -320,7 +357,8 @@ fn stream_file(
             } else {
                 undecided = false;
                 if !first {
-                    decoder = stream_decoder(detect_narrow(bytes, done));
+                    encoding = detect_narrow(bytes, done);
+                    decoder = stream_decoder(encoding);
                 }
             }
         }
@@ -348,6 +386,7 @@ fn stream_file(
         } else {
             StreamEvent::Chunk {
                 text,
+                encoding,
                 received_bytes,
                 lossy,
                 done,
@@ -370,6 +409,25 @@ fn stream_file(
     }
 }
 
+// The header has already passed inspect_file. Look for dense runs of non-text
+// bytes anywhere in the block, not signatures that only make sense at offset 0.
+// NUL alone is common in preallocated files, and UTF-16 code units can contain
+// arbitrary control bytes even in ordinary text.
+fn contains_binary_data(bytes: &[u8], encoding: Encoding) -> bool {
+    if matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be) {
+        return false;
+    }
+    bytes.chunks(1024).any(|sample| {
+        // 0xff is invalid in both UTF-8 and GB18030.
+        let suspicious = sample
+            .iter()
+            .filter(|&&b| matches!(b, 1..=8 | 14..=31 | 127 | 0xff))
+            .count();
+        (suspicious >= 4 && suspicious * 100 > sample.len() * 8)
+            || (suspicious >= 2 && sample.contains(&0))
+    })
+}
+
 fn stream_decoder(encoding: Encoding) -> encoding_rs::Decoder {
     match encoding {
         Encoding::Utf8 | Encoding::Utf8Bom => encoding_rs::UTF_8,
@@ -387,7 +445,7 @@ fn decode_block(decoder: &mut encoding_rs::Decoder, bytes: &[u8], done: bool) ->
     (decoded, errors)
 }
 
-/// Memory-mapped read-only viewer for >50 MB text/log files with sparse line indexing.
+/// Memory-mapped read-only viewer for text/log files with sparse line indexing.
 pub struct LargeMmapFile {
     #[cfg(target_os = "windows")]
     mapping: WindowsMmap,
@@ -431,7 +489,8 @@ impl LargeMmapFile {
             p.set_total(slice.len() as u64);
         }
 
-        let (encoding, bom_len) = detect_large_encoding(slice);
+        let (mut encoding, bom_len) = detect_large_encoding(slice);
+        let mut undecided = (encoding == Encoding::Utf8).then_some(0);
 
         let mut pos = bom_len.min(slice.len());
         let mut sparse_offsets = Vec::with_capacity((slice.len() / 4096).clamp(1, 1_048_576));
@@ -445,6 +504,17 @@ impl LargeMmapFile {
         const BLOCK: usize = 1024 * 1024;
         for (index, block) in slice[bom_len..].chunks(BLOCK).enumerate() {
             let base = bom_len + index * BLOCK;
+            // UTF-8 and GB18030 share ASCII line breaks. Refine the encoding
+            // during indexing, retaining a split first character by offset only.
+            if let Some(start) = undecided {
+                let end = base + block.len();
+                let sample = &slice[start..end];
+                let done = end == slice.len();
+                undecided = ascii_prefix(sample, done).map(|len| start + len);
+                if undecided.is_none() {
+                    encoding = detect_narrow(sample, done);
+                }
+            }
             let mut record = |start: usize, next: usize| {
                 let line = strip_trailing_cr(&slice[pos..start], encoding);
                 if line.len() < start - pos {
@@ -582,6 +652,7 @@ impl LargeMmapFile {
                         steps += 1;
                     }
                     let mut out = String::from_utf8_lossy(&slice[..cut]).into_owned();
+                    trim_dangling_joiner(&mut out);
                     out.push_str(" ...");
                     return out;
                 }
@@ -621,6 +692,13 @@ impl LargeMmapFile {
     }
 }
 
+/// Never leave a dangling zero-width joiner right before the truncation ellipsis.
+fn trim_dangling_joiner(text: &mut String) {
+    while text.ends_with('\u{200d}') {
+        text.pop();
+    }
+}
+
 fn report_cancelled(progress: Option<&LoadProgress>, bytes: usize) -> bool {
     progress.is_some_and(|p| {
         p.set_processed(bytes as u64);
@@ -654,8 +732,10 @@ fn ascii_prefix(bytes: &[u8], done: bool) -> Option<usize> {
     if done {
         return None;
     }
+    if bytes.is_ascii() {
+        return Some(bytes.len());
+    }
     match std::str::from_utf8(bytes) {
-        Ok(text) if text.is_ascii() => Some(bytes.len()),
         Err(e) if e.error_len().is_none() && bytes[..e.valid_up_to()].is_ascii() => {
             Some(e.valid_up_to())
         }
@@ -851,7 +931,11 @@ enum Prepared {
     Cancelled,
 }
 
-fn prepare_file(path: &Path, progress: Option<&LoadProgress>) -> Result<Prepared> {
+fn prepare_file(
+    path: &Path,
+    progress: Option<&LoadProgress>,
+    editable_limit: usize,
+) -> Result<Prepared> {
     if let Some(p) = progress {
         if p.is_cancelled() {
             return Ok(Prepared::Cancelled);
@@ -889,7 +973,7 @@ fn prepare_file(path: &Path, progress: Option<&LoadProgress>) -> Result<Prepared
         return Ok(Prepared::Unsupported(info));
     }
     let byte_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
-    if byte_len > LARGE_FILE_READ_ONLY_BYTES {
+    if editable_limit == 0 || byte_len > editable_limit.min(LARGE_FILE_READ_ONLY_BYTES) {
         return match LargeMmapFile::open_with_progress(path, progress)? {
             Some(mmap) => Ok(Prepared::Large(mmap)),
             None => Ok(Prepared::Cancelled),
@@ -905,7 +989,7 @@ fn prepare_file(path: &Path, progress: Option<&LoadProgress>) -> Result<Prepared
 }
 
 pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> Result<LoadedFile> {
-    let byte_len = match prepare_file(path, progress)? {
+    let byte_len = match prepare_file(path, progress, LARGE_FILE_READ_ONLY_BYTES)? {
         Prepared::Text(size) => size,
         Prepared::Extracted(doc) => return Ok(LoadedFile::ExtractedText(doc)),
         Prepared::Unsupported(info) => return Ok(LoadedFile::Unsupported(info)),
@@ -1093,36 +1177,72 @@ pub(crate) fn detect_bomless_utf16(raw: &[u8], partial: bool) -> Option<Encoding
 }
 
 pub fn encode_bytes(text: &str, encoding: Encoding, line_ending: LineEnding) -> Vec<u8> {
-    let with_eol = match line_ending {
-        LineEnding::Lf => text.replace("\r\n", "\n"),
-        LineEnding::CrLf => text.replace("\r\n", "\n").replace('\n', "\r\n"),
-    };
+    let mut bytes = Vec::with_capacity(text.len());
+    write_encoded_chunks(&mut bytes, [text], encoding, line_ending)
+        .expect("writing to a Vec cannot fail");
+    bytes
+}
+
+fn write_encoded_chunks<'a>(
+    out: &mut impl Write,
+    chunks: impl IntoIterator<Item = &'a str>,
+    encoding: Encoding,
+    line_ending: LineEnding,
+) -> io::Result<()> {
+    out.write_all(match encoding {
+        Encoding::Utf8Bom => b"\xef\xbb\xbf",
+        Encoding::Utf16Le => b"\xff\xfe",
+        Encoding::Utf16Be => b"\xfe\xff",
+        Encoding::Utf8 | Encoding::Gb18030 => b"",
+    })?;
+
+    // Coalesce small Rope leaves but also cap a single arbitrarily large &str.
+    // Keep a trailing CR until the next block: only CRLF, not lone CR, is rewritten.
+    const BLOCK: usize = 64 * 1024;
+    let mut buf = String::new();
+    for mut chunk in chunks {
+        while !chunk.is_empty() {
+            let n = chunk.floor_char_boundary(BLOCK - buf.len());
+            buf.push_str(&chunk[..n]);
+            chunk = &chunk[n..];
+            if buf.len() > BLOCK - 4 {
+                let end = buf.len() - usize::from(buf.ends_with('\r'));
+                write_encoded_block(out, &buf[..end], encoding, line_ending)?;
+                buf.drain(..end);
+            }
+        }
+    }
+    write_encoded_block(out, &buf, encoding, line_ending)
+}
+
+fn write_encoded_block(
+    out: &mut impl Write,
+    text: &str,
+    encoding: Encoding,
+    line_ending: LineEnding,
+) -> io::Result<()> {
+    let mut text = Cow::Borrowed(text);
+    if memchr(b'\r', text.as_bytes()).is_some() {
+        text = Cow::Owned(text.replace("\r\n", "\n"));
+    }
+    if line_ending == LineEnding::CrLf && memchr(b'\n', text.as_bytes()).is_some() {
+        text = Cow::Owned(text.replace('\n', "\r\n"));
+    }
     match encoding {
-        Encoding::Utf8 => with_eol.into_bytes(),
-        Encoding::Utf8Bom => {
-            let mut out = Vec::with_capacity(with_eol.len() + 3);
-            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-            out.extend_from_slice(with_eol.as_bytes());
-            out
-        }
-        Encoding::Utf16Le => {
-            let mut out = vec![0xFF, 0xFE];
-            for unit in with_eol.encode_utf16() {
-                out.extend_from_slice(&unit.to_le_bytes());
+        Encoding::Utf8 | Encoding::Utf8Bom => out.write_all(text.as_bytes()),
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let mut bytes = Vec::with_capacity(text.len() * 2);
+            for unit in text.encode_utf16() {
+                let pair = if encoding == Encoding::Utf16Le {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                };
+                bytes.extend_from_slice(&pair);
             }
-            out
+            out.write_all(&bytes)
         }
-        Encoding::Utf16Be => {
-            let mut out = vec![0xFE, 0xFF];
-            for unit in with_eol.encode_utf16() {
-                out.extend_from_slice(&unit.to_be_bytes());
-            }
-            out
-        }
-        Encoding::Gb18030 => {
-            let (cow, _, _) = GB18030.encode(&with_eol);
-            cow.into_owned()
-        }
+        Encoding::Gb18030 => out.write_all(&GB18030.encode(&text).0),
     }
 }
 
@@ -1132,11 +1252,43 @@ pub fn save_file_atomic(
     encoding: Encoding,
     line_ending: LineEnding,
 ) -> Result<()> {
-    let bytes = encode_bytes(text, encoding, line_ending);
-    write_bytes_atomic(path, &bytes, "nib-tmp")
+    save_file_atomic_chunks(path, [text], encoding, line_ending)
+}
+
+/// Atomically save borrowed text chunks (e.g. `Rope::chunks()`) with bounded buffering.
+pub fn save_file_atomic_chunks<'a>(
+    path: &Path,
+    chunks: impl IntoIterator<Item = &'a str>,
+    encoding: Encoding,
+    line_ending: LineEnding,
+) -> Result<()> {
+    save_file_atomic_chunks_checked(path, chunks, encoding, line_ending, None)
+}
+
+/// As above, optionally rechecking the target's (byte length, modification time)
+/// after writing the temporary file and immediately before replacing the target.
+pub fn save_file_atomic_chunks_checked<'a>(
+    path: &Path,
+    chunks: impl IntoIterator<Item = &'a str>,
+    encoding: Encoding,
+    line_ending: LineEnding,
+    expected: Option<(u64, std::time::SystemTime)>,
+) -> Result<()> {
+    write_atomic(path, "nib-tmp", expected, |file| {
+        write_encoded_chunks(file, chunks, encoding, line_ending)
+    })
 }
 
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], tag: &str) -> Result<()> {
+    write_atomic(path, tag, None, |file| file.write_all(bytes))
+}
+
+fn write_atomic(
+    path: &Path,
+    tag: &str,
+    expected: Option<(u64, std::time::SystemTime)>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
             .with_context(|| format!("resolve symlink target {}", path.display()))?,
@@ -1180,9 +1332,19 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], tag: &str) -> Result
     let mut file = tmp_file.context("missing temporary file handle")?;
 
     let write_res = (|| -> Result<()> {
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
+        if let Some(stamp) = expected {
+            let meta = fs::metadata(&target)?;
+            if (meta.len(), meta.modified()?) != stamp {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("file changed before save: {}", target.display()),
+                )
+                .into());
+            }
+        }
         fs::rename(&tmp, &target)?;
         Ok(())
     })();
@@ -1297,14 +1459,17 @@ mod tests {
             if container == Ole2Compound {
                 assert!(detect_bomless_utf16(&header, false).is_none());
             }
-            let mut file = File::create(&path).unwrap();
-            file.write_all(&header).unwrap();
-            let len = LARGE_FILE_READ_ONLY_BYTES as u64 + 1024;
-            file.set_len(len).unwrap();
-            drop(file);
+            let len = header.len() as u64;
+            fs::write(&path, header).unwrap();
             let LoadedFile::Unsupported(info) = load_file(&path).unwrap() else {
                 panic!("{name}")
             };
+            let rx = crate::spawn_file_stream_with_limit(path, LoadProgress::new(0), 0);
+            let Ok(StreamEvent::Unsupported(stream)) = rx.recv() else {
+                panic!("forced mmap must not bypass {name} container detection")
+            };
+            assert_eq!(stream, info);
+            assert!(rx.recv().is_err());
             assert_eq!(info.kind, kind);
             assert_eq!(
                 info.kind.is_wps(),
@@ -1461,10 +1626,12 @@ mod tests {
     fn progress_and_cancellation_for_editable_and_long_unbroken_lines() {
         let dir = TempDir::new("progress");
         let path = dir.path().join("progress.txt");
+        // Cross multiple 1 MiB indexing blocks without sizing fixtures to the production limit.
+        let mmap_len = 2 * 1024 * 1024 + 1024;
         for (len, bom) in [
             (ASYNC_LOAD_THRESHOLD_BYTES, b"".as_slice()),
-            (LARGE_FILE_READ_ONLY_BYTES + 1024, b""),
-            (LARGE_FILE_READ_ONLY_BYTES + 1024, b"\xfe\xff"),
+            (mmap_len, b""),
+            (mmap_len, b"\xfe\xff"),
         ] {
             let mut data = vec![b'x'; len];
             data[..bom.len()].copy_from_slice(bom);
@@ -1480,19 +1647,28 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+            let load = |p: &LoadProgress| {
+                if len == mmap_len {
+                    LargeMmapFile::open_with_progress(&path, Some(p))
+                        .unwrap()
+                        .map_or(LoadedFile::Cancelled, LoadedFile::LargeReadOnly)
+                } else {
+                    load_file_with_progress(&path, Some(p)).unwrap()
+                }
+            };
             let p = LoadProgress::new(0);
             CANCEL_ON_UPDATE.set(true);
-            let result = load_file_with_progress(&path, Some(&p)).unwrap();
+            let result = load(&p);
             CANCEL_ON_UPDATE.set(false);
             assert!(matches!(result, LoadedFile::Cancelled));
             assert!(p.processed() > 0 && p.processed() < p.total());
 
             let p = LoadProgress::new(0);
             UPDATES.with_borrow_mut(Vec::clear);
-            let result = load_file_with_progress(&path, Some(&p)).unwrap();
+            let result = load(&p);
             assert_eq!(
                 matches!(result, LoadedFile::LargeReadOnly(_)),
-                len > LARGE_FILE_READ_ONLY_BYTES
+                len == mmap_len
             );
             assert_eq!(p.phase(), LoadPhase::Done);
             assert_eq!(p.fraction(), 1.0);
@@ -1563,6 +1739,110 @@ mod tests {
             LoadedFile::Editable { lossy, .. } => assert!(lossy),
             _ => panic!("expected editable, got non-editable variant"),
         }
+    }
+
+    #[test]
+    fn chunked_save_matches_all_encodings_across_crlf_and_buffer_boundaries() {
+        let dir = TempDir::new("save_chunks");
+        let path = dir.path().join("chunks.txt");
+        let prefix = "x".repeat(64 * 1024 - 1) + "\r";
+        let large = "中文𠀀\r\n".repeat(23_000);
+        let chunks = [
+            prefix.as_str(),
+            "",
+            "\n\n",
+            &large,
+            "a\r",
+            "b\r\r",
+            "\n末\r",
+        ];
+        let lf = chunks.concat().replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        for encoding in Encoding::ALL {
+            for (eol, expected) in [(LineEnding::Lf, &lf), (LineEnding::CrLf, &crlf)] {
+                crate::save_file_atomic_chunks(&path, chunks, encoding, eol).unwrap();
+                let (text, found, lossy) = decode_bytes_checked(&fs::read(&path).unwrap());
+                assert_eq!(found, encoding);
+                assert!(!lossy);
+                assert_eq!(&text, expected);
+            }
+            let bom: &[u8] = match encoding {
+                Encoding::Utf8Bom => b"\xef\xbb\xbf",
+                Encoding::Utf16Le => b"\xff\xfe",
+                Encoding::Utf16Be => b"\xfe\xff",
+                _ => b"",
+            };
+            crate::save_file_atomic_chunks(&path, [], encoding, LineEnding::Lf).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bom);
+        }
+    }
+
+    #[test]
+    fn checked_save_rechecks_target_after_encoding_and_cleans_up_on_conflict() {
+        use std::io::ErrorKind;
+        let dir = TempDir::new("save_conflict");
+        let path = dir.path().join("doc.txt");
+        let stamp = || {
+            let meta = fs::metadata(&path).unwrap();
+            (meta.len(), meta.modified().unwrap())
+        };
+        for removed in [false, true] {
+            fs::write(&path, "original").unwrap();
+            let expected = stamp();
+            let chunks = std::iter::once_with(|| {
+                if removed {
+                    fs::remove_file(&path).unwrap();
+                } else {
+                    fs::write(&path, "external update").unwrap();
+                }
+                "edited"
+            });
+            let err = crate::save_file_atomic_chunks_checked(
+                &path,
+                chunks,
+                Encoding::Utf8,
+                LineEnding::Lf,
+                Some(expected),
+            )
+            .unwrap_err();
+            let kind = err.downcast_ref::<std::io::Error>().unwrap().kind();
+            if removed {
+                assert_eq!(kind, ErrorKind::NotFound);
+                assert!(!path.exists());
+            } else {
+                assert_eq!(kind, ErrorKind::InvalidData);
+                assert_eq!(fs::read_to_string(&path).unwrap(), "external update");
+            }
+            assert_eq!(
+                fs::read_dir(dir.path()).unwrap().count(),
+                usize::from(!removed)
+            );
+        }
+        fs::write(&path, "original").unwrap();
+        let (len, time) = stamp();
+        let save = |expected| {
+            crate::save_file_atomic_chunks_checked(
+                &path,
+                ["ed", "ited"],
+                Encoding::Utf8,
+                LineEnding::Lf,
+                Some(expected),
+            )
+        };
+        for stale in [
+            (len + 1, time),
+            (len, time + std::time::Duration::from_secs(1)),
+        ] {
+            let err = save(stale).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        }
+        save((len, time)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -1663,6 +1943,7 @@ mod tests {
             for part in 2..=4 {
                 let StreamEvent::Chunk {
                     text,
+                    encoding: chunk_encoding,
                     received_bytes,
                     done,
                     lossy: false,
@@ -1670,6 +1951,7 @@ mod tests {
                 else {
                     panic!()
                 };
+                assert_eq!(chunk_encoding, encoding);
                 assert_eq!(
                     received_bytes as usize,
                     bytes.len().min(part * STREAM_CHUNK_BYTES)
@@ -1688,7 +1970,7 @@ mod tests {
         let dir = TempDir::new("delayed_gb");
         let path = dir.path().join("delayed.txt");
         for prefix in [STREAM_CHUNK_BYTES - 1, STREAM_CHUNK_BYTES * 2] {
-            let expected = "x".repeat(prefix) + "中文𠀀";
+            let expected = "x".repeat(prefix) + "中文𠀀" + &"y".repeat(STREAM_CHUNK_BYTES);
             fs::write(
                 &path,
                 encode_bytes(&expected, Encoding::Gb18030, LineEnding::Lf),
@@ -1703,16 +1985,105 @@ mod tests {
             for event in spawn_file_stream(path.clone(), LoadProgress::new(0)) {
                 match event {
                     StreamEvent::Start {
-                        text, lossy: false, ..
-                    }
-                    | StreamEvent::Chunk {
-                        text, lossy: false, ..
+                        text,
+                        encoding: Encoding::Utf8,
+                        lossy: false,
+                        ..
                     } => actual.push_str(&text),
+                    StreamEvent::Chunk {
+                        text,
+                        encoding,
+                        lossy: false,
+                        ..
+                    } => {
+                        actual.push_str(&text);
+                        let expected_encoding = if actual.len() > prefix {
+                            Encoding::Gb18030
+                        } else {
+                            Encoding::Utf8
+                        };
+                        assert_eq!(encoding, expected_encoding);
+                    }
                     _ => panic!("lossy stream"),
                 }
             }
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn default_editable_limit_is_256_mib() {
+        assert_eq!(LARGE_FILE_READ_ONLY_BYTES, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn streamed_binary_after_text_ends_the_stream_before_decoding_that_block() {
+        use crate::format::{ContainerHint, UnsupportedKind};
+        let dir = TempDir::new("late_binary");
+        let path = dir.path().join("mixed.txt");
+        for payload in [
+            b"\0\x01\x02\xff".repeat(512),
+            vec![0x1f; 4096],
+            b"\0\xff\x80\0".repeat(512),
+        ] {
+            let mut bytes = vec![b'x'; STREAM_CHUNK_BYTES + 12_345];
+            bytes.extend_from_slice(&payload);
+            bytes.resize(3 * STREAM_CHUNK_BYTES, b'y');
+            fs::write(&path, &bytes).unwrap();
+            let progress = LoadProgress::new(0);
+            let rx = spawn_file_stream(path.clone(), progress.clone());
+            assert!(matches!(
+                rx.recv(),
+                Ok(StreamEvent::Start { done: false, .. })
+            ));
+            let Ok(StreamEvent::Unsupported(info)) = rx.recv() else {
+                panic!("binary data was delivered as editable text")
+            };
+            assert_eq!(info.kind, UnsupportedKind::Binary);
+            assert_eq!(info.container, ContainerHint::BinaryBytes);
+            assert_eq!(info.byte_len, bytes.len() as u64);
+            assert_eq!(info.extension, "txt");
+            assert_eq!(info.header_hex, crate::format::format_header_hex(&bytes));
+            assert!(rx.recv().is_err());
+            assert_eq!(progress.phase(), LoadPhase::Done);
+        }
+    }
+
+    #[test]
+    fn streamed_zero_padding_and_wide_text_are_not_binary() {
+        let dir = TempDir::new("stream_padding");
+        let path = dir.path().join("padded.txt");
+        let mut padded = vec![b'x'; STREAM_CHUNK_BYTES + 1024];
+        padded.resize(2 * STREAM_CHUNK_BYTES + 16, 0);
+        padded.extend_from_slice(b"tail");
+        let wide = "丁a".repeat(STREAM_CHUNK_BYTES);
+        for data in [
+            padded,
+            encode_bytes(&wide, Encoding::Utf16Le, LineEnding::Lf),
+            encode_bytes(&wide, Encoding::Utf16Be, LineEnding::Lf),
+        ] {
+            fs::write(&path, data).unwrap();
+            let rx = spawn_file_stream(path.clone(), LoadProgress::new(0));
+            assert!(matches!(
+                rx.into_iter().last(),
+                Some(StreamEvent::Chunk { done: true, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn mmap_detects_gb18030_after_ascii_lines() {
+        let dir = TempDir::new("mmap_delayed_gb");
+        let path = dir.path().join("late.txt");
+        let text = "a".repeat(1024 * 1024 - 2) + "\n中文𠀀";
+        fs::write(
+            &path,
+            encode_bytes(&text, Encoding::Gb18030, LineEnding::Lf),
+        )
+        .unwrap();
+        let mapped = LargeMmapFile::open(&path).unwrap();
+        assert_eq!(mapped.encoding(), Encoding::Gb18030);
+        assert_eq!(mapped.line_text(1), "中文𠀀");
     }
 
     #[test]
@@ -1726,24 +2097,29 @@ mod tests {
             assert!(rx.recv().is_err());
         }
         let path = dir.path().join("limit.txt");
-        let mut file = File::create(&path).unwrap();
-        file.write_all(&vec![b'a'; STREAM_CHUNK_BYTES]).unwrap();
-        file.set_len(LARGE_FILE_READ_ONLY_BYTES as u64).unwrap();
-        let progress = LoadProgress::new(0);
-        let rx = spawn_file_stream(path.clone(), progress.clone());
-        assert!(matches!(
-            rx.recv(),
-            Ok(StreamEvent::Start { done: false, .. })
-        ));
-        progress.cancel();
-        assert!(matches!(
-            rx.into_iter().last(),
-            Some(StreamEvent::Cancelled)
-        ));
-        file.set_len(LARGE_FILE_READ_ONLY_BYTES as u64 + 1).unwrap();
-        drop(file);
-        let rx = spawn_file_stream(path, LoadProgress::new(0));
+        fs::write(&path, b"text").unwrap();
+        for limit in [5, 4, 3, 0] {
+            let rx = spawn_file_stream_with_limit(path.clone(), LoadProgress::new(0), limit);
+            match rx.recv().unwrap() {
+                StreamEvent::Start {
+                    text, done: true, ..
+                } if limit >= 4 => assert_eq!(text, "text"),
+                StreamEvent::LargeReadOnly(file) if limit < 4 => {
+                    assert_eq!(file.line_text(0), "text")
+                }
+                _ => panic!("wrong route at {limit}"),
+            }
+            assert!(rx.recv().is_err());
+        }
+        fs::write(&path, b"").unwrap();
+        let rx = crate::spawn_file_stream_with_limit(path, LoadProgress::new(0), 0);
         assert!(matches!(rx.recv(), Ok(StreamEvent::LargeReadOnly(_))));
+        assert!(rx.recv().is_err());
+
+        let path = dir.path().join("doc.rtf");
+        fs::write(&path, br"{\rtf1 Hello}").unwrap();
+        let rx = crate::spawn_file_stream_with_limit(path, LoadProgress::new(0), 0);
+        assert!(matches!(rx.recv(), Ok(StreamEvent::ExtractedText(_))));
         assert!(rx.recv().is_err());
     }
 
@@ -1775,9 +2151,9 @@ mod tests {
     #[test]
     fn large_mmap_utf16_and_gb18030_and_8192_boundary() {
         let dir = TempDir::new("large_mmap");
-        let pad_len = LARGE_FILE_READ_ONLY_BYTES + 1024;
+        let pad_len = 2 * 1024 * 1024 + 1024;
 
-        // >50 MB UTF-16 LE with '上' (U+4E0A -> 0x0A 0x4E) which must NOT split on 0x0A
+        // UTF-16 LE with '上' (U+4E0A -> 0x0A 0x4E) which must NOT split on 0x0A
         let utf16_le_path = dir.path().join("big_le.txt");
         {
             let mut f = File::create(&utf16_le_path).unwrap();
@@ -1786,15 +2162,13 @@ mod tests {
             f.seek(SeekFrom::Start(pad_len as u64)).unwrap();
             f.write_all(&[0x41, 0x00]).unwrap();
         }
-        let LoadedFile::LargeReadOnly(mmap_le) = load_file(&utf16_le_path).unwrap() else {
-            panic!("expected LargeReadOnly");
-        };
+        let mmap_le = LargeMmapFile::open(&utf16_le_path).unwrap();
         assert_eq!(mmap_le.encoding(), Encoding::Utf16Le);
         assert_eq!(mmap_le.line_ending(), LineEnding::CrLf);
         assert_eq!(mmap_le.line_text(0), "上海");
         assert_eq!(mmap_le.line_text(1), "第二行");
 
-        // >50 MB UTF-16 BE
+        // UTF-16 BE
         let utf16_be_path = dir.path().join("big_be.txt");
         {
             let mut f = File::create(&utf16_be_path).unwrap();
@@ -1809,7 +2183,7 @@ mod tests {
         assert_eq!(mmap_be.line_text(0), "上海");
         assert_eq!(mmap_be.line_text(1), "第二行");
 
-        // >50 MB GB18030
+        // GB18030
         let gb_path = dir.path().join("big_gb.txt");
         {
             let mut f = File::create(&gb_path).unwrap();

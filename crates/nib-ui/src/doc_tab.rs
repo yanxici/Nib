@@ -31,8 +31,6 @@ pub struct TabStreamState {
     pub total_bytes: u64,
     pub active: bool,
     pub partial: bool,
-    pub user_edited_during_stream: bool,
-    pub pending_append: String,
 }
 
 /// Non-standard document stage states encapsulated outside `WorkspaceView`.
@@ -51,6 +49,13 @@ pub enum TabSpecialState {
     },
 }
 
+pub type FileStamp = (u64, std::time::SystemTime);
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = path.metadata().ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
 pub struct DocTab {
     pub id: u64,
     pub path: Option<PathBuf>,
@@ -61,7 +66,16 @@ pub struct DocTab {
     pub encoding: Encoding,
     pub line_ending: LineEnding,
     pub view_mode: ViewMode,
+    /// Mirror for Markdown and small documents only. Large Source documents use
+    /// editor_state.text() directly, including for find, edits and saving.
     pub content: String,
+    rope_only: bool,
+    editor_revision: u64,
+    pub disk_stamp: Option<FileStamp>,
+    pub saving: bool,
+    pub budget_read_only: bool,
+    pub wrap_job: crate::wrap_job::WrapJob,
+    pub find_index: crate::find::FindIndex,
     pub large_file: Option<Arc<LargeMmapFile>>,
     pub special_state: TabSpecialState,
     pub stream: Option<TabStreamState>,
@@ -86,83 +100,31 @@ pub struct DocTab {
 }
 
 impl DocTab {
-    pub fn new_empty(
+    fn blank(
         id: u64,
+        path: Option<PathBuf>,
         title: String,
-        initial_content: String,
-        view_mode: ViewMode,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let editor_state = cx.new(|cx| {
-            let mut st = EditorState::new(window, cx).language("markdown");
-            st.set_value(initial_content.clone(), window, cx);
-            st
+        let title = path.as_ref().map_or(title, |p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
         });
+        // Never build a temporary wrap tree before the editor knows its viewport.
+        let editor_state = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false));
         let soft_wrap_flag = hscroll::new_soft_wrap_flag();
         hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
         let preview_state = cx.new(|cx| {
-            TextViewState::markdown(&initial_content, cx)
+            TextViewState::markdown("", cx)
                 .selectable(true)
                 .hit_testable(true)
         });
-        let blocks = split_blocks(&initial_content);
-        let outline = extract_outline(&initial_content);
-        let stats = compute_stats(&initial_content);
         Self {
             id,
-            path: None,
-            title,
-            dirty: false,
-            decode_lossy: false,
-            fast_mode: false,
-            encoding: Encoding::Utf8,
-            line_ending: LineEnding::Lf,
-            view_mode,
-            content: initial_content,
-            large_file: None,
-            special_state: TabSpecialState::None,
-            stream: None,
-            soft_wrap_flag,
-            editor_state,
-            preview_state,
-            blocks,
-            outline,
-            stats,
-            active_block: None,
-            block_editor: None,
-            live_scroll: ScrollHandle::new(),
-            read_scroll: ScrollHandle::new(),
-            split_scroll: ScrollHandle::new(),
-            large_scroll: UniformListScrollHandle::new(),
-            find_matches: Vec::new(),
-            find_current: 0,
-            revision: 0,
-            derived_revision: 0,
-            blocks_synced_revision: 0,
-            suppressing_editor_sync: false,
-        }
-    }
-
-    pub fn new_loading(
-        id: u64,
-        path: PathBuf,
-        byte_len: u64,
-        progress: Arc<LoadProgress>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
-        let title = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let editor_state = cx.new(|cx| EditorState::new(window, cx));
-        let soft_wrap_flag = hscroll::new_soft_wrap_flag();
-        hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
-        let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
-        Self {
-            id,
-            path: Some(path),
+            disk_stamp: path.as_deref().and_then(file_stamp),
+            path,
             title,
             dirty: false,
             decode_lossy: false,
@@ -171,8 +133,13 @@ impl DocTab {
             line_ending: LineEnding::Lf,
             view_mode: ViewMode::Source,
             content: String::new(),
+            rope_only: false,
+            editor_revision: 0,
+            saving: false,
+            budget_read_only: false,
+            wrap_job: Default::default(),
             large_file: None,
-            special_state: TabSpecialState::Loading { byte_len, progress },
+            special_state: TabSpecialState::None,
             stream: None,
             soft_wrap_flag,
             editor_state,
@@ -186,13 +153,41 @@ impl DocTab {
             read_scroll: ScrollHandle::new(),
             split_scroll: ScrollHandle::new(),
             large_scroll: UniformListScrollHandle::new(),
+            find_index: Default::default(),
             find_matches: Vec::new(),
             find_current: 0,
             revision: 0,
-            derived_revision: 0,
-            blocks_synced_revision: 0,
+            derived_revision: u64::MAX,
+            blocks_synced_revision: u64::MAX,
             suppressing_editor_sync: false,
         }
+    }
+
+    pub fn new_empty(
+        id: u64,
+        title: String,
+        initial_content: String,
+        view_mode: ViewMode,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let mut tab = Self::blank(id, None, title, window, cx);
+        tab.view_mode = view_mode;
+        tab.initialize_text(initial_content, "markdown", window, cx);
+        tab
+    }
+
+    pub fn new_loading(
+        id: u64,
+        path: PathBuf,
+        byte_len: u64,
+        progress: Arc<LoadProgress>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let mut tab = Self::blank(id, Some(path), String::new(), window, cx);
+        tab.special_state = TabSpecialState::Loading { byte_len, progress };
+        tab
     }
 
     pub fn from_loaded(
@@ -203,13 +198,8 @@ impl DocTab {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let title = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        let is_md = is_markdown_path(Some(&path));
         let lang = detect_language(&path);
-
+        let mut tab = Self::blank(id, Some(path), String::new(), window, cx);
         match loaded {
             LoadedFile::Editable {
                 text,
@@ -218,125 +208,21 @@ impl DocTab {
                 byte_len,
                 lossy,
             } => {
-                let fast_mode = byte_len > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
-                let effective_lang = if fast_mode { "plain" } else { lang };
-                let view_mode = if is_md && byte_len <= LARGE_MARKDOWN_SOURCE_BYTES {
-                    default_md_mode
-                } else {
-                    ViewMode::Source
-                };
-                let editor_state = cx.new(|cx| {
-                    let mut st = EditorState::new(window, cx).language(effective_lang);
-                    st.set_value(text.clone(), window, cx);
-                    st
-                });
-                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
-                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
-                let preview_state = cx.new(|cx| {
-                    if is_md && view_mode != ViewMode::Source {
-                        TextViewState::markdown(&text, cx)
-                            .selectable(true)
-                            .hit_testable(true)
-                    } else {
-                        TextViewState::markdown("", cx)
-                            .selectable(true)
-                            .hit_testable(true)
-                    }
-                });
-                let blocks = if is_md && view_mode != ViewMode::Source {
-                    split_blocks(&text)
-                } else {
-                    Vec::new()
-                };
-                let blocks_synced_revision = if is_md && view_mode == ViewMode::Source {
-                    u64::MAX
-                } else {
-                    0
-                };
-                let outline = if is_md && byte_len <= DISABLE_SYNTAX_HIGHLIGHT_BYTES {
-                    extract_outline(&text)
-                } else {
-                    Vec::new()
-                };
-                let stats = compute_stats(&text);
-                Self {
-                    id,
-                    path: Some(path),
-                    title,
-                    dirty: false,
-                    decode_lossy: lossy,
-                    fast_mode,
-                    encoding,
-                    line_ending,
-                    view_mode,
-                    content: text,
-                    large_file: None,
-                    special_state: TabSpecialState::None,
-                    stream: None,
-                    soft_wrap_flag,
-                    editor_state,
-                    preview_state,
-                    blocks,
-                    outline,
-                    stats,
-                    active_block: None,
-                    block_editor: None,
-                    live_scroll: ScrollHandle::new(),
-                    read_scroll: ScrollHandle::new(),
-                    split_scroll: ScrollHandle::new(),
-                    large_scroll: UniformListScrollHandle::new(),
-                    find_matches: Vec::new(),
-                    find_current: 0,
-                    revision: 0,
-                    derived_revision: 0,
-                    blocks_synced_revision,
-                    suppressing_editor_sync: false,
+                tab.encoding = encoding;
+                tab.line_ending = line_ending;
+                tab.decode_lossy = lossy;
+                tab.fast_mode = byte_len > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
+                if tab.is_markdown() && byte_len <= LARGE_MARKDOWN_SOURCE_BYTES {
+                    tab.view_mode = default_md_mode;
                 }
+                tab.initialize_text(text, lang, window, cx);
             }
             LoadedFile::LargeReadOnly(mmap) => {
-                let encoding = mmap.encoding();
-                let line_ending = mmap.line_ending();
-                let total_lines = mmap.line_count();
-                let editor_state = cx.new(|cx| EditorState::new(window, cx));
-                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
-                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
-                let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
-                Self {
-                    id,
-                    path: Some(path),
-                    title,
-                    dirty: false,
-                    decode_lossy: false,
-                    fast_mode: true,
-                    encoding,
-                    line_ending,
-                    view_mode: ViewMode::Source,
-                    content: String::new(),
-                    large_file: Some(Arc::new(mmap)),
-                    special_state: TabSpecialState::None,
-                    stream: None,
-                    soft_wrap_flag,
-                    editor_state,
-                    preview_state,
-                    blocks: Vec::new(),
-                    outline: Vec::new(),
-                    stats: DocStats {
-                        lines: total_lines,
-                        ..Default::default()
-                    },
-                    active_block: None,
-                    block_editor: None,
-                    live_scroll: ScrollHandle::new(),
-                    read_scroll: ScrollHandle::new(),
-                    split_scroll: ScrollHandle::new(),
-                    large_scroll: UniformListScrollHandle::new(),
-                    find_matches: Vec::new(),
-                    find_current: 0,
-                    revision: 0,
-                    derived_revision: 0,
-                    blocks_synced_revision: 0,
-                    suppressing_editor_sync: false,
-                }
+                tab.encoding = mmap.encoding();
+                tab.line_ending = mmap.line_ending();
+                tab.stats.lines = mmap.line_count();
+                tab.large_file = Some(Arc::new(mmap));
+                tab.fast_mode = true;
             }
             LoadedFile::ExtractedText(ExtractedDocument {
                 text,
@@ -345,134 +231,33 @@ impl DocTab {
                 extension,
                 byte_len,
             }) => {
-                let fast_mode = text.len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
-                let editor_state = cx.new(|cx| {
-                    let mut st = EditorState::new(window, cx).language("plain");
-                    st.set_value(text.clone(), window, cx);
-                    st
+                tab.special_state = TabSpecialState::ExtractedText(ExtractedSourceMeta {
+                    kind: source_kind,
+                    container,
+                    extension,
+                    byte_len,
                 });
-                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
-                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
-                let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
-                let stats = compute_stats(&text);
-                Self {
-                    id,
-                    path: Some(path),
-                    title,
-                    dirty: false,
-                    decode_lossy: false,
-                    fast_mode,
-                    encoding: Encoding::Utf8,
-                    line_ending: LineEnding::Lf,
-                    view_mode: ViewMode::Source,
-                    content: text,
-                    large_file: None,
-                    special_state: TabSpecialState::ExtractedText(ExtractedSourceMeta {
-                        kind: source_kind,
-                        container,
-                        extension,
-                        byte_len,
-                    }),
-                    stream: None,
-                    soft_wrap_flag,
-                    editor_state,
-                    preview_state,
-                    blocks: Vec::new(),
-                    outline: Vec::new(),
-                    stats,
-                    active_block: None,
-                    block_editor: None,
-                    live_scroll: ScrollHandle::new(),
-                    read_scroll: ScrollHandle::new(),
-                    split_scroll: ScrollHandle::new(),
-                    large_scroll: UniformListScrollHandle::new(),
-                    find_matches: Vec::new(),
-                    find_current: 0,
-                    revision: 0,
-                    derived_revision: 0,
-                    blocks_synced_revision: 0,
-                    suppressing_editor_sync: false,
-                }
+                tab.initialize_text(text, "plain", window, cx);
             }
-            LoadedFile::Unsupported(info) => {
-                let editor_state = cx.new(|cx| EditorState::new(window, cx));
-                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
-                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
-                let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
-                Self {
-                    id,
-                    path: Some(path),
-                    title,
-                    dirty: false,
-                    decode_lossy: false,
-                    fast_mode: false,
-                    encoding: Encoding::Utf8,
-                    line_ending: LineEnding::Lf,
-                    view_mode: ViewMode::Source,
-                    content: String::new(),
-                    large_file: None,
-                    special_state: TabSpecialState::Unsupported(info),
-                    stream: None,
-                    soft_wrap_flag,
-                    editor_state,
-                    preview_state,
-                    blocks: Vec::new(),
-                    outline: Vec::new(),
-                    stats: DocStats::default(),
-                    active_block: None,
-                    block_editor: None,
-                    live_scroll: ScrollHandle::new(),
-                    read_scroll: ScrollHandle::new(),
-                    split_scroll: ScrollHandle::new(),
-                    large_scroll: UniformListScrollHandle::new(),
-                    find_matches: Vec::new(),
-                    find_current: 0,
-                    revision: 0,
-                    derived_revision: 0,
-                    blocks_synced_revision: 0,
-                    suppressing_editor_sync: false,
-                }
-            }
-            LoadedFile::Cancelled => {
-                let editor_state = cx.new(|cx| EditorState::new(window, cx));
-                let soft_wrap_flag = hscroll::new_soft_wrap_flag();
-                hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
-                let preview_state = cx.new(|cx| TextViewState::markdown("", cx));
-                Self {
-                    id,
-                    path: Some(path),
-                    title,
-                    dirty: false,
-                    decode_lossy: false,
-                    fast_mode: false,
-                    encoding: Encoding::Utf8,
-                    line_ending: LineEnding::Lf,
-                    view_mode: ViewMode::Source,
-                    content: String::new(),
-                    large_file: None,
-                    special_state: TabSpecialState::None,
-                    stream: None,
-                    soft_wrap_flag,
-                    editor_state,
-                    preview_state,
-                    blocks: Vec::new(),
-                    outline: Vec::new(),
-                    stats: DocStats::default(),
-                    active_block: None,
-                    block_editor: None,
-                    live_scroll: ScrollHandle::new(),
-                    read_scroll: ScrollHandle::new(),
-                    split_scroll: ScrollHandle::new(),
-                    large_scroll: UniformListScrollHandle::new(),
-                    find_matches: Vec::new(),
-                    find_current: 0,
-                    revision: 0,
-                    derived_revision: 0,
-                    blocks_synced_revision: 0,
-                    suppressing_editor_sync: false,
-                }
-            }
+            LoadedFile::Unsupported(info) => tab.special_state = TabSpecialState::Unsupported(info),
+            LoadedFile::Cancelled => {}
         }
+        tab
+    }
+
+    fn initialize_text(&mut self, text: String, language: &str, window: &mut Window, cx: &mut App) {
+        self.fast_mode |= text.len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
+        self.rope_only = self.fast_mode && self.view_mode == ViewMode::Source;
+        if !self.rope_only {
+            self.content = text.clone();
+        }
+        self.editor_state.update(cx, |ed, cx| {
+            ed.set_highlighter(if self.fast_mode { "plain" } else { language }, cx);
+            ed.set_folding(!self.fast_mode, window, cx);
+            ed.set_value(text, window, cx);
+            self.editor_revision = ed.document_revision();
+        });
+        self.sync_derived_for_mode(cx);
     }
 
     pub fn is_large_read_only(&self) -> bool {
@@ -506,52 +291,93 @@ impl DocTab {
             _ => self
                 .stream
                 .as_ref()
-                .is_some_and(|s| Arc::ptr_eq(&s.progress, progress)),
+                .is_some_and(|s| s.active && Arc::ptr_eq(&s.progress, progress)),
         }
     }
 
-    /// Appends a streamed chunk to both `content` and the live `EditorState` without
-    /// marking the tab dirty or disturbing the user's scroll position / selection.
+    pub fn rope_only(&self) -> bool {
+        self.rope_only
+    }
+
+    fn invalidate_content(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.find_index = Default::default();
+        self.find_matches.clear();
+        self.find_current = 0;
+        self.active_block = None;
+        self.block_editor = None;
+    }
+
+    pub fn start_stream(&mut self, text: String, total: u64, window: &mut Window, cx: &mut App) {
+        self.special_state = TabSpecialState::None;
+        self.fast_mode = total > DISABLE_SYNTAX_HIGHLIGHT_BYTES as u64;
+        self.view_mode = ViewMode::Source;
+        self.soft_wrap_flag.set(false);
+        self.editor_state
+            .update(cx, |ed, cx| ed.set_soft_wrap(false, window, cx));
+        self.invalidate_content();
+        self.content.clear();
+        let language = self.path.as_deref().map(detect_language).unwrap_or("plain");
+        self.initialize_text(text, language, window, cx);
+    }
+
     pub fn append_stream_text(&mut self, chunk: &str, window: &mut Window, cx: &mut App) {
         if chunk.is_empty() {
             return;
         }
-        self.content.push_str(chunk);
-        self.revision = self.revision.wrapping_add(1);
-        self.suppressing_editor_sync = true;
-        let chunk_owned = chunk.to_owned();
+        // Account for edits queued by GPUI before recording the silent append's revision.
+        self.pull_from_editor(cx);
         self.editor_state.update(cx, |ed, cx| {
-            let scroll = ed.scroll_offset();
-            let sel = ed.selected_range();
-            let end = ed.text().len();
-            ed.set_selected_range(end..end, cx);
-            ed.insert(chunk_owned, window, cx);
-            let new_len = ed.text().len();
-            ed.set_selected_range(sel.start.min(new_len)..sel.end.min(new_len), cx);
-            ed.set_scroll_offset(scroll, cx);
+            ed.append_without_undo(chunk, window, cx);
+            self.editor_revision = ed.document_revision();
+            self.stats.lines = ed.text().lines_len();
+            if !self.fast_mode && ed.text().len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES {
+                self.fast_mode = true;
+                self.rope_only = true;
+                self.content = String::new();
+                ed.set_highlighter("plain", cx);
+                ed.set_folding(false, window, cx);
+            }
         });
-        self.suppressing_editor_sync = false;
-        if self.content.len() <= 4 * 1024 * 1024 {
-            self.stats = compute_stats(&self.content);
-        } else {
-            self.stats.lines = self.content.lines().count();
+        if !self.rope_only {
+            self.content.push_str(chunk);
         }
+        self.invalidate_content();
     }
 
-    /// Replaces the editor value once with the complete streamed content while preserving
-    /// cursor/scroll, leaving a clean native undo stack.
-    pub fn reset_editor_from_content(&mut self, window: &mut Window, cx: &mut App) {
-        let content = self.content.clone();
-        self.suppressing_editor_sync = true;
+    pub fn set_rope_content(&mut self, text: Rope, window: &mut Window, cx: &mut App) {
+        if text.len() <= DISABLE_SYNTAX_HIGHLIGHT_BYTES {
+            self.set_content(text.to_string(), true, window, cx);
+            return;
+        }
+        self.view_mode = ViewMode::Source;
+        self.fast_mode = true;
+        self.rope_only = true;
+        self.content = String::new();
+        self.dirty = true;
+        self.invalidate_content();
+        self.soft_wrap_flag.set(false);
         self.editor_state.update(cx, |ed, cx| {
-            let scroll = ed.scroll_offset();
-            let sel = ed.selected_range();
-            ed.set_value(content, window, cx);
-            let len = ed.text().len();
-            ed.set_selected_range(sel.start.min(len)..sel.end.min(len), cx);
-            ed.set_scroll_offset(scroll, cx);
+            ed.set_plain_rope(text, window, cx);
+            self.editor_revision = ed.document_revision();
         });
-        self.suppressing_editor_sync = false;
+        self.sync_derived_for_mode(cx);
+    }
+
+    /// Only an explicit Markdown operation may request a contiguous mirror of a
+    /// large source document. Retain the historical 32 MiB preview ceiling.
+    pub fn prepare_markdown(&mut self, cx: &App) -> bool {
+        if !self.rope_only {
+            return true;
+        }
+        let text = self.editor_state.read(cx).text();
+        if text.len() > 32 * 1024 * 1024 {
+            return false;
+        }
+        self.content = text.to_string();
+        self.rope_only = false;
+        self.derived_revision = self.revision.wrapping_sub(1);
+        true
     }
 
     pub fn is_read_only_surface(&self) -> bool {
@@ -566,6 +392,7 @@ impl DocTab {
 
     pub fn is_markdown(&self) -> bool {
         !self.is_read_only_surface()
+            && !self.is_streaming()
             && !self.is_extracted_text()
             && is_markdown_path(self.path.as_deref())
     }
@@ -610,26 +437,27 @@ impl DocTab {
     }
 
     /// Returns the UTF-8 byte offset of the start of 1-based line `line_no`.
-    pub fn byte_offset_for_line(&self, line_no: usize) -> usize {
-        if self.is_large_read_only() || line_no <= 1 {
-            return 0;
-        }
-        let mut cur = 1usize;
-        for (idx, b) in self.content.bytes().enumerate() {
-            if b == b'\n' {
-                cur += 1;
-                if cur == line_no {
-                    return idx + 1;
-                }
-            }
-        }
-        self.content.len()
+    pub fn byte_offset_for_line(&self, line_no: usize, cx: &App) -> usize {
+        self.editor_state
+            .read(cx)
+            .text()
+            .line_start_offset(line_no.saturating_sub(1))
     }
 
     /// Recomputes derived metadata (`stats`, `outline`) and, when not in `ViewMode::Source`,
     /// `blocks` + `preview_state` from `self.content`.
     pub fn sync_derived_for_mode(&mut self, cx: &mut App) {
         if self.is_read_only_surface() {
+            return;
+        }
+        if self.rope_only {
+            self.stats = DocStats {
+                lines: self.editor_state.read(cx).text().lines_len(),
+                ..Default::default()
+            };
+            self.outline.clear();
+            self.blocks.clear();
+            self.derived_revision = self.revision;
             return;
         }
         if self.derived_revision != self.revision {
@@ -670,49 +498,63 @@ impl DocTab {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.content == new_content {
+        if !self.rope_only && self.content == new_content {
             return;
         }
-        self.content = new_content.clone();
-        if mark_dirty {
-            self.dirty = true;
-        }
-        self.revision = self.revision.wrapping_add(1);
-        self.find_matches.clear();
-        self.find_current = 0;
-        self.active_block = None;
-        self.block_editor = None;
-        self.suppressing_editor_sync = true;
+        self.dirty |= mark_dirty;
+        self.invalidate_content();
+        self.fast_mode = new_content.len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
+        self.rope_only = self.fast_mode && self.view_mode == ViewMode::Source;
+        self.content = if self.rope_only {
+            String::new()
+        } else {
+            new_content.clone()
+        };
         self.editor_state.update(cx, |ed, cx| {
+            if self.rope_only {
+                ed.set_highlighter("plain", cx);
+                ed.set_folding(false, window, cx);
+            }
             ed.set_value(new_content, window, cx);
+            self.editor_revision = ed.document_revision();
         });
-        self.suppressing_editor_sync = false;
         self.sync_derived_for_mode(cx);
     }
 
-    /// Called when the Source/Split `EditorState` emits `InputEvent::Change`.
-    /// Intentionally defers heavy full-doc `split_blocks` / `extract_outline` / `compute_stats`
-    /// / `preview_state.set_text` work to the debounced / on-demand sync path.
+    /// Track the editor's revision, not just the length: a same-size edit still
+    /// invalidates a search. Large documents never flatten the Rope on a keystroke.
     pub fn pull_from_editor(&mut self, cx: &mut App) -> bool {
         if self.suppressing_editor_sync || self.is_read_only_surface() {
             return false;
         }
-        let text = self.editor_state.read(cx).value().to_string();
-        if text == self.content {
+        let editor = self.editor_state.read(cx);
+        if self.editor_revision == editor.document_revision() {
             return false;
         }
-        self.content = text;
-        self.dirty = true;
-        if let Some(stream) = &mut self.stream
-            && stream.active
-        {
-            stream.user_edited_during_stream = true;
+        self.editor_revision = editor.document_revision();
+        let text = editor.text();
+        self.fast_mode = text.len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(|s| s.active && s.total_bytes > DISABLE_SYNTAX_HIGHLIGHT_BYTES as u64);
+        if self.fast_mode && self.view_mode == ViewMode::Source {
+            self.content = String::new();
+            self.rope_only = true;
+            self.stats = DocStats {
+                lines: text.lines_len(),
+                ..Default::default()
+            };
+        } else {
+            let updated = text.to_string();
+            if !self.rope_only && updated == self.content {
+                return false;
+            }
+            self.content = updated;
+            self.rope_only = false;
         }
-        self.revision = self.revision.wrapping_add(1);
-        self.find_matches.clear();
-        self.find_current = 0;
-        self.active_block = None;
-        self.block_editor = None;
+        self.dirty = true;
+        self.invalidate_content();
         true
     }
 
@@ -871,60 +713,6 @@ impl DocTab {
         let abs = (block_base_offset + m.start)..(block_base_offset + m.end);
         if let Some(updated) = apply_task_toggle(&self.content, abs, event.checked()) {
             self.set_content(updated, true, window, cx);
-        }
-    }
-
-    /// Recomputes literal search matches in `self.content`.
-    pub fn recompute_find(&mut self, query: &str, match_case: bool) {
-        self.find_matches.clear();
-        self.find_current = 0;
-        if query.is_empty() || self.is_read_only_surface() {
-            return;
-        }
-        if match_case {
-            for (idx, _) in self.content.match_indices(query) {
-                self.find_matches.push(idx..idx + query.len());
-                if self.find_matches.len() >= 5000 {
-                    break;
-                }
-            }
-        } else {
-            let needle = query.to_lowercase();
-            if needle.is_empty() {
-                return;
-            }
-            let mut folded = String::with_capacity(self.content.len());
-            let mut orig_boundaries: Vec<Option<usize>> =
-                Vec::with_capacity(self.content.len() + 1);
-            for (orig_byte, ch) in self.content.char_indices() {
-                let mut first = true;
-                for lc in ch.to_lowercase() {
-                    let len_before = folded.len();
-                    folded.push(lc);
-                    let added = folded.len() - len_before;
-                    orig_boundaries.push(if first { Some(orig_byte) } else { None });
-                    for _ in 1..added {
-                        orig_boundaries.push(None);
-                    }
-                    first = false;
-                }
-            }
-            orig_boundaries.push(Some(self.content.len()));
-
-            for (idx, _) in folded.match_indices(&needle) {
-                if let (Some(Some(orig_start)), Some(Some(orig_end))) = (
-                    orig_boundaries.get(idx).copied(),
-                    orig_boundaries.get(idx + needle.len()).copied(),
-                ) && orig_start <= orig_end
-                    && self.content.is_char_boundary(orig_start)
-                    && self.content.is_char_boundary(orig_end)
-                {
-                    self.find_matches.push(orig_start..orig_end);
-                    if self.find_matches.len() >= 5000 {
-                        break;
-                    }
-                }
-            }
         }
     }
 }

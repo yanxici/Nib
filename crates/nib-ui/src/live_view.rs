@@ -151,6 +151,9 @@ pub fn render_editor_stage(
         })
         .when_some(extracted_banner, |d, banner| d.child(banner))
         .when_some(stream_bar, |d, bar| d.child(bar))
+        .when_some(crate::wrap_job::banner(tab, p, lang, cx), |d, bar| {
+            d.child(bar)
+        })
         .child(
             div()
                 .relative()
@@ -543,7 +546,7 @@ fn render_find_bar(
             t(lang, Key::FindMatchesCount),
             &[
                 ("current", &(tab.find_current + 1).to_string()),
-                ("total", &tab.find_matches.len().to_string()),
+                ("total", &tab.find_total().to_string()),
             ],
         )
     };
@@ -1164,7 +1167,7 @@ fn render_source_editor(tab: &DocTab, _p: Palette, editor_font_size: f32) -> Div
         )
 }
 
-/// Zero-copy virtualized viewer for >32 MB files backed by Nib's Windows mmap sparse line index.
+/// Virtualized viewer for oversized or over-budget files backed by Nib's sparse mmap index.
 /// Uses a dual-axis `uniform_list` (unconstrained horizontal sizing) with a viewport-level
 /// scrollbar so vertical wheel scrolling never leaks into horizontal drift.
 fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale, window: &mut Window) -> Div {

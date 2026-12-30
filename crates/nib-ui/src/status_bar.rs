@@ -59,7 +59,9 @@ pub fn render_status_bar(
     });
 
     let left = if let Some(tab) = tab {
-        let (dot_color, status_label) = if tab.is_loading() || tab.is_streaming() {
+        let (dot_color, status_label) = if tab.saving {
+            (p.info, t(lang, Key::SavingDocument))
+        } else if tab.is_loading() || tab.is_streaming() {
             (p.info, t(lang, Key::StatusLoading))
         } else if tab.is_unsupported() {
             (p.warning, t(lang, Key::StatusUnsupported))
@@ -232,7 +234,7 @@ pub fn render_status_bar(
             .text_color(p.muted)
             .whitespace_nowrap()
             .when(is_plain, |d| {
-                d.when(!tab.is_large_read_only(), |d| {
+                d.when(!tab.is_large_read_only() && !tab.rope_only(), |d| {
                     d.child(words)
                         .when(tab.stats.reading_minutes > 0, |d| d.child(read_min))
                 })

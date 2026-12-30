@@ -45,7 +45,9 @@ impl Drop for TempDir {
     }
 }
 
-fn open_workspace(cx: &mut TestAppContext) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
+pub(crate) fn open_workspace(
+    cx: &mut TestAppContext,
+) -> (Entity<WorkspaceView>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
     });
@@ -1249,11 +1251,10 @@ fn review_counterexamples_delete_failure_stale_load_and_exiting_dialog_guards(
             );
             this.tabs.push(loading_tab);
             // Deliver a stale Cancelled result with old_prog: must be ignored!
-            this.finish_async_load(
+            this.apply_stream_events(
                 load_id,
-                load_path.clone(),
-                old_prog,
-                Ok(nib_app_core::LoadedFile::Cancelled),
+                &old_prog,
+                vec![nib_app_core::StreamEvent::Cancelled],
                 window,
                 cx,
             );
@@ -1466,6 +1467,304 @@ fn track_b_large_file_vertical_wheel_scrolls_down_without_horizontal_drift(
             "vertical wheel must never drift horizontally: {offset:?}"
         );
     });
+}
+
+fn start_test_stream(
+    ws: &mut WorkspaceView,
+    path: PathBuf,
+    total: u64,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceView>,
+) -> std::sync::Arc<nib_app_core::LoadProgress> {
+    let progress = nib_app_core::LoadProgress::new(total);
+    ws.new_document(window, cx);
+    let tab = ws.active_tab_mut().unwrap();
+    let id = tab.id;
+    tab.path = Some(path);
+    tab.special_state = TabSpecialState::Loading {
+        byte_len: total,
+        progress: progress.clone(),
+    };
+    let start = nib_app_core::StreamEvent::Start {
+        total_bytes: total,
+        encoding: nib_app_core::Encoding::Utf8,
+        line_ending: nib_app_core::LineEnding::Lf,
+        lossy: false,
+        text: "abc".into(),
+        received_bytes: 3,
+        done: false,
+    };
+    assert!(!ws.apply_stream_events(id, &progress, vec![start], window, cx));
+    progress
+}
+
+fn last_test_chunk() -> nib_app_core::StreamEvent {
+    nib_app_core::StreamEvent::Chunk {
+        encoding: nib_app_core::Encoding::Utf8,
+        text: "中文".into(),
+        received_bytes: 9,
+        lossy: false,
+        done: true,
+    }
+}
+
+#[gpui::test]
+fn editor_local_external_change_is_not_overwritten(cx: &mut TestAppContext) {
+    let dir = TempDir::new("external_edit");
+    let path = dir.path.join("notes.txt");
+    fs::write(&path, "old").unwrap();
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.open_file_path(path.clone(), window, cx);
+            ws.tabs[0].set_content("mine".into(), true, window, cx);
+            fs::write(&path, "changed on disk").unwrap();
+            ws.save_active_document(false, window, cx);
+            assert!(ws.tabs[0].dirty);
+            assert!(ws.toast.as_ref().is_some_and(|t| t.1));
+        })
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), "changed on disk");
+}
+
+#[gpui::test]
+fn editor_stream_edit_keeps_tail_and_selection(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            let progress = start_test_stream(ws, "stream.txt".into(), 9, window, cx);
+            let tab = &mut ws.tabs[0];
+            let id = tab.id;
+            tab.editor_state.update(cx, |ed, cx| {
+                ed.set_selected_range(1..2, cx);
+                ed.replace("B", window, cx);
+                ed.set_selected_range(1..2, cx);
+            });
+            assert!(tab.pull_from_editor(cx));
+            assert!(ws.apply_stream_events(id, &progress, vec![last_test_chunk()], window, cx));
+            let tab = &ws.tabs[0];
+            assert_eq!(tab.content, "aBc中文");
+            assert_eq!(tab.editor_state.read(cx).text().to_string(), tab.content);
+            assert_eq!(tab.editor_state.read(cx).selected_range(), 1..2);
+            assert!(tab.dirty && tab.stream.is_none());
+        })
+    });
+}
+
+#[gpui::test]
+fn editor_stream_partial_does_not_overwrite_original(cx: &mut TestAppContext) {
+    let dir = TempDir::new("partial");
+    let path = dir.path.join("original.txt");
+    fs::write(&path, "abc中文").unwrap();
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            let progress = start_test_stream(ws, path.clone(), 9, window, cx);
+            let id = ws.tabs[0].id;
+            ws.tabs[0].set_content("edit".into(), true, window, cx);
+            ws.save_active_document(false, window, cx);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "abc中文");
+            ws.cancel_stream(id, cx);
+            ws.apply_stream_events(id, &progress, vec![last_test_chunk()], window, cx);
+            assert!(ws.tabs[0].stream.as_ref().is_some_and(|s| s.partial));
+            ws.save_active_document(false, window, cx);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "abc中文");
+            assert!(ws.tabs[0].dirty);
+        })
+    });
+}
+
+#[gpui::test]
+fn editor_budget_reserves_loading_tabs_and_falls_back_to_mmap(cx: &mut TestAppContext) {
+    let dir = TempDir::new("budget");
+    let path = dir.path.join("third.log");
+    fs::write(&path, "text\n".repeat(500_000)).unwrap();
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            let total = 256 * 1024 * 1024;
+            start_test_stream(ws, "first.log".into(), total, window, cx);
+            ws.tabs.push(crate::doc_tab::DocTab::new_loading(
+                500,
+                "second.log".into(),
+                total,
+                nib_app_core::LoadProgress::new(total),
+                window,
+                cx,
+            ));
+            ws.open_file_path(path.clone(), window, cx);
+            assert!(ws.tabs[2].budget_read_only);
+        })
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            assert!(ws.tabs[2].is_large_read_only());
+            ws.force_close_tab(2, window, cx);
+            ws.force_close_tab(1, window, cx);
+            ws.open_file_path(path, window, cx);
+            assert!(!ws.tabs[1].budget_read_only);
+            ws.force_close_tab(1, window, cx);
+        })
+    });
+}
+
+#[gpui::test]
+fn editor_local_rope_save_retains_edits_made_during_write(cx: &mut TestAppContext) {
+    let dir = TempDir::new("snapshot");
+    let path = dir.path.join("large.log");
+    fs::write(&path, "old").unwrap();
+    let (ws, vcx) = open_workspace(cx);
+    let content = "1234567890 中文\n".repeat(130_000);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.open_file_path(path.clone(), window, cx);
+            ws.tabs[0].set_rope_content(Rope::from(content.as_str()), window, cx);
+            assert!(ws.tabs[0].rope_only() && ws.tabs[0].content.is_empty());
+            assert_eq!(ws.tabs[0].stats.lines, 130_001);
+            ws.save_active_document(false, window, cx);
+            assert!(ws.tabs[0].saving);
+            ws.tabs[0].editor_state.update(cx, |ed, cx| {
+                ed.set_selected_range(0..1, cx);
+                ed.replace("A", window, cx);
+            });
+            assert!(!ws.handle_window_should_close(window, cx));
+        })
+    });
+    vcx.run_until_parked();
+    assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            assert!(!ws.tabs[0].saving && ws.tabs[0].dirty);
+            assert!(ws.tabs[0].content.is_empty());
+            ws.save_active_document(false, window, cx);
+        })
+    });
+    vcx.run_until_parked();
+    ws.read_with(vcx, |ws, _| assert!(!ws.tabs[0].dirty));
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("A{}", &content[1..])
+    );
+}
+
+#[gpui::test]
+fn editor_large_stream_round_trip(cx: &mut TestAppContext) {
+    // Set NIB_TEST_FULL_FILE=1 to exercise the exact 256 MiB boundary locally.
+    let full = std::env::var_os("NIB_TEST_FULL_FILE").is_some();
+    let mib = if full { 256 } else { 3 };
+    let dir = TempDir::new("stream_round_trip");
+    let path = dir.path.join("large.log");
+    let line = format!("{}中文\t\n", "a".repeat(56));
+    assert_eq!(line.len(), 64);
+    let block = line.repeat(16_384);
+    {
+        use std::io::Write;
+        let mut output = fs::File::create(&path).unwrap();
+        for _ in 0..mib {
+            output.write_all(block.as_bytes()).unwrap();
+        }
+    }
+    let (ws, vcx) = open_workspace(cx);
+    let start = std::time::Instant::now();
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.settings.word_wrap = false;
+            assert!(ws.open_file_path(path.clone(), window, cx));
+        })
+    });
+    let mut first = None;
+    for _ in 0..(mib * 6 + 20) {
+        vcx.run_until_parked();
+        let done = ws.read_with(vcx, |ws, _| {
+            let tab = &ws.tabs[0];
+            if !tab.is_loading() {
+                first.get_or_insert(start.elapsed());
+            }
+            !tab.is_loading() && !tab.is_streaming()
+        });
+        if done {
+            break;
+        }
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(5));
+    }
+    let loaded = start.elapsed();
+    draw(vcx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            let tab = &ws.tabs[0];
+            assert!(tab.stream.is_none() && tab.rope_only() && !tab.dirty);
+            assert_eq!(tab.editor_state.read(cx).text().len(), mib * block.len());
+            assert!(tab.content.is_empty());
+            assert_eq!(tab.stats.lines, mib * 16_384 + 1);
+            tab.editor_state.update(cx, |ed, cx| {
+                let end = ed.text().len();
+                ed.set_selected_range(end - 8..end - 2, cx);
+                ed.replace("结尾", window, cx);
+            });
+            ws.save_active_document(false, window, cx);
+        })
+    });
+    vcx.run_until_parked();
+    let saved = start.elapsed();
+    ws.read_with(vcx, |ws, _| {
+        assert!(!ws.tabs[0].dirty && !ws.tabs[0].saving)
+    });
+    use std::io::Read;
+    let mut f = fs::File::open(path).unwrap();
+    let mut bytes = vec![0; block.len()];
+    for i in 0..mib {
+        f.read_exact(&mut bytes).unwrap();
+        if i + 1 == mib {
+            assert!(bytes.ends_with("结尾\t\n".as_bytes()));
+            assert_eq!(
+                &bytes[..bytes.len() - 8],
+                &block.as_bytes()[..bytes.len() - 8]
+            );
+        } else {
+            assert!(bytes == block.as_bytes());
+        }
+    }
+    assert_eq!(f.read(&mut bytes).unwrap(), 0);
+    eprintln!(
+        "{mib} MiB: first chunk {first:?}, load {loaded:?}, draw+edit+save {:?}",
+        saved - loaded
+    );
+    #[cfg(windows)]
+    {
+        // Kernel-maintained peaks, read once at exit (no external sampling race).
+        #[repr(C)]
+        #[derive(Default, Clone, Copy)]
+        struct Pmc {
+            cb: u32,
+            page_fault: u32,
+            peak_ws: usize,
+            ws: usize,
+            q_peak_pool: usize,
+            q_pool: usize,
+            q_peak_np: usize,
+            q_np: usize,
+            pagefile: usize,
+            peak_pagefile: usize,
+        }
+        #[link(name = "psapi")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetProcessMemoryInfo(p: *mut std::ffi::c_void, c: *mut Pmc, size: u32) -> i32;
+        }
+        let mut pmc = Pmc {
+            cb: std::mem::size_of::<Pmc>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) } != 0 {
+            eprintln!(
+                "PEAK_MEMORY_MiB ws={:.1} private_commit={:.1}",
+                pmc.peak_ws as f64 / 1048576.0,
+                pmc.peak_pagefile as f64 / 1048576.0
+            );
+        }
+    }
 }
 
 #[gpui::test]

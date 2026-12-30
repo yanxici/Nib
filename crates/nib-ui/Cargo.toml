@@ -16,6 +16,9 @@ gpui-component.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unicode-width.workspace = true
+memchr.workspace = true
+# Match the byte-indexed Rope used by gpui-base, not nib-core's 1.x Rope.
+ropey = "=2.0.0-beta.1"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

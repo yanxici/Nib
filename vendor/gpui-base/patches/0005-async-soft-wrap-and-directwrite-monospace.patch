@@ -1,0 +1,4771 @@
+diff --git a/src/input/base/element.rs b/src/input/base/element.rs
+index f69abfe..5250f90 100644
+--- a/src/input/base/element.rs
++++ b/src/input/base/element.rs
+@@ -314,6 +314,72 @@ fn compose_decoration_collections<'a>(
+ }
+ 
+ impl<M: InputModeKind> InputBaseState<M> {
++    pub(super) fn bump_wrap_layout_version(&mut self) {
++        self.wrap_layout_version = self.wrap_layout_version.wrapping_add(1);
++    }
++
++    pub(super) fn sync_post_edit_wrap_state(&mut self) {
++        if let Some(err) = self.display_map.take_edit_wrap_budget_error() {
++            self.soft_wrap = false;
++            self.wrap_metrics_dirty.set(false);
++            self.bump_wrap_layout_version();
++            self.last_notified_wrap_width.set(None);
++            self.last_wrap_budget_error = Some(err);
++        } else if self.display_map.take_edit_wrap_deferred() {
++            self.wrap_metrics_dirty.set(true);
++            self.bump_wrap_layout_version();
++            self.last_notified_wrap_width.set(None);
++        }
++    }
++
++    /// Exact byte-offset anchor of the top visible display row (preserves continuation rows inside
++    /// an ultra-long wrapped logical line across sidebar toggles, resizes, and font changes).
++    pub(super) fn top_visible_scroll_anchor(&self) -> Option<(usize, f64, f64, bool)> {
++        let line_h = f64::from(f32::from(self.last_layout.as_ref()?.line_height));
++        if line_h <= 0.0 || self.display_map.display_row_count() == 0 {
++            return None;
++        }
++        let scroll_y = self
++            .deferred_scroll_y_f64
++            .unwrap_or_else(|| self.effective_scroll_y_f64());
++        let top_px = (-scroll_y).max(0.0);
++        if top_px <= 0.5 {
++            return Some((0, 0.0, line_h, true));
++        }
++        let display_row = ((top_px / line_h).floor() as usize)
++            .min(self.display_map.display_row_count().saturating_sub(1));
++        let sub_px = top_px - display_row as f64 * line_h;
++        let buf_pos = self
++            .display_map
++            .display_pos_to_buffer_pos(crate::input::DisplayPoint::new(display_row, 0));
++        let line_start = self.text.line_start_offset(buf_pos.line);
++        let byte_offset = line_start
++            .saturating_add(buf_pos.col)
++            .min(self.text.len());
++        Some((byte_offset, sub_px, line_h, false))
++    }
++
++    pub(super) fn apply_scroll_anchor_after_wrap(
++        &mut self,
++        anchor: Option<(usize, f64, f64, bool)>,
++    ) {
++        if let Some((byte_offset, sub_px, line_h, at_top)) = anchor {
++            let new_y = if at_top {
++                0.0
++            } else {
++                let clamped = byte_offset.min(self.text.len());
++                let new_display_row = self.display_map.offset_to_display_row(clamped, false);
++                -((new_display_row as f64) * line_h + sub_px)
++            };
++            self.deferred_scroll_offset = Some(point(px(0.), px(new_y as f32)));
++            self.deferred_scroll_y_f64 = Some(new_y);
++        } else {
++            let mut offset = self.scroll_handle.offset();
++            offset.x = px(0.);
++            self.scroll_handle.set_offset(offset);
++        }
++    }
++
+     /// Give soft wrap the ranges that decorations draw in another weight or style than the
+     /// font, so that a bold run wraps where it is drawn instead of running past the edge.
+     /// Worked out again only when the text or the decorations changed.
+@@ -368,7 +434,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+             }
+         }
+         let rows = self.display_map.wrap_row_count();
+-        self.display_map.set_font_spans(spans.into(), cx);
++        if self.display_map.set_font_spans(spans.into(), cx) {
++            self.bump_wrap_layout_version();
++        }
+         // This frame's height was set from the rows before; an auto-growing field takes the
+         // new count on the next.
+         if self.mode.is_auto_grow() && self.display_map.wrap_row_count() != rows {
+@@ -1743,13 +1811,13 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             .enumerate()
+         {
+             let (spacer_above, spacer_below) = last_layout.spacers(ix);
+-            y += spacer_above;
+-            let mut offset = line_offset;
++            y += spacer_above + line.row_offset * last_layout.line_height;
++            let mut offset = line_offset + line.byte_offset;
+             for (row, shaped) in line.wrapped_lines.iter().enumerate() {
+                 let end = offset + shaped.len;
+                 let start_ix = range.start.max(offset);
+                 let end_ix = range.end.min(end);
+-                let is_last = row + 1 == line.wrapped_lines.len();
++                let is_last = line.suffix_rows == 0 && row + 1 == line.wrapped_lines.len();
+                 // A selected newline has a one-space cell, including empty lines.
+                 // A wrap boundary is not a newline and must not get such a cell.
+                 let newline = is_last && range.start <= end && range.end > end;
+@@ -1772,7 +1840,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 offset = end;
+                 y += last_layout.line_height;
+             }
+-            y += spacer_below;
++            y += line.suffix_rows * last_layout.line_height + spacer_below;
+         }
+         (!corners.is_empty()).then_some(corners)
+     }
+@@ -2442,7 +2510,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                     });
+                 }
+ 
+-                offset_y += line.wrapped_lines.len() * last_layout.line_height + spacer_below;
++                offset_y += line.wrapped_row_count() * last_layout.line_height + spacer_below;
+             }
+ 
+             infos
+@@ -2566,11 +2634,14 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             {
+                 let (spacer_above, spacer_below) = last_layout.spacers(ix);
+                 offset_y += spacer_above;
+-                let rows = line.wrapped_lines.len();
++                let rows = line.wrapped_row_count();
+                 if state.display_map.is_folded_at(buffer_line)
++                    && line.suffix_rows == 0
+                     && let Some(last) = line.wrapped_lines.last()
+                 {
+-                    let end = line.row_x(rows - 1, last_layout.content_width) + last.width;
++                    let end =
++                        line.row_x(line.wrapped_lines.len() - 1, last_layout.content_width)
++                            + last.width;
+                     folded.push((buffer_line, offset_y, rows, end));
+                 }
+                 offset_y += rows * line_height;
+@@ -2961,7 +3032,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 return Default::default();
+             }
+             self.state.update(cx, |state, cx| {
+-                state.display_map.set_inline_metrics(Rc::from([]), cx)
++                if state.display_map.set_inline_metrics(Rc::from([]), cx) {
++                    state.bump_wrap_layout_version();
++                }
+             });
+             let mut exit = self.state.update(cx, |state, _| {
+                 state.token_bounds.clear();
+@@ -3104,7 +3177,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             }
+             let metrics = cache.metrics.clone();
+             state.token_layout_cache = Some(cache);
+-            state.display_map.set_inline_metrics(metrics, cx);
++            if state
++                .display_map
++                .set_inline_metrics(metrics, cx)
++            {
++                state.bump_wrap_layout_version();
++            }
+             if state.mode.is_auto_grow() {
+                 let rows = state.mode.rows();
+                 state.mode.update_auto_grow(&state.display_map);
+@@ -3575,32 +3653,54 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 run_offset += total_len + 1;
+                 continue;
+             }
+-            let line_text: String = slice.into();
++            debug_assert_eq!(line_item.len(), slice.len());
+ 
+-            debug_assert_eq!(line_item.len(), line_text.len());
+-
+-            let mut wrapped_lines: SmallVec<[InputLine; 1]> = SmallVec::with_capacity(1);
+-            let mut line_has_background = false;
+-            // One logical line can wrap into far more rows than the viewport shows. Rows away
+-            // from it keep their length unshaped, so offsets and row positions stay exact. The
+-            // first row is always shaped: continuation rows are indented by its glyphs.
++            // True viewport virtualization for ultra-long wrapped lines: never copy the entire
++            // logical line into a `String` and never materialize hundreds of thousands of
++            // `InputLine::unshaped` entries for offscreen visual rows.
+             let first_display_row = state
+                 .display_map
+                 .buffer_line_to_display_row_range(buffer_line)
+                 .map(|rows| rows.start);
++            const VIRTUALIZE_WRAP_ROWS_THRESHOLD: usize = 256;
++            let total_wrap_rows = line_item.wrapped_lines.len();
++            let (local_start, local_end) = match first_display_row {
++                Some(first) if total_wrap_rows > VIRTUALIZE_WRAP_ROWS_THRESHOLD => {
++                    let s = shaped_display_rows
++                        .start
++                        .saturating_sub(first)
++                        .min(total_wrap_rows);
++                    let e = shaped_display_rows
++                        .end
++                        .saturating_sub(first)
++                        .min(total_wrap_rows);
++                    (s, e.max(s))
++                }
++                _ => (0, total_wrap_rows),
++            };
++            let prefix_byte_offset = line_item
++                .wrapped_lines
++                .get(local_start)
++                .map_or(slice.len(), |r| r.start);
++            let suffix_rows = total_wrap_rows.saturating_sub(local_end);
++            let is_virtualized = local_start > 0 || suffix_rows > 0;
++
++            let mut wrapped_lines: SmallVec<[InputLine; 1]> =
++                SmallVec::with_capacity((local_end - local_start).max(1));
++            let mut line_has_background = false;
+             let mut shape = |range: &Range<usize>, window: &mut Window| {
+                 let line_runs = run_index.runs_for_range(run_offset, range);
+                 let line_runs = if bg_segments.is_empty() {
+                     line_runs
+                 } else {
+                     split_runs_by_bg_segments(
+-                        last_layout.visible_line_byte_offsets[vi] + (range.start),
++                        last_layout.visible_line_byte_offsets[vi] + range.start,
+                         &line_runs,
+                         bg_segments,
+                     )
+                 };
+ 
+-                let sub_line: SharedString = line_text[range.clone()].to_string().into();
++                let sub_line: SharedString = slice.slice(range.clone()).to_string().into();
+                 let line_runs =
+                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
+                 let mut shaped_line = window
+@@ -3613,8 +3713,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+             };
+             let line_start = display_text.line_start_offset(buffer_line);
+ 
+-            for (row, range) in line_item.wrapped_lines.iter().enumerate() {
+-                let near_viewport = row == 0
++            for (row, range) in line_item.wrapped_lines[local_start..local_end]
++                .iter()
++                .enumerate()
++                .map(|(i, r)| (local_start + i, r))
++            {
++                let near_viewport = (!is_virtualized && row == 0)
+                     || first_display_row
+                         .is_none_or(|first| shaped_display_rows.contains(&(first + row)));
+                 if !near_viewport {
+@@ -3623,7 +3727,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 }
+ 
+                 // An inlay at a soft wrap boundary starts the next row.
+-                let is_last = row + 1 == line_item.wrapped_lines.len();
++                let is_last = row + 1 == total_wrap_rows;
+                 let row_end = line_start + range.end + usize::from(is_last);
+                 let from = inlays.partition_point(|inlay| inlay.offset < line_start + range.start);
+                 let to = inlays.partition_point(|inlay| inlay.offset < row_end);
+@@ -3679,38 +3783,67 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                     });
+                     x += width;
+                 }
+-                let row_text: SharedString = line_text[range.clone()].to_string().into();
++                let row_text: SharedString = slice.slice(range.clone()).to_string().into();
+                 wrapped_lines.push(InputLine::inline(row_text, fragments));
+             }
+ 
+-            // Use the first visual line's indentation width for continuation lines.
+-            let wrap_indent = if line_item.indent > 0 && wrapped_lines.len() > 1 {
+-                let indent_byte_len = line_text
+-                    .char_indices()
+-                    .nth(line_item.indent as usize)
+-                    .map(|(ix, _)| ix)
+-                    .unwrap_or(line_text.len());
+-                // The indent ends after its last character, before any hint at the next one.
+-                let last_char = line_text[..indent_byte_len]
+-                    .char_indices()
+-                    .next_back()
+-                    .map_or(0, |(ix, _)| ix);
+-                wrapped_lines[0]
+-                    .x_range_for_chars(last_char..indent_byte_len)
+-                    .1
++            // Compute continuation indent directly from the leading indent slice when row 0 is
++            // offscreen/virtualized so we never shape all of row 0 unnecessarily.
++            let wrap_indent = if line_item.indent > 0 && total_wrap_rows > 1 {
++                if local_start == 0 && !wrapped_lines.is_empty() {
++                    let row0_len = line_item.wrapped_lines[0].len();
++                    let row0_prefix = slice.slice(0..row0_len).to_string();
++                    let indent_byte_len = row0_prefix
++                        .char_indices()
++                        .nth(line_item.indent as usize)
++                        .map(|(ix, _)| ix)
++                        .unwrap_or(row0_prefix.len());
++                    let last_char = row0_prefix[..indent_byte_len]
++                        .char_indices()
++                        .next_back()
++                        .map_or(0, |(ix, _)| ix);
++                    wrapped_lines[0]
++                        .x_range_for_chars(last_char..indent_byte_len)
++                        .1
++                } else {
++                    let max_scan = floor_char_boundary_slice(
++                        slice,
++                        (line_item.indent as usize).saturating_mul(4).min(slice.len()),
++                    );
++                    let prefix = slice.slice(0..max_scan).to_string();
++                    let indent_byte_len = prefix
++                        .char_indices()
++                        .nth(line_item.indent as usize)
++                        .map(|(ix, _)| ix)
++                        .unwrap_or(prefix.len());
++                    let indent_str: SharedString = prefix[..indent_byte_len].to_owned().into();
++                    if indent_str.is_empty() {
++                        px(0.)
++                    } else {
++                        let indent_runs = run_index.runs_for_range(run_offset, &(0..indent_byte_len));
++                        let aligned =
++                            align_runs_to_char_boundaries(&indent_str, &indent_runs).unwrap_or(indent_runs);
++                        let mut shaped_indent = window
++                            .text_system()
++                            .shape_line(indent_str, font_size, &aligned, None);
++                        expand_tabs(&mut shaped_indent, tab_stop);
++                        shaped_indent.width
++                    }
++                }
+             } else {
+                 px(0.)
+             };
+ 
+             let line_layout = LineLayout::new()
+                 .inline_lines(wrapped_lines)
++                .with_virtual_window(local_start, prefix_byte_offset, suffix_rows, slice.len())
+                 .wrap_indent(wrap_indent)
+                 .with_background(line_has_background)
+                 .with_whitespaces(whitespace_indicators.clone());
+             lines.push(line_layout);
+ 
+             // +1 for the `\n`
+-            run_offset += line_text.len() + 1;
++            run_offset += slice.len() + 1;
+         }
+ 
+         lines
+@@ -4280,10 +4413,34 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+         // Text stretched past an end is drawn that far from where it scrolled
+         // to, inside the frame that clips it, and springs back over the next
+         // frames. Scrolling and everything measured from it stay exact.
++        const DEFER_WRAP_MIN_BYTES: usize = 32 * 1024;
++        const DEFER_WRAP_MIN_LINES: usize = 500;
++        let current_scale_bits = window.scale_factor().to_bits();
+         let mut stretch = self.state.update(cx, |state, cx| {
+-            state.display_map.set_font(font, text_size, cx);
++            let defer_metrics = state.defer_wrap_recompute
++                && state.soft_wrap
++                && (state.text.len() > DEFER_WRAP_MIN_BYTES
++                    || state.text.lines_len() > DEFER_WRAP_MIN_LINES);
+             let tab_size = state.mode.tab_size().tab_size;
+-            state.display_map.set_tab_size(tab_size, cx);
++            let scale_changed = state.last_scale_factor_bits.replace(current_scale_bits)
++                != current_scale_bits;
++            if defer_metrics {
++                let font_changed = state.display_map.set_font_deferred(font, text_size);
++                let tab_changed = state.display_map.set_tab_size_deferred(tab_size);
++                let indent_changed = state
++                    .display_map
++                    .set_wrapping_indent_deferred(state.wrapping_indent);
++                if font_changed || tab_changed || indent_changed || scale_changed {
++                    state.bump_wrap_layout_version();
++                    state.wrap_metrics_dirty.set(true);
++                }
++            } else {
++                let font_changed = state.display_map.set_font(font, text_size, cx);
++                let tab_changed = state.display_map.set_tab_size(tab_size, cx);
++                if font_changed || tab_changed || scale_changed {
++                    state.bump_wrap_layout_version();
++                }
++            }
+             state.sync_font_spans(cx);
+             state.display_map.ensure_text_prepared(&state.text, cx);
+             M::sync_inlay_hint_widths(state, window, cx);
+@@ -4335,27 +4492,78 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+         let text_width = bounds.size.width - reserved_width;
+ 
+         let mut bounds = bounds;
+-        let wrap_width = Self::wrap_width(&state, text_width);
++        let degenerate_bounds = text_width <= px(2.);
++        let desired_width = (text_width - RIGHT_MARGIN).max(px(1.));
++        let target_wrap_width = Self::wrap_width(&state, text_width);
++        if !degenerate_bounds {
++            state.desired_wrap_width.set(Some(desired_width));
++        }
+ 
+-        let wrapping_indent = state.wrapping_indent;
+-        let wrap_width_changed = state
+-            .last_layout
+-            .as_ref()
+-            .map(|l| l.wrap_width != wrap_width)
+-            .unwrap_or(true);
++        let defer_wrap = state.defer_wrap_recompute
++            && state.soft_wrap
++            && target_wrap_width.is_some()
++            && (state.text.len() > DEFER_WRAP_MIN_BYTES
++                || state.text.lines_len() > DEFER_WRAP_MIN_LINES);
+ 
+-        let wrapping_indent_changed = state
+-            .last_layout
+-            .as_ref()
+-            .map(|l| l.wrapping_indent != wrapping_indent)
+-            .unwrap_or(true);
++        let wrapping_indent = state.wrapping_indent;
++        let wrap_width = if defer_wrap {
++            let active_wrap = state.display_map.wrap_width();
++            if degenerate_bounds {
++                active_wrap
++            } else {
++                let metrics_dirty = state.wrap_metrics_dirty.get();
++                let layout_ver = state.wrap_layout_version;
++                let pending_notify = target_wrap_width.and_then(|target_w| {
++                    // Always record the latest observed viewport width (even when it returns to
++                    // `active_wrap`) so A -> B -> A -> B never swallows the second transition to B.
++                    let width_changed = state
++                        .last_notified_wrap_width
++                        .get()
++                        .is_none_or(|prev| (f32::from(prev) - f32::from(target_w)).abs() > 0.5);
++                    let ver_changed = state.last_notified_layout_version.get() != layout_ver;
++                    if width_changed || (metrics_dirty && ver_changed) {
++                        state.last_notified_wrap_width.set(Some(target_w));
++                        state.last_notified_layout_version.set(layout_ver);
++                        state
++                            .wrap_width_observer
++                            .clone()
++                            .map(|observer| (observer, target_w))
++                    } else {
++                        None
++                    }
++                });
++                if let Some((observer, target_w)) = pending_notify {
++                    window.defer(cx, move |window, cx| observer(target_w, window, cx));
++                }
++                active_wrap
++            }
++        } else {
++            let wrap_width_changed = state
++                .last_layout
++                .as_ref()
++                .map(|l| l.wrap_width != target_wrap_width)
++                .unwrap_or(true);
+ 
+-        if wrap_width_changed || wrapping_indent_changed {
+-            self.state.update(cx, |state, cx| {
+-                state.display_map.on_layout_changed(wrap_width, cx);
+-                state.display_map.set_wrapping_indent(wrapping_indent, cx);
+-            });
+-        }
++            let wrapping_indent_changed = state
++                .last_layout
++                .as_ref()
++                .map(|l| l.wrapping_indent != wrapping_indent)
++                .unwrap_or(true);
++
++            if wrap_width_changed || wrapping_indent_changed {
++                self.state.update(cx, |state, cx| {
++                    let anchor = (state.soft_wrap && state.is_multi_line())
++                        .then(|| state.top_visible_scroll_anchor())
++                        .flatten();
++                    state.display_map.on_layout_changed(target_wrap_width, cx);
++                    state.display_map.set_wrapping_indent(wrapping_indent, cx);
++                    if anchor.is_some() {
++                        state.apply_scroll_anchor_after_wrap(anchor);
++                    }
++                });
++            }
++            target_wrap_width
++        };
+ 
+         let line_height = window.line_height();
+         let token_elements = self.measure_tokens(
+@@ -4904,7 +5112,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
+                     window,
+                     cx,
+                 );
+-                line_numbers.push((line_no, line.wrapped_lines.len()));
++                line_numbers.push((line_no, line.wrapped_row_count()));
+             }
+             Some(line_numbers)
+         } else {
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 1211d3f..f24c966 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -442,6 +442,67 @@ impl PrepaintCaretGeometry {
+     }
+ }
+ 
++/// Chunked UI-thread soft-wrap accumulator used when the active font is proportional and cannot
++/// run the off-thread monospace fast path. Builds `SumTree<LineItem>` incrementally in bounded
++/// batches and pauses inside oversized single lines via `LongLineWrapCursor`.
++pub struct SyncWrapJob {
++    pub(super) document_revision: u64,
++    pub(super) layout_version: u64,
++    pub(super) scale_bits: u32,
++    pub(super) wrap_width: Pixels,
++    pub(super) wrapping_indent: WrappingIndent,
++    pub(super) total_lines: usize,
++    pub(super) next_row: usize,
++    pub(super) tree: sum_tree::SumTree<crate::input::display_map::LineItem>,
++    pub(super) batch: Vec<crate::input::display_map::LineItem>,
++    pub(super) active_long_line: Option<crate::input::display_map::LongLineWrapCursor>,
++    pub(super) reservation: Option<crate::input::display_map::WrapBytesGuard>,
++    pub(super) error: Option<crate::input::WrapBuildError>,
++}
++
++impl SyncWrapJob {
++    pub fn total_lines(&self) -> usize {
++        self.total_lines
++    }
++
++    pub fn done_lines(&self) -> usize {
++        self.next_row
++    }
++
++    pub fn is_complete(&self) -> bool {
++        self.error.is_none() && self.active_long_line.is_none() && self.next_row >= self.total_lines
++    }
++
++    pub fn error(&self) -> Option<crate::input::WrapBuildError> {
++        self.error
++    }
++
++    /// Finalize the incrementally built [`crate::input::PrecomputedWrap`] on a background thread.
++    pub fn build_precomputed(
++        mut self,
++        cancel: &std::sync::atomic::AtomicBool,
++    ) -> Option<crate::input::PrecomputedWrap> {
++        if self.error.is_some() {
++            return None;
++        }
++        let tracked_bytes = self
++            .reservation
++            .take()
++            .map_or(0, crate::input::display_map::WrapBytesGuard::into_bytes);
++        crate::input::display_map::TextWrapper::precomputed_from_tree(
++            self.document_revision,
++            self.layout_version,
++            self.scale_bits,
++            self.wrap_width,
++            self.wrapping_indent,
++            self.tree,
++            self.batch,
++            tracked_bytes,
++            cancel,
++        )
++    }
++}
++
+ /// The shared text-editing engine behind [`crate::input::InputState`],
+ /// [`crate::input::TextareaState`] and [`crate::input::EditorState`].
+ ///
+@@ -493,6 +554,15 @@ pub struct InputBaseState<M: InputModeKind> {
+     pub(super) searchable: bool,
+     pub(super) replaceable: bool,
+     pub(super) soft_wrap: bool,
++    pub(super) defer_wrap_recompute: bool,
++    pub(super) desired_wrap_width: Cell<Option<Pixels>>,
++    pub(super) last_notified_wrap_width: Cell<Option<Pixels>>,
++    pub(super) wrap_layout_version: u64,
++    pub(super) last_notified_layout_version: Cell<u64>,
++    pub(super) last_scale_factor_bits: Cell<u32>,
++    pub(super) wrap_metrics_dirty: Cell<bool>,
++    pub(super) last_wrap_budget_error: Option<crate::input::WrapBuildError>,
++    pub(super) wrap_width_observer: Option<Rc<dyn Fn(Pixels, &mut Window, &mut App)>>,
+     pub(super) wrapping_indent: WrappingIndent,
+     /// When false, Tab inserts a literal tab instead of indenting.
+     pub(super) indent_with_tab: bool,
+@@ -1080,6 +1150,15 @@ impl<M: InputModeKind> InputBaseState<M> {
+             searchable: false,
+             replaceable: true,
+             soft_wrap: true,
++            defer_wrap_recompute: false,
++            desired_wrap_width: Cell::new(None),
++            last_notified_wrap_width: Cell::new(None),
++            wrap_layout_version: 0,
++            last_notified_layout_version: Cell::new(0),
++            last_scale_factor_bits: Cell::new(window.scale_factor().to_bits()),
++            wrap_metrics_dirty: Cell::new(false),
++            last_wrap_budget_error: None,
++            wrap_width_observer: None,
+             wrapping_indent: WrappingIndent::default(),
+             indent_with_tab: true,
+             scroll_beyond_last_line: None,
+@@ -1499,6 +1578,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 .adjust_folds_for_edit(&old_text, &range, tail);
+             this.display_map
+                 .on_text_changed_batch(&old_text, &this.text, &edits, cx);
++            this.sync_post_edit_wrap_state();
+ 
+             let input_edit =
+                 super::mode::replacement_input_edit(&old_text, &this.text, &range, tail);
+@@ -4117,6 +4197,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             state
+                 .display_map
+                 .on_text_changed_batch(run_start, &state.text, edits, cx);
++            state.sync_post_edit_wrap_state();
+             *run_count += 1;
+             if *run_count == 1 && state.mode.is_folding() {
+                 *single_run_edits = Some(std::mem::take(edits));
+@@ -5178,9 +5259,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+         let wrap_width_changed = self.input_bounds.size.width != new_bounds.size.width;
+         self.input_bounds = new_bounds;
+ 
+-        // Update display_map wrap_width if changed.
++        // Update display_map wrap_width if changed (skipped when deferred to async rewrap).
+         if let Some(last_layout) = self.last_layout.as_ref() {
+-            if wrap_width_changed {
++            if wrap_width_changed && !(self.defer_wrap_recompute && self.soft_wrap) {
+                 let wrap_width = if !self.soft_wrap {
+                     // None to disable wrapping (will use Pixels::MAX)
+                     None
+@@ -5438,6 +5519,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+         }
+         self.display_map
+             .on_text_changed_batch(&initial_text, &self.text, &ascending_edits, cx);
++        self.sync_post_edit_wrap_state();
+ 
+         if group {
+             self.mode
+@@ -5945,6 +6027,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+             .adjust_folds_for_edit(&old_text, &range, new_text);
+         self.display_map
+             .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
++        self.sync_post_edit_wrap_state();
+ 
+         let edit = if mask_changed {
+             Self::full_input_edit(&old_text, &self.text)
+@@ -6081,6 +6164,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
+             .adjust_folds_for_edit(&old_text, &range, new_text);
+         self.display_map
+             .on_text_changed(&self.text, &range, &Rope::from(new_text), cx);
++        self.sync_post_edit_wrap_state();
+ 
+         self.mode.update_highlighter::<M>(
+             super::mode::HighlighterUpdate {
+@@ -16212,11 +16296,16 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
+     /// Update the soft wrap mode, default is true.
+     pub fn set_soft_wrap(&mut self, wrap: bool, _: &mut Window, cx: &mut Context<Self>) {
+         self.soft_wrap = wrap;
++        self.last_notified_wrap_width.set(None);
+         if wrap {
+             let wrap_width = self
+                 .last_layout
+                 .as_ref()
+-                .and_then(|b| b.wrap_width)
++                .map(|b| {
++                    b.wrap_width
++                        .unwrap_or_else(|| (b.text_width - RIGHT_MARGIN).max(px(1.)))
++                })
++                .or_else(|| self.desired_wrap_width.get())
+                 .unwrap_or(self.input_bounds.size.width);
+ 
+             self.display_map.on_layout_changed(Some(wrap_width), cx);
+@@ -16231,6 +16320,282 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
+         cx.notify();
+     }
+ 
++    /// Whether soft wrap is currently enabled.
++    pub fn is_soft_wrap(&self) -> bool {
++        self.soft_wrap
++    }
++
++    /// Current monotonic document content revision.
++    pub fn document_revision(&self) -> u64 {
++        self.document_revision
++    }
++
++    /// Current monotonic wrap layout version (bumped on font, size, tab, indent, DPI, span, or
++    /// inline metric changes).
++    pub fn wrap_layout_version(&self) -> u64 {
++        self.wrap_layout_version
++    }
++
++    /// Latest known display scale bits (updated during `prepaint`).
++    pub fn last_scale_factor_bits(&self) -> u32 {
++        self.last_scale_factor_bits.get()
++    }
++
++    /// When true, width changes on large soft-wrapped documents do not rewrap synchronously
++    /// during `prepaint`; instead [`Self::set_wrap_width_observer`] is notified so the caller
++    /// can debounce animations/resizes and rewrap asynchronously off the UI thread.
++    pub fn set_defer_wrap_recompute(&mut self, defer: bool) {
++        self.defer_wrap_recompute = defer;
++        self.display_map.set_defer_wrap_recompute(defer);
++        if !defer {
++            self.last_notified_wrap_width.set(None);
++        }
++    }
++
++    /// Drains any wrap trees displaced during large deferred/degraded edits for off-thread drop.
++    pub fn take_pending_dropped_wrap_trees(&mut self) -> Vec<crate::input::DroppedWrapTree> {
++        self.display_map.take_pending_dropped_wrap_trees()
++    }
++
++    /// Returns and clears the wrap-budget error if an edit degraded soft wrap to unwrapped mode.
++    pub fn take_wrap_budget_error(&mut self) -> Option<crate::input::WrapBuildError> {
++        self.last_wrap_budget_error.take()
++    }
++
++    /// Diagnostic/benchmark helper measuring one single line through `TextWrapper`'s real
++    /// platform-shaping `wrap_line_item` path.
++    #[doc(hidden)]
++    pub fn bench_wrap_single_line_measured(
++        &mut self,
++        line: &str,
++        wrap_width: Pixels,
++        cx: &mut Context<Self>,
++    ) -> usize {
++        self.display_map
++            .bench_wrap_single_line_measured(line, wrap_width, cx)
++    }
++
++    /// Register a callback invoked (via `window.defer`) whenever `defer_wrap_recompute` defers
++    /// a wrap width change on a large soft-wrapped document.
++    pub fn set_wrap_width_observer(
++        &mut self,
++        observer: Option<Rc<dyn Fn(Pixels, &mut Window, &mut App)>>,
++    ) {
++        self.wrap_width_observer = observer;
++        self.last_notified_wrap_width.set(None);
++    }
++
++    /// Latest laid-out text wrap width (`text_width - RIGHT_MARGIN`), even while soft wrap is off.
++    pub fn desired_wrap_width(&self) -> Option<Pixels> {
++        self.desired_wrap_width.get().or_else(|| {
++            self.last_layout
++                .as_ref()
++                .map(|b| (b.text_width - RIGHT_MARGIN).max(px(1.)))
++        })
++    }
++
++    /// Wrap width currently active inside `display_map`, or `None` when unwrapped.
++    pub fn active_wrap_width(&self) -> Option<Pixels> {
++        self.display_map.wrap_width()
++    }
++
++    /// `(display_row_count, top_visible_display_row)` for test/diagnostic scroll-anchor assertions.
++    #[doc(hidden)]
++    pub fn display_row_count_and_top(&self) -> (usize, usize) {
++        let count = self.display_map.display_row_count();
++        let line_h = self.line_height_f64_for_test();
++        let scroll_y = self
++            .deferred_scroll_y_f64
++            .unwrap_or_else(|| self.effective_scroll_y_f64());
++        let top = if line_h > 0.0 {
++            ((-scroll_y).max(0.0) / line_h).floor() as usize
++        } else {
++            0
++        };
++        (count, top.min(count.saturating_sub(1)))
++    }
++
++    /// Last laid-out line height in logical pixels (defaults to 20.0 before first layout).
++    #[doc(hidden)]
++    pub fn line_height_f64_for_test(&self) -> f64 {
++        self.last_layout
++            .as_ref()
++            .map(|l| f64::from(f32::from(l.line_height)))
++            .filter(|&h| h > 0.0)
++            .unwrap_or(20.0)
++    }
++
++    /// Prepare a `Send` snapshot for off-main-thread soft wrapping at `wrap_width`.
++    pub fn prepare_async_wrap(
++        &mut self,
++        wrap_width: Pixels,
++        cx: &mut Context<Self>,
++    ) -> crate::input::AsyncWrapSnapshot {
++        self.display_map.ensure_text_prepared(&self.text, cx);
++        self.display_map.prepare_async_wrap(
++            &self.text,
++            self.document_revision,
++            self.wrap_layout_version,
++            self.last_scale_factor_bits.get(),
++            wrap_width,
++            cx,
++        )
++    }
++
++    /// True when font, tab-size, wrapping-indent, or DPI changed while deferred and a background
++    /// rewrap is required even if the viewport pixel width did not change.
++    pub fn wrap_metrics_dirty(&self) -> bool {
++        self.wrap_metrics_dirty.get()
++    }
++
++    /// Time-budgeted UI-thread shaping step for rare fallback rows (emoji, RTL, spans, inlays)
++    /// inside a [`crate::input::PrecomputedWrap`]. Returns `Ok(false)` if the document or layout
++    /// version changed underneath the wrap job.
++    pub fn step_precomputed_fallback(
++        &mut self,
++        built: &mut crate::input::PrecomputedWrap,
++        budget: std::time::Duration,
++        cx: &mut Context<Self>,
++    ) -> Result<bool, crate::input::WrapBuildError> {
++        if built.document_revision() != self.document_revision
++            || built.layout_version() != self.wrap_layout_version
++        {
++            return Ok(false);
++        }
++        let text = self.text.clone();
++        self.display_map
++            .step_precomputed_fallback(&text, built, budget, cx)?;
++        Ok(true)
++    }
++
++    /// Atomically install a finalized [`crate::input::PrecomputedWrap`] in strictly O(1) time
++    /// only if document revision, layout version, and desired width all match. Returns
++    /// `Ok(Some(dropped))` with the displaced tree for off-thread deallocation, or `Err(built)`
++    /// if the result was stale (also for off-thread deallocation).
++    pub fn install_precomputed_wrap(
++        &mut self,
++        built: crate::input::PrecomputedWrap,
++        cx: &mut Context<Self>,
++    ) -> Result<Option<crate::input::DroppedWrapTree>, crate::input::PrecomputedWrap> {
++        let width_matches = self.desired_wrap_width.get().is_none_or(|desired| {
++            (f32::from(desired) - f32::from(built.wrap_width())).abs() <= 0.5
++        });
++        let scale_matches = built.scale_bits() == self.last_scale_factor_bits.get();
++        if built.document_revision() != self.document_revision
++            || built.layout_version() != self.wrap_layout_version
++            || !scale_matches
++            || !built.is_ready()
++            || !width_matches
++        {
++            return Err(built);
++        }
++        let anchor = self.top_visible_scroll_anchor();
++        let target_w = built.wrap_width();
++        self.soft_wrap = true;
++        self.wrap_metrics_dirty.set(false);
++        self.last_notified_wrap_width.set(Some(target_w));
++        self.last_notified_layout_version
++            .set(self.wrap_layout_version);
++        let text = self.text.clone();
++        let dropped = self.display_map.install_precomputed_wrap(&text, built);
++        self.apply_scroll_anchor_after_wrap(anchor);
++        cx.notify();
++        Ok(dropped)
++    }
++
++    /// Turn soft wrap off in O(1) while keeping the top visible byte offset anchored, returning
++    /// the displaced wrap tree for off-thread deallocation.
++    pub fn disable_soft_wrap_preserving_anchor(
++        &mut self,
++        cx: &mut Context<Self>,
++    ) -> Option<crate::input::DroppedWrapTree> {
++        let anchor = self.top_visible_scroll_anchor();
++        self.soft_wrap = false;
++        self.bump_wrap_layout_version();
++        self.wrap_metrics_dirty.set(false);
++        self.last_notified_wrap_width.set(None);
++        self.last_notified_layout_version
++            .set(self.wrap_layout_version);
++        let dropped = self.display_map.disable_wrap_returning_dropped(cx);
++        self.apply_scroll_anchor_after_wrap(anchor);
++        cx.notify();
++        dropped
++    }
++
++    /// Extract the active wrap tree before closing a tab so dropping it never stalls the UI thread.
++    pub fn take_wrap_tree_for_drop(&mut self) -> Option<crate::input::DroppedWrapTree> {
++        self.soft_wrap = false;
++        self.bump_wrap_layout_version();
++        self.display_map.take_wrap_tree_for_drop()
++    }
++
++    /// Begin time-budgeted UI-thread soft wrapping (fallback when the active font is proportional).
++    pub fn begin_sync_wrap_job(
++        &mut self,
++        wrap_width: Pixels,
++        cx: &mut Context<Self>,
++    ) -> Result<SyncWrapJob, crate::input::WrapBuildError> {
++        self.display_map.ensure_text_prepared(&self.text, cx);
++        let total_lines = self.text.lines_len();
++        let base_est = crate::input::estimate_base_wrap_bytes(total_lines).ok_or(
++            crate::input::WrapBuildError::MemoryBudgetExceeded {
++                estimated_bytes: usize::MAX,
++                budget_bytes: crate::input::MAX_WRAP_TREE_BYTES,
++            },
++        )?;
++        let mut reservation = crate::input::display_map::WrapBytesGuard::new();
++        reservation.reserve(base_est)?;
++        Ok(SyncWrapJob {
++            document_revision: self.document_revision,
++            layout_version: self.wrap_layout_version,
++            scale_bits: self.last_scale_factor_bits.get(),
++            wrap_width: wrap_width.max(px(1.)),
++            wrapping_indent: self.wrapping_indent,
++            total_lines,
++            next_row: 0,
++            tree: sum_tree::SumTree::new(&()),
++            batch: Vec::new(),
++            active_long_line: None,
++            reservation: Some(reservation),
++            error: None,
++        })
++    }
++
++    /// Advance a [`SyncWrapJob`] within a strict wall-clock `budget`. Returns `Ok(false)` if the
++    /// document or layout version changed underneath the job.
++    pub fn step_sync_wrap_job(
++        &mut self,
++        job: &mut SyncWrapJob,
++        budget: std::time::Duration,
++        cx: &mut Context<Self>,
++    ) -> Result<bool, crate::input::WrapBuildError> {
++        if job.document_revision != self.document_revision
++            || job.layout_version != self.wrap_layout_version
++        {
++            return Ok(false);
++        }
++        let Some(reservation) = job.reservation.as_mut() else {
++            return Ok(false);
++        };
++        let text = self.text.clone();
++        if let Err(err) = self.display_map.wrap_rows_budgeted_into(
++            &text,
++            &mut job.next_row,
++            job.total_lines,
++            job.wrap_width,
++            budget,
++            &mut job.active_long_line,
++            &mut job.tree,
++            &mut job.batch,
++            reservation,
++            cx,
++        ) {
++            job.error = Some(err);
++            return Err(err);
++        }
++        Ok(true)
++    }
++
+     /// Whether the Tab key inserts a literal tab instead of indenting.
+     ///
+     /// CotEditor exposes this as *Indent with Tab key*; when off, Tab is a plain
+@@ -16262,8 +16627,20 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
+         _: &mut Window,
+         cx: &mut Context<Self>,
+     ) {
+-        self.wrapping_indent = wrapping_indent;
+-        self.display_map.set_wrapping_indent(wrapping_indent, cx);
++        if self.wrapping_indent != wrapping_indent {
++            self.wrapping_indent = wrapping_indent;
++            self.bump_wrap_layout_version();
++        }
++        if self.defer_wrap_recompute
++            && self.soft_wrap
++            && (self.text.len() > 32 * 1024 || self.text.lines_len() > 500)
++        {
++            if self.display_map.set_wrapping_indent_deferred(wrapping_indent) {
++                self.wrap_metrics_dirty.set(true);
++            }
++        } else {
++            self.display_map.set_wrapping_indent(wrapping_indent, cx);
++        }
+         cx.notify();
+     }
+ }
+diff --git a/src/input/editor/display_map/display_map.rs b/src/input/editor/display_map/display_map.rs
+index 43d44f4..a5d1589 100644
+--- a/src/input/editor/display_map/display_map.rs
++++ b/src/input/editor/display_map/display_map.rs
+@@ -158,27 +158,9 @@ impl DisplayMap {
+     /// The fold rows of a buffer line: [start, end)
+     /// Returns None if the buffer line is completely hidden
+     fn fold_row_range(&self, line: usize) -> Option<Range<usize>> {
+-        // Buffer line → Wrap row range
+         let wrap_row_range = self.wrap_map.buffer_line_to_wrap_row_range(line);
+-
+-        // Find first and last visible display rows in this range
+-        let mut first_display_row = None;
+-        let mut last_display_row = None;
+-
+-        for wrap_row in wrap_row_range {
+-            if let Some(display_row) = self.fold_map.wrap_row_to_display_row(wrap_row) {
+-                if first_display_row.is_none() {
+-                    first_display_row = Some(display_row);
+-                }
+-                last_display_row = Some(display_row);
+-            }
+-        }
+-
+-        if let (Some(start), Some(end)) = (first_display_row, last_display_row) {
+-            Some(start..end + 1)
+-        } else {
+-            None // Completely folded
+-        }
++        self.fold_map
++            .wrap_row_range_to_display_row_range(wrap_row_range)
+     }
+ 
+     /// Check if a buffer line is completely hidden
+@@ -536,34 +518,97 @@ impl DisplayMap {
+         &mut self,
+         metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>,
+         cx: &mut App,
+-    ) {
+-        self.wrap_map.set_inline_metrics(metrics, cx);
+-        self.rebuild_fold_projection();
++    ) -> bool {
++        let changed = self.wrap_map.set_inline_metrics(metrics, cx);
++        if changed {
++            self.rebuild_fold_projection();
++        }
++        changed
+     }
+ 
+     /// Set the ranges drawn in another weight or style than the font, sorted and disjoint,
+     /// so soft wrap measures them as drawn.
+-    pub(crate) fn set_font_spans(&mut self, spans: std::rc::Rc<[FontSpan]>, cx: &mut App) {
+-        self.wrap_map.set_font_spans(spans, cx);
+-        self.rebuild_fold_projection();
++    pub(crate) fn set_font_spans(&mut self, spans: std::rc::Rc<[FontSpan]>, cx: &mut App) -> bool {
++        let changed = self.wrap_map.set_font_spans(spans, cx);
++        if changed {
++            self.rebuild_fold_projection();
++        }
++        changed
+     }
+ 
+     pub fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
+-        self.wrap_map.on_layout_changed(wrap_width, cx);
++        let _ = self.wrap_map.on_layout_changed(wrap_width, cx);
+         self.rebuild_fold_projection();
+     }
+ 
+-    /// Set the wrapping indent for continuation lines.
+-    pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
+-        self.wrap_map.set_wrapping_indent(wrapping_indent, cx);
++    pub(crate) fn disable_wrap_returning_dropped(
++        &mut self,
++        cx: &mut App,
++    ) -> Option<super::text_wrapper::DroppedWrapTree> {
++        let dropped = self.wrap_map.on_layout_changed(None, cx);
++        self.rebuild_fold_projection();
++        dropped
++    }
++
++    pub(crate) fn take_wrap_tree_for_drop(
++        &mut self,
++    ) -> Option<super::text_wrapper::DroppedWrapTree> {
++        let dropped = self.wrap_map.take_wrap_tree_for_drop();
+         self.rebuild_fold_projection();
++        dropped
++    }
++
++    pub(crate) fn set_defer_wrap_recompute(&mut self, defer: bool) {
++        self.wrap_map.set_defer_wrap_recompute(defer);
++    }
++
++    pub(crate) fn take_pending_dropped_wrap_trees(
++        &mut self,
++    ) -> Vec<super::text_wrapper::DroppedWrapTree> {
++        self.wrap_map.take_pending_dropped_wrap_trees()
++    }
++
++    pub(crate) fn take_edit_wrap_deferred(&mut self) -> bool {
++        self.wrap_map.take_edit_wrap_deferred()
++    }
++
++    pub(crate) fn take_edit_wrap_budget_error(
++        &mut self,
++    ) -> Option<super::text_wrapper::WrapBuildError> {
++        self.wrap_map.take_edit_wrap_budget_error()
++    }
++
++    #[doc(hidden)]
++    pub(crate) fn bench_wrap_single_line_measured(
++        &mut self,
++        line: &str,
++        wrap_width: Pixels,
++        cx: &mut App,
++    ) -> usize {
++        self.wrap_map
++            .bench_wrap_single_line_measured(line, wrap_width, cx)
++    }
++
++    /// Set the wrapping indent for continuation lines.
++    pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) -> bool {
++        let changed = self.wrap_map.set_wrapping_indent(wrapping_indent, cx);
++        if changed {
++            self.rebuild_fold_projection();
++        }
++        changed
++    }
++
++    pub(crate) fn set_wrapping_indent_deferred(&mut self, wrapping_indent: WrappingIndent) -> bool {
++        self.wrap_map.set_wrapping_indent_deferred(wrapping_indent)
+     }
+ 
+     /// Set the number of spaces per tab stop.
+-    pub(crate) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) {
+-        if self.wrap_map.set_tab_size(tab_size, cx) {
++    pub(crate) fn set_tab_size(&mut self, tab_size: usize, cx: &mut App) -> bool {
++        let changed = self.wrap_map.set_tab_size(tab_size, cx);
++        if changed {
+             self.rebuild_fold_projection();
+         }
++        changed
+     }
+ 
+     /// The width text is wrapped at, or `None` when it is not wrapped.
+@@ -577,15 +622,95 @@ impl DisplayMap {
+         self.wrap_map.prepare_wrap_width(wrap_width);
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn prepare_async_wrap(
++        &mut self,
++        text: &Rope,
++        document_revision: u64,
++        layout_version: u64,
++        scale_bits: u32,
++        wrap_width: Pixels,
++        cx: &mut App,
++    ) -> super::text_wrapper::AsyncWrapSnapshot {
++        self.wrap_map.prepare_async_wrap(
++            text,
++            document_revision,
++            layout_version,
++            scale_bits,
++            wrap_width,
++            cx,
++        )
++    }
++
++    pub(crate) fn set_font_deferred(&mut self, font: Font, font_size: Pixels) -> bool {
++        self.wrap_map.set_font_deferred(font, font_size)
++    }
++
++    pub(crate) fn set_tab_size_deferred(&mut self, tab_size: usize) -> bool {
++        self.wrap_map.set_tab_size_deferred(tab_size)
++    }
++
++    pub(crate) fn step_precomputed_fallback(
++        &mut self,
++        text: &Rope,
++        built: &mut super::text_wrapper::PrecomputedWrap,
++        budget: std::time::Duration,
++        cx: &mut App,
++    ) -> Result<(), super::text_wrapper::WrapBuildError> {
++        self.wrap_map
++            .step_precomputed_fallback(text, built, budget, cx)
++    }
++
++    pub(crate) fn install_precomputed_wrap(
++        &mut self,
++        text: &Rope,
++        built: super::text_wrapper::PrecomputedWrap,
++    ) -> Option<super::text_wrapper::DroppedWrapTree> {
++        let dropped = self.wrap_map.install_precomputed_wrap(text, built);
++        self.rebuild_fold_projection();
++        dropped
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn wrap_rows_budgeted_into(
++        &mut self,
++        text: &Rope,
++        next_row: &mut usize,
++        total_lines: usize,
++        wrap_width: Pixels,
++        budget: std::time::Duration,
++        active_long_line: &mut Option<super::text_wrapper::LongLineWrapCursor>,
++        tree: &mut sum_tree::SumTree<LineItem>,
++        batch: &mut Vec<LineItem>,
++        reservation: &mut super::text_wrapper::WrapBytesGuard,
++        cx: &mut App,
++    ) -> Result<(), super::text_wrapper::WrapBuildError> {
++        self.wrap_map.wrap_rows_budgeted_into(
++            text,
++            next_row,
++            total_lines,
++            wrap_width,
++            budget,
++            active_long_line,
++            tree,
++            batch,
++            reservation,
++            cx,
++        )
++    }
++
+     /// The font and size text is measured in.
+     pub(crate) fn font(&self) -> (&Font, Pixels) {
+         self.wrap_map.wrapper().font()
+     }
+ 
+     /// Set font parameters
+-    pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
+-        self.wrap_map.set_font(font, font_size, cx);
+-        self.rebuild_fold_projection();
++    pub fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {
++        let changed = self.wrap_map.set_font(font, font_size, cx);
++        if changed {
++            self.rebuild_fold_projection();
++        }
++        changed
+     }
+ 
+     /// Ensure text is prepared (initializes wrapper if needed)
+diff --git a/src/input/editor/display_map/fold_map.rs b/src/input/editor/display_map/fold_map.rs
+index e01664e..31c640b 100644
+--- a/src/input/editor/display_map/fold_map.rs
++++ b/src/input/editor/display_map/fold_map.rs
+@@ -121,6 +121,83 @@ impl FoldMap {
+         Some(wrap_row - self.hidden_before(index))
+     }
+ 
++    /// Convert a contiguous wrap-row range `[start, end)` to its enclosing visible display-row
++    /// range `[first_display_row, last_display_row + 1)` in O(1) when no folds are active and
++    /// O(log F) when folds exist (avoiding O(wrap_rows) scans on 300k-row wrapped lines).
++    pub(super) fn wrap_row_range_to_display_row_range(
++        &self,
++        wrap_rows: Range<usize>,
++    ) -> Option<Range<usize>> {
++        if self.folded.is_empty() {
++            let end = wrap_rows.end.min(self.cached_wrap_row_count);
++            return (wrap_rows.start < end).then_some(wrap_rows.start..end);
++        }
++        let end = wrap_rows.end.min(self.projected_wrap_row_count);
++        if wrap_rows.start >= end {
++            return None;
++        }
++        // First visible wrap row in [wrap_rows.start, end).
++        let start_idx = self
++            .hidden
++            .partition_point(|run| run.wrap_rows.end <= wrap_rows.start);
++        let first_vis = match self.hidden.get(start_idx) {
++            Some(run) if run.wrap_rows.start <= wrap_rows.start => {
++                if run.wrap_rows.end >= end {
++                    return None;
++                }
++                run.wrap_rows.end
++            }
++            _ => wrap_rows.start,
++        };
++        // Last visible wrap row in [wrap_rows.start, end).
++        let last_candidate = end - 1;
++        let end_idx = self
++            .hidden
++            .partition_point(|run| run.wrap_rows.end <= last_candidate);
++        let last_vis = match self.hidden.get(end_idx) {
++            Some(run) if run.wrap_rows.start <= last_candidate => {
++                if run.wrap_rows.start <= wrap_rows.start {
++                    return None;
++                }
++                run.wrap_rows.start - 1
++            }
++            _ => last_candidate,
++        };
++        if first_vis > last_vis {
++            return None;
++        }
++        let first_dr = self.wrap_row_to_display_row(first_vis)?;
++        let last_dr = self.wrap_row_to_display_row(last_vis)?;
++        Some(first_dr..last_dr + 1)
++    }
++
++    /// Count visible (unfolded) wrap rows in `wrap_rows` in O(1) when unfolded and O(log F + overlaps)
++    /// when folded.
++    pub(super) fn visible_wrap_row_count_in_range(&self, wrap_rows: Range<usize>) -> usize {
++        if self.folded.is_empty() {
++            let end = wrap_rows.end.min(self.cached_wrap_row_count);
++            return end.saturating_sub(wrap_rows.start);
++        }
++        let end = wrap_rows.end.min(self.projected_wrap_row_count);
++        if wrap_rows.start >= end {
++            return 0;
++        }
++        let mut hidden_in_range = 0usize;
++        let mut idx = self
++            .hidden
++            .partition_point(|run| run.wrap_rows.end <= wrap_rows.start);
++        while let Some(run) = self.hidden.get(idx) {
++            if run.wrap_rows.start >= end {
++                break;
++            }
++            let overlap_start = run.wrap_rows.start.max(wrap_rows.start);
++            let overlap_end = run.wrap_rows.end.min(end);
++            hidden_in_range += overlap_end.saturating_sub(overlap_start);
++            idx += 1;
++        }
++        (end - wrap_rows.start).saturating_sub(hidden_in_range)
++    }
++
+     /// Convert display_row to wrap_row
+     pub(super) fn display_row_to_wrap_row(&self, display_row: usize) -> Option<usize> {
+         if self.folded.is_empty() {
+@@ -563,7 +640,52 @@ mod tests {
+                     "{hidden:?}, display row {display_row}"
+                 );
+             }
++            // Exhaustively verify O(log F) range projection & visible count against linear scan.
++            for start in 0..=wrap_row_count + 1 {
++                for end in start..=wrap_row_count + 2 {
++                    let mut lin_first = None;
++                    let mut lin_last = None;
++                    let mut lin_count = 0usize;
++                    for wr in start..end {
++                        if let Some(dr) = fold_map.wrap_row_to_display_row(wr) {
++                            if lin_first.is_none() {
++                                lin_first = Some(dr);
++                            }
++                            lin_last = Some(dr);
++                            lin_count += 1;
++                        }
++                    }
++                    let expected_range = lin_first.zip(lin_last).map(|(s, e)| s..e + 1);
++                    assert_eq!(
++                        fold_map.wrap_row_range_to_display_row_range(start..end),
++                        expected_range,
++                        "folded range mismatch {hidden:?} for {start}..{end}"
++                    );
++                    assert_eq!(
++                        fold_map.visible_wrap_row_count_in_range(start..end),
++                        lin_count,
++                        "folded visible count mismatch {hidden:?} for {start}..{end}"
++                    );
++                }
++            }
+         }
++
++        // Also verify O(1) unfolded fast path across boundary ranges.
++        let mut unfolded = FoldMap::new();
++        unfolded.mark_dirty_with_wrap_count(300_000);
++        assert_eq!(
++            unfolded.wrap_row_range_to_display_row_range(0..300_000),
++            Some(0..300_000)
++        );
++        assert_eq!(
++            unfolded.wrap_row_range_to_display_row_range(299_990..300_010),
++            Some(299_990..300_000)
++        );
++        assert_eq!(
++            unfolded.wrap_row_range_to_display_row_range(300_000..300_005),
++            None
++        );
++        assert_eq!(unfolded.visible_wrap_row_count_in_range(0..300_000), 300_000);
+     }
+ 
+     #[test]
+diff --git a/src/input/editor/display_map/mod.rs b/src/input/editor/display_map/mod.rs
+index e621db7..31ecf87 100644
+--- a/src/input/editor/display_map/mod.rs
++++ b/src/input/editor/display_map/mod.rs
+@@ -21,7 +21,11 @@ mod wrap_map;
+ 
+ // Re-export public API
+ pub use self::display_map::{DisplayMap, WrappingIndent};
+-pub(crate) use self::text_wrapper::{FontSpan, LineLayout};
++pub use self::text_wrapper::{
++    AsyncWrapSnapshot, DroppedWrapTree, MAX_WORKSPACE_WRAP_BYTES, MAX_WRAP_TREE_BYTES,
++    PrecomputedWrap, WrapBuildError, estimate_base_wrap_bytes, workspace_wrap_bytes,
++};
++pub(crate) use self::text_wrapper::{FontSpan, LineItem, LineLayout, LongLineWrapCursor, TextWrapper, WrapBytesGuard};
+ 
+ // Re-export FoldRange and extract_fold_ranges
+ pub use folding::FoldRange;
+diff --git a/src/input/editor/display_map/text_wrapper.rs b/src/input/editor/display_map/text_wrapper.rs
+index 381ac37..0338363 100644
+--- a/src/input/editor/display_map/text_wrapper.rs
++++ b/src/input/editor/display_map/text_wrapper.rs
+@@ -1,8 +1,14 @@
+ use super::inline_line::InputLine;
++mod async_wrap;
+ mod char_widths;
+ mod measurements;
+ mod monospace;
+ mod wrap_width;
++pub use async_wrap::{
++    AsyncWrapSnapshot, DroppedWrapTree, MAX_WORKSPACE_WRAP_BYTES, MAX_WRAP_TREE_BYTES,
++    PrecomputedWrap, WrapBuildError, estimate_base_wrap_bytes, workspace_wrap_bytes,
++};
++pub(crate) use async_wrap::{LongLineWrapCursor, WrapBytesGuard};
+ use char_widths::{CharWidths, LineWidths};
+ use gpui::Half;
+ use measurements::WidthMeasurements;
+@@ -10,6 +16,7 @@ use monospace::{MonospaceWidths, is_printable_ascii};
+ use std::borrow::Cow;
+ use std::ops::Range;
+ use std::rc::Rc;
++use std::sync::Arc;
+ use wrap_width::{MeasuredWrap, WidthRange};
+ 
+ use gpui::{
+@@ -543,7 +550,7 @@ pub(crate) struct TextWrapper {
+     /// Bumped whenever the lines are wrapped again.
+     version: usize,
+     /// Whether the font measures printable ASCII by lookup; `None` until first needed.
+-    monospace: Option<Option<Rc<MonospaceWidths>>>,
++    monospace: Option<Option<Arc<MonospaceWidths>>>,
+     scratch: WrapScratch,
+     char_widths: CharWidths,
+     /// True once an unwrapped prepare/update intentionally leaves `lines` empty
+@@ -552,12 +559,32 @@ pub(crate) struct TextWrapper {
+     /// Cached `(row, byte_len)` of the longest line while in unwrapped identity mode;
+     /// `None` means recompute lazily on `longest_row()`.
+     unwrapped_longest_row: std::cell::Cell<Option<(usize, usize)>>,
++    /// Estimated bytes currently held by `self.lines` and registered in `WORKSPACE_WRAP_BYTES`.
++    tracked_wrap_bytes: usize,
++    /// When true, oversized edits on an already-wrapped document defer rewrapping to the async
++    /// pipeline instead of blocking the UI thread.
++    defer_wrap_recompute: bool,
++    /// Displaced wrap trees waiting for off-thread drop after deferred/degraded edits.
++    pending_dropped_trees: Vec<DroppedWrapTree>,
++    /// Set when a large edit deferred wrapping to the async pipeline.
++    edit_wrap_deferred: bool,
++    /// Set when an edit exceeded wrap-tree memory budgets and degraded cleanly to unwrapped mode.
++    edit_wrap_budget_error: Option<WrapBuildError>,
+     /// Lets tests compare the summed-width path with the shaped one.
+     #[cfg(test)]
+     fast_non_ascii: bool,
+     _initialized: bool,
+ }
+ 
++impl Drop for TextWrapper {
++    fn drop(&mut self) {
++        if self.tracked_wrap_bytes > 0 {
++            async_wrap::release_wrap_bytes(self.tracked_wrap_bytes);
++            self.tracked_wrap_bytes = 0;
++        }
++    }
++}
++
+ #[allow(unused)]
+ impl TextWrapper {
+     pub(crate) fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
+@@ -578,12 +605,128 @@ impl TextWrapper {
+             char_widths: CharWidths::default(),
+             unwrapped_ready: false,
+             unwrapped_longest_row: std::cell::Cell::new(None),
++            tracked_wrap_bytes: 0,
++            defer_wrap_recompute: false,
++            pending_dropped_trees: Vec::new(),
++            edit_wrap_deferred: false,
++            edit_wrap_budget_error: None,
+             #[cfg(test)]
+             fast_non_ascii: true,
+             _initialized: false,
+         }
+     }
+ 
++    pub(crate) fn set_defer_wrap_recompute(&mut self, defer: bool) {
++        self.defer_wrap_recompute = defer;
++    }
++
++    pub(crate) fn take_pending_dropped_wrap_trees(&mut self) -> Vec<DroppedWrapTree> {
++        std::mem::take(&mut self.pending_dropped_trees)
++    }
++
++    pub(crate) fn take_edit_wrap_deferred(&mut self) -> bool {
++        std::mem::take(&mut self.edit_wrap_deferred)
++    }
++
++    pub(crate) fn take_edit_wrap_budget_error(&mut self) -> Option<WrapBuildError> {
++        self.edit_wrap_budget_error.take()
++    }
++
++    fn reconcile_tracked_wrap_bytes(&mut self) -> Result<(), WrapBuildError> {
++        let target = if self.lines.is_empty() {
++            0
++        } else {
++            async_wrap::tree_summary_estimated_bytes(self.lines.summary())
++        };
++        if target > self.tracked_wrap_bytes {
++            let delta = target - self.tracked_wrap_bytes;
++            async_wrap::reserve_wrap_bytes(delta, self.tracked_wrap_bytes)?;
++            self.tracked_wrap_bytes = target;
++        } else if target < self.tracked_wrap_bytes {
++            let delta = self.tracked_wrap_bytes - target;
++            async_wrap::release_wrap_bytes(delta);
++            self.tracked_wrap_bytes = target;
++        }
++        Ok(())
++    }
++
++    /// Gracefully moves an already-wrapped document into O(1) unwrapped identity mode when a
++    /// large edit defers rewrapping (`err.is_none()`) or exceeds memory budgets (`err.is_some()`).
++    fn degrade_or_defer_wrapped_edit(
++        &mut self,
++        changed_text: &Rope,
++        err: Option<WrapBuildError>,
++    ) {
++        let old_tree = std::mem::replace(&mut self.lines, SumTree::new(&()));
++        let old_bytes = std::mem::take(&mut self.tracked_wrap_bytes);
++        if !old_tree.is_empty() || old_bytes > 0 {
++            let dropped = DroppedWrapTree::new(old_tree, old_bytes);
++            if self.defer_wrap_recompute {
++                self.pending_dropped_trees.push(dropped);
++            } else {
++                drop(dropped);
++            }
++        }
++        self.wrap_width = None;
++        self.text = changed_text.clone();
++        self.unwrapped_ready = true;
++        self.unwrapped_longest_row.set(None);
++        self.version = self.version.wrapping_add(1);
++        if let Some(budget_err) = err {
++            self.edit_wrap_budget_error = Some(budget_err);
++            self.edit_wrap_deferred = false;
++        } else {
++            self.edit_wrap_deferred = true;
++        }
++    }
++
++    fn precheck_edit_wrap_budget(&self, new_total_lines: usize) -> Result<(), WrapBuildError> {
++        let est_base = estimate_base_wrap_bytes(new_total_lines).ok_or(
++            WrapBuildError::MemoryBudgetExceeded {
++                estimated_bytes: usize::MAX,
++                budget_bytes: MAX_WRAP_TREE_BYTES,
++            },
++        )?;
++        if est_base > MAX_WRAP_TREE_BYTES {
++            return Err(WrapBuildError::MemoryBudgetExceeded {
++                estimated_bytes: est_base,
++                budget_bytes: MAX_WRAP_TREE_BYTES,
++            });
++        }
++        if est_base > self.tracked_wrap_bytes {
++            let delta = est_base - self.tracked_wrap_bytes;
++            let next_ws = workspace_wrap_bytes().saturating_add(delta);
++            if next_ws > MAX_WORKSPACE_WRAP_BYTES {
++                return Err(WrapBuildError::MemoryBudgetExceeded {
++                    estimated_bytes: next_ws,
++                    budget_bytes: MAX_WORKSPACE_WRAP_BYTES,
++                });
++            }
++        }
++        Ok(())
++    }
++
++    /// Diagnostic/benchmark helper measuring one single line through the exact `wrap_line_item`
++    /// platform-shaping path (`measured_wrap`), returning its wrapped visual row count.
++    #[doc(hidden)]
++    pub(crate) fn bench_wrap_single_line_measured(
++        &mut self,
++        line: &str,
++        wrap_width: Pixels,
++        cx: &mut App,
++    ) -> usize {
++        let prev_width = self.wrap_width;
++        self.wrap_width = Some(wrap_width);
++        let wrapping_indent = self.wrapping_indent;
++        let mut rows = 0usize;
++        self.with_wrap_line(Reuse::Nothing, cx, |_this, wrap_line| {
++            let item = Self::wrap_line_item(Some(wrap_width), wrapping_indent, line, 0, wrap_line);
++            rows = item.lines_len();
++        });
++        self.wrap_width = prev_width;
++        rows
++    }
++
+     /// True when soft wrap is disabled and `lines` is intentionally empty,
+     /// using O(1) identity row mapping backed directly by `text`.
+     #[inline]
+@@ -614,6 +757,10 @@ impl TextWrapper {
+         // Kept, they would outlive it: the first layout of a shorter text replaces only as many
+         // rows as the new text has, and its lines are then read past their end.
+         if !self._initialized {
++            if self.tracked_wrap_bytes > 0 {
++                async_wrap::release_wrap_bytes(self.tracked_wrap_bytes);
++                self.tracked_wrap_bytes = 0;
++            }
+             self.lines = SumTree::new(&());
+             self.unwrapped_ready = false;
+             self.unwrapped_longest_row.set(None);
+@@ -767,6 +914,567 @@ impl TextWrapper {
+         (&self.font, self.font_size)
+     }
+ 
++    /// Build a `Send` snapshot for off-main-thread soft wrapping at `wrap_width`.
++    ///
++    /// Probes font metrics (monospace ASCII table + uniform CJK advances) once per font on the
++    /// UI thread so the background pass needs zero platform shaping calls for normal lines.
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn prepare_async_wrap(
++        &mut self,
++        text: &Rope,
++        document_revision: u64,
++        layout_version: u64,
++        scale_bits: u32,
++        wrap_width: Pixels,
++        cx: &mut App,
++    ) -> AsyncWrapSnapshot {
++        let wrap_width = wrap_width.max(px(1.));
++        let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
++        let font = self.font.clone();
++        let font_size = self.font_size;
++        let tab_stop_px = tab_stop_width(&text_system, &font, font_size, self.tab_size);
++        let layout = |sample: &str| {
++            text_system.layout_line(
++                sample,
++                font_size,
++                &[gpui::TextRun {
++                    len: sample.len(),
++                    font: font.clone(),
++                    color: gpui::black(),
++                    background_color: None,
++                    underline: None,
++                    strikethrough: None,
++                }],
++                None,
++            )
++        };
++        let shaped = |sample: &str| expanded_width(&layout(sample), sample, tab_stop_px);
++        let glyph_starts = |sample: &str| {
++            let laid = layout(sample);
++            let glyphs = laid.runs.iter().flat_map(|run| &run.glyphs);
++            let mut starts: Vec<Pixels> = glyphs.map(|glyph| glyph.position.x).collect();
++            starts.push(laid.width);
++            starts
++        };
++        if self.monospace.is_none() {
++            self.monospace = Some(MonospaceWidths::cached(
++                &font,
++                font_size,
++                glyph_starts,
++                shaped,
++                cx,
++            ));
++        }
++        let monospace = self.monospace.clone().flatten();
++        let ascii_advance = monospace
++            .as_ref()
++            .map(|m| m.ascii_advance())
++            .unwrap_or_else(|| f64::from(f32::from(shaped("0"))).max(1.0));
++        let cjk = async_wrap::cached_cjk_advances(&font, font_size, glyph_starts, cx);
++
++        let mut guarded_ranges: Vec<Range<usize>> =
++            Vec::with_capacity(self.inline_metrics.len() + self.font_spans.len());
++        guarded_ranges.extend(self.inline_metrics.iter().map(|(r, _)| r.clone()));
++        guarded_ranges.extend(self.font_spans.iter().map(|s| s.range.clone()));
++        guarded_ranges.sort_unstable_by_key(|r| (r.start, r.end));
++
++        AsyncWrapSnapshot {
++            total_lines: text.lines_len(),
++            text: text.clone(),
++            document_revision,
++            layout_version,
++            scale_bits,
++            wrap_width,
++            wrapping_indent: self.wrapping_indent,
++            tab_stop: f64::from(f32::from(tab_stop_px)),
++            monospace,
++            ascii_advance,
++            cjk,
++            known_chars: self.char_widths.known_advances(),
++            guarded_ranges,
++        }
++    }
++
++    pub(crate) fn wrapping_indent(&self) -> WrappingIndent {
++        self.wrapping_indent
++    }
++
++    /// Update wrapping indent without running a synchronous full-document rewrap.
++    pub(crate) fn set_wrapping_indent_deferred(&mut self, wrapping_indent: WrappingIndent) -> bool {
++        if wrapping_indent == self.wrapping_indent {
++            return false;
++        }
++        self.wrapping_indent = wrapping_indent;
++        self.width_measurements.borrow_mut().clear();
++        true
++    }
++
++    /// Update font metadata without running a synchronous full-document rewrap. Returns `true`
++    /// when the font changed and the caller must schedule an asynchronous rewrap.
++    pub(crate) fn set_font_deferred(&mut self, font: Font, font_size: Pixels) -> bool {
++        if self.font.eq(&font) && self.font_size == font_size {
++            return false;
++        }
++        self.font = font;
++        self.font_size = font_size;
++        self.monospace = None;
++        self.char_widths.clear();
++        self.width_measurements.borrow_mut().clear();
++        true
++    }
++
++    /// Update tab size without running a synchronous full-document rewrap. Returns `true` when
++    /// the tab size changed and the caller must schedule an asynchronous rewrap.
++    pub(crate) fn set_tab_size_deferred(&mut self, tab_size: usize) -> bool {
++        if tab_size == self.tab_size {
++            return false;
++        }
++        self.tab_size = tab_size;
++        self.char_widths.clear();
++        self.width_measurements.borrow_mut().clear();
++        true
++    }
++
++    /// Time-budgeted UI-thread shaping for rare fallback rows collected in `built.fallback_rows`
++    /// (emoji, RTL, combining marks, font spans, inlays). Oversized single lines (> 8 KiB) run
++    /// through [`LongLineWrapCursor`] without flattening the full line and pause cleanly at
++    /// `budget` so a UI frame is never stalled.
++    pub(crate) fn step_precomputed_fallback(
++        &mut self,
++        text: &Rope,
++        built: &mut PrecomputedWrap,
++        budget: std::time::Duration,
++        cx: &mut App,
++    ) -> Result<(), WrapBuildError> {
++        if built.active_long_line.is_none() && built.fallback_cursor >= built.fallback_rows.len() {
++            return Ok(());
++        }
++        let prev_width = self.wrap_width;
++        let prev_indent = self.wrapping_indent;
++        self.wrap_width = Some(built.wrap_width);
++        self.wrapping_indent = built.wrapping_indent;
++        let wrap_width = built.wrap_width;
++        let wrapping_indent = built.wrapping_indent;
++        let max_row = text.lines_len().saturating_sub(1);
++        let deadline = std::time::Instant::now() + budget;
++        let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
++        let font = self.font.clone();
++        let font_size = self.font_size;
++        let tab_stop_px = tab_stop_width(&text_system, &font, font_size, self.tab_size);
++        let tab_stop_f64 = f64::from(f32::from(tab_stop_px));
++        let monospace_ascii = self
++            .monospace
++            .as_ref()
++            .and_then(|m| m.as_ref().map(|w| w.ascii_advance()));
++        let cjk = {
++            let layout = |sample: &str| {
++                text_system.layout_line(
++                    sample,
++                    font_size,
++                    &[gpui::TextRun {
++                        len: sample.len(),
++                        font: font.clone(),
++                        color: gpui::black(),
++                        background_color: None,
++                        underline: None,
++                        strikethrough: None,
++                    }],
++                    None,
++                )
++            };
++            let glyph_starts = |sample: &str| {
++                let laid = layout(sample);
++                let mut starts: Vec<Pixels> = laid
++                    .runs
++                    .iter()
++                    .flat_map(|run| &run.glyphs)
++                    .map(|g| g.position.x)
++                    .collect();
++                starts.push(laid.width);
++                starts
++            };
++            async_wrap::cached_cjk_advances(&font, font_size, glyph_starts, cx)
++        };
++
++        let mut step_err: Option<WrapBuildError> = None;
++        self.with_wrap_line(Reuse::Measurements, cx, |_this, wrap_line| {
++            let mut measure_grapheme = |g: &str| -> f64 {
++                let laid = text_system.layout_line(
++                    g,
++                    font_size,
++                    &[gpui::TextRun {
++                        len: g.len(),
++                        font: font.clone(),
++                        color: gpui::black(),
++                        background_color: None,
++                        underline: None,
++                        strikethrough: None,
++                    }],
++                    None,
++                );
++                f64::from(f32::from(laid.width)).max(0.0)
++            };
++
++            let mut stepped = 0usize;
++            loop {
++                if let Some(mut cursor) = built.active_long_line.take() {
++                    let row = cursor.row;
++                    if row > max_row {
++                        built.fallback_cursor += 1;
++                        continue;
++                    }
++                    let line_slice = text.slice_line(row);
++                    match cursor.step(
++                        line_slice,
++                        wrap_width,
++                        wrapping_indent,
++                        tab_stop_f64,
++                        monospace_ascii,
++                        cjk,
++                        &mut measure_grapheme,
++                        Some(deadline),
++                        None,
++                    ) {
++                        Ok(Some(item)) => {
++                            let extra = item
++                                .wrapped_lines
++                                .len()
++                                .saturating_sub(1)
++                                .saturating_mul(async_wrap::EXTRA_WRAP_ROW_BYTES);
++                            if let Err(err) = async_wrap::reserve_wrap_bytes(extra, built.tracked_bytes)
++                            {
++                                step_err = Some(err);
++                                break;
++                            }
++                            built.tracked_bytes = built.tracked_bytes.saturating_add(extra);
++                            built.resolved_fallbacks.push((row, item));
++                            built.fallback_cursor += 1;
++                            stepped += 1;
++                        }
++                        Ok(None) => {
++                            built.active_long_line = Some(cursor);
++                            break;
++                        }
++                        Err(err) => {
++                            step_err = Some(err);
++                            break;
++                        }
++                    }
++                    if std::time::Instant::now() >= deadline {
++                        break;
++                    }
++                    continue;
++                }
++
++                if built.fallback_cursor >= built.fallback_rows.len() {
++                    break;
++                }
++                if stepped > 0 && std::time::Instant::now() >= deadline {
++                    break;
++                }
++                let row = built.fallback_rows[built.fallback_cursor];
++                if row > max_row {
++                    built.fallback_cursor += 1;
++                    continue;
++                }
++                let line_slice = text.slice_line(row);
++                if line_slice.len() > async_wrap::MAX_FALLBACK_SHAPE_LINE_BYTES {
++                    let remaining_budget =
++                        MAX_WRAP_TREE_BYTES.saturating_sub(built.tracked_bytes);
++                    built.active_long_line = Some(LongLineWrapCursor::new(
++                        row,
++                        line_slice.len(),
++                        remaining_budget,
++                    ));
++                    continue;
++                }
++                let line_start = text.line_start_offset(row);
++                let line_str: Cow<'_, str> = match line_slice.as_str() {
++                    Some(s) => Cow::Borrowed(s),
++                    None => Cow::Owned(line_slice.to_string()),
++                };
++                let item = Self::wrap_line_item(
++                    Some(wrap_width),
++                    wrapping_indent,
++                    &line_str,
++                    line_start,
++                    wrap_line,
++                );
++                let extra = item
++                    .wrapped_lines
++                    .len()
++                    .saturating_sub(1)
++                    .saturating_mul(async_wrap::EXTRA_WRAP_ROW_BYTES);
++                if let Err(err) = async_wrap::reserve_wrap_bytes(extra, built.tracked_bytes) {
++                    step_err = Some(err);
++                    break;
++                }
++                built.tracked_bytes = built.tracked_bytes.saturating_add(extra);
++                built.resolved_fallbacks.push((row, item));
++                built.fallback_cursor += 1;
++                stepped += 1;
++            }
++        });
++
++        self.wrap_width = prev_width;
++        self.wrapping_indent = prev_indent;
++        match step_err {
++            Some(err) => Err(err),
++            None => Ok(()),
++        }
++    }
++
++    /// Install a finalized `PrecomputedWrap` in strictly O(1) time (pointer swap only) and
++    /// return the displaced tree so the caller can drop it on a background thread.
++    pub(crate) fn install_precomputed_wrap(
++        &mut self,
++        text: &Rope,
++        built: PrecomputedWrap,
++    ) -> Option<DroppedWrapTree> {
++        debug_assert!(
++            built.is_ready(),
++            "PrecomputedWrap must resolve and merge fallbacks off-thread before O(1) install"
++        );
++        let wrap_width = built.wrap_width;
++        let wrapping_indent = built.wrapping_indent;
++        let (new_tree, new_bytes) = built.take_tree_and_bytes();
++        self.text = text.clone();
++        self.wrap_width = Some(wrap_width);
++        self.wrapping_indent = wrapping_indent;
++        let old_tree = std::mem::replace(&mut self.lines, new_tree);
++        let old_bytes = std::mem::replace(&mut self.tracked_wrap_bytes, new_bytes);
++        self.unwrapped_ready = false;
++        self.unwrapped_longest_row.set(None);
++        self._initialized = true;
++        self.version = self.version.wrapping_add(1);
++        (!old_tree.is_empty() || old_bytes > 0).then(|| DroppedWrapTree::new(old_tree, old_bytes))
++    }
++
++    /// Extract the current wrap `SumTree` so callers (disable wrap, tab close, reload) can
++    /// drop it off the UI thread while returning immediately to O(1) unwrapped identity mode.
++    pub(crate) fn take_wrap_tree_for_drop(&mut self) -> Option<DroppedWrapTree> {
++        self.wrap_width = None;
++        let old_tree = std::mem::replace(&mut self.lines, SumTree::new(&()));
++        let old_bytes = std::mem::take(&mut self.tracked_wrap_bytes);
++        self.unwrapped_ready = true;
++        self.unwrapped_longest_row.set(None);
++        self.scratch.release_excess();
++        self.char_widths.release_excess();
++        self.width_measurements.borrow_mut().clear();
++        self.version = self.version.wrapping_add(1);
++        (!old_tree.is_empty() || old_bytes > 0).then(|| DroppedWrapTree::new(old_tree, old_bytes))
++    }
++
++    /// Wrap lines starting at `*next_row` up to `total_lines` within a strict wall-clock `budget`,
++    /// building the `SumTree` incrementally in fixed batches and pausing inside oversized single
++    /// lines via [`LongLineWrapCursor`]. Used for proportional-font non-blocking fallback.
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn wrap_rows_budgeted_into(
++        &mut self,
++        text: &Rope,
++        next_row: &mut usize,
++        total_lines: usize,
++        wrap_width: Pixels,
++        budget: std::time::Duration,
++        active_long_line: &mut Option<LongLineWrapCursor>,
++        tree: &mut SumTree<LineItem>,
++        batch: &mut Vec<LineItem>,
++        reservation: &mut WrapBytesGuard,
++        cx: &mut App,
++    ) -> Result<(), WrapBuildError> {
++        if active_long_line.is_none() && *next_row >= total_lines {
++            return Ok(());
++        }
++        let prev_width = self.wrap_width;
++        self.wrap_width = Some(wrap_width);
++        let wrapping_indent = self.wrapping_indent;
++        let deadline = std::time::Instant::now() + budget;
++        let text_system = gpui::WindowTextSystem::new(cx.text_system().clone());
++        let font = self.font.clone();
++        let font_size = self.font_size;
++        let tab_stop_f64 = f64::from(f32::from(tab_stop_width(
++            &text_system,
++            &font,
++            font_size,
++            self.tab_size,
++        )));
++        let max_row = text.lines_len().saturating_sub(1);
++        let mut step_err: Option<WrapBuildError> = None;
++
++        self.with_wrap_line(Reuse::Measurements, cx, |_this, wrap_line| {
++            let mut measure_grapheme = |g: &str| -> f64 {
++                let laid = text_system.layout_line(
++                    g,
++                    font_size,
++                    &[gpui::TextRun {
++                        len: g.len(),
++                        font: font.clone(),
++                        color: gpui::black(),
++                        background_color: None,
++                        underline: None,
++                        strikethrough: None,
++                    }],
++                    None,
++                );
++                f64::from(f32::from(laid.width)).max(0.0)
++            };
++
++            let mut stepped = 0usize;
++            loop {
++                if let Some(mut cursor) = active_long_line.take() {
++                    let row = cursor.row;
++                    let line_slice = text.slice_line(row.min(max_row));
++                    match cursor.step(
++                        line_slice,
++                        wrap_width,
++                        wrapping_indent,
++                        tab_stop_f64,
++                        None,
++                        async_wrap::CjkAdvances::default(),
++                        &mut measure_grapheme,
++                        Some(deadline),
++                        None,
++                    ) {
++                        Ok(Some(item)) => {
++                            let extra = item
++                                .wrapped_lines
++                                .len()
++                                .saturating_sub(1)
++                                .saturating_mul(async_wrap::EXTRA_WRAP_ROW_BYTES);
++                            if let Err(err) = reservation.reserve(extra) {
++                                step_err = Some(err);
++                                break;
++                            }
++                            batch.push(item);
++                            if batch.len() >= async_wrap::TREE_BATCH_SIZE {
++                                tree.extend(batch.drain(..), &());
++                            }
++                            *next_row = (*next_row).saturating_add(1);
++                            stepped += 1;
++                        }
++                        Ok(None) => {
++                            *active_long_line = Some(cursor);
++                            break;
++                        }
++                        Err(err) => {
++                            step_err = Some(err);
++                            break;
++                        }
++                    }
++                    if std::time::Instant::now() >= deadline {
++                        break;
++                    }
++                    continue;
++                }
++
++                if *next_row >= total_lines {
++                    break;
++                }
++                if stepped > 0 && std::time::Instant::now() >= deadline {
++                    break;
++                }
++                let row = *next_row;
++                if row > max_row {
++                    *next_row = total_lines;
++                    break;
++                }
++                let line_slice = text.slice_line(row);
++                if line_slice.len() > async_wrap::MAX_FALLBACK_SHAPE_LINE_BYTES {
++                    let remaining_budget = MAX_WRAP_TREE_BYTES.saturating_sub(reservation.bytes());
++                    *active_long_line = Some(LongLineWrapCursor::new(
++                        row,
++                        line_slice.len(),
++                        remaining_budget,
++                    ));
++                    continue;
++                }
++                let line_start = text.line_start_offset(row);
++                let line_str: Cow<'_, str> = match line_slice.as_str() {
++                    Some(s) => Cow::Borrowed(s),
++                    None => Cow::Owned(line_slice.to_string()),
++                };
++                let item = Self::wrap_line_item(
++                    Some(wrap_width),
++                    wrapping_indent,
++                    &line_str,
++                    line_start,
++                    wrap_line,
++                );
++                let extra = item
++                    .wrapped_lines
++                    .len()
++                    .saturating_sub(1)
++                    .saturating_mul(async_wrap::EXTRA_WRAP_ROW_BYTES);
++                if let Err(err) = reservation.reserve(extra) {
++                    step_err = Some(err);
++                    break;
++                }
++                batch.push(item);
++                if batch.len() >= async_wrap::TREE_BATCH_SIZE {
++                    tree.extend(batch.drain(..), &());
++                }
++                *next_row += 1;
++                stepped += 1;
++            }
++        });
++        self.wrap_width = prev_width;
++        match step_err {
++            Some(err) => Err(err),
++            None => Ok(()),
++        }
++    }
++
++    /// Finalize an incrementally built proportional-font [`PrecomputedWrap`].
++    #[allow(clippy::too_many_arguments)]
++    pub(crate) fn precomputed_from_tree(
++        document_revision: u64,
++        layout_version: u64,
++        scale_bits: u32,
++        wrap_width: Pixels,
++        wrapping_indent: WrappingIndent,
++        mut tree: SumTree<LineItem>,
++        mut batch: Vec<LineItem>,
++        tracked_bytes: usize,
++        cancel: &std::sync::atomic::AtomicBool,
++    ) -> Option<PrecomputedWrap> {
++        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
++            async_wrap::release_wrap_bytes(tracked_bytes);
++            return None;
++        }
++        if !batch.is_empty() {
++            tree.extend(batch.drain(..), &());
++        }
++        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
++            async_wrap::release_wrap_bytes(tracked_bytes);
++            return None;
++        }
++        let exact = async_wrap::tree_summary_estimated_bytes(tree.summary());
++        let mut final_bytes = tracked_bytes;
++        if exact < final_bytes {
++            async_wrap::release_wrap_bytes(final_bytes - exact);
++            final_bytes = exact;
++        } else if exact > final_bytes {
++            if async_wrap::reserve_wrap_bytes(exact - final_bytes, final_bytes).is_err() {
++                async_wrap::release_wrap_bytes(final_bytes);
++                return None;
++            }
++            final_bytes = exact;
++        }
++        Some(PrecomputedWrap {
++            document_revision,
++            layout_version,
++            scale_bits,
++            wrap_width,
++            wrapping_indent,
++            tree,
++            fallback_rows: Vec::new(),
++            fallback_cursor: 0,
++            resolved_fallbacks: Vec::new(),
++            active_long_line: None,
++            tracked_bytes: final_bytes,
++        })
++    }
++
+     /// Wrap the next whole-text update at `wrap_width`, leaving the current rows as they are.
+     /// Ignored when the text is not wrapped.
+     pub(crate) fn prepare_wrap_width(&mut self, wrap_width: Pixels) {
+@@ -775,33 +1483,30 @@ impl TextWrapper {
+         }
+     }
+ 
+-    pub(crate) fn set_wrap_width(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
++    pub(crate) fn set_wrap_width(
++        &mut self,
++        wrap_width: Option<Pixels>,
++        cx: &mut App,
++    ) -> Option<DroppedWrapTree> {
+         if wrap_width == self.wrap_width {
+-            return;
++            return None;
+         }
+ 
+         let width_only = self.wrap_width.is_some() && wrap_width.is_some();
+         self.wrap_width = wrap_width;
+         let Some(width) = wrap_width else {
+-            // Transition true -> false: drop per-line metadata immediately.
+-            self.lines = SumTree::new(&());
+-            self.unwrapped_ready = true;
+-            self.unwrapped_longest_row.set(None);
+-            self.scratch.release_excess();
+-            self.char_widths.release_excess();
+-            self.width_measurements.borrow_mut().clear();
+-            self.version = self.version.wrapping_add(1);
+-            return;
++            // Transition true -> false: hand displaced tree back for off-thread drop.
++            return self.take_wrap_tree_for_drop();
+         };
+         self.unwrapped_ready = false;
+         self.unwrapped_longest_row.set(None);
+         let text = self.text.clone();
+         if !width_only {
+             self.update_wrapped(&text, &(0..text.len()), &text, Reuse::Nothing, cx);
+-            return;
++            return None;
+         }
+         if self.lines.summary().valid_widths.contains(width) {
+-            return;
++            return None;
+         }
+         match self.stale_rows(width) {
+             Some(stale_rows) => {
+@@ -818,6 +1523,7 @@ impl TextWrapper {
+             }
+             None => self.update_wrapped(&text, &(0..text.len()), &text, Reuse::Widths, cx),
+         }
++        None
+     }
+ 
+     /// Runs of buffer rows whose breaks change at `wrap_width`, or `None` when there are so many
+@@ -847,13 +1553,14 @@ impl TextWrapper {
+         Some(runs)
+     }
+ 
+-    pub(crate) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
++    pub(crate) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) -> bool {
+         if wrapping_indent == self.wrapping_indent {
+-            return;
++            return false;
+         }
+ 
+         self.wrapping_indent = wrapping_indent;
+         self.update_all(&self.text.clone(), cx);
++        true
+     }
+ 
+     /// Returns whether the tab size changed, and so the wrapping.
+@@ -873,9 +1580,9 @@ impl TextWrapper {
+         self.fast_non_ascii = enabled;
+     }
+ 
+-    pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
++    pub(crate) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {
+         if self.font.eq(&font) && self.font_size == font_size {
+-            return;
++            return false;
+         }
+ 
+         self.font = font;
+@@ -883,6 +1590,7 @@ impl TextWrapper {
+         self.monospace = None;
+         self.char_widths.clear();
+         self.update_all(&self.text.clone(), cx);
++        true
+     }
+ 
+     pub(crate) fn prepare_if_need(&mut self, text: &Rope, cx: &mut App) -> bool {
+@@ -1030,6 +1738,23 @@ impl TextWrapper {
+             }
+         }
+ 
++        let total_inserted_bytes: usize = edits.iter().map(|(_, len)| *len).sum();
++        let total_rows_to_wrap: usize = row_splices
++            .iter()
++            .map(|&(_, _, ns, ne)| ne.saturating_sub(ns) + 1)
++            .sum();
++        if let Err(err) = self.precheck_edit_wrap_budget(changed_text.lines_len()) {
++            self.degrade_or_defer_wrapped_edit(changed_text, Some(err));
++            return;
++        }
++        if self.defer_wrap_recompute
++            && (total_rows_to_wrap > async_wrap::MAX_SYNC_EDIT_WRAP_LINES
++                || total_inserted_bytes > async_wrap::MAX_SYNC_EDIT_WRAP_BYTES)
++        {
++            self.degrade_or_defer_wrapped_edit(changed_text, None);
++            return;
++        }
++
+         self.with_wrap_line(Reuse::Nothing, cx, |this, wrap_line| {
+             this.splice_row_ranges(changed_text, &row_splices, wrap_line);
+         });
+@@ -1355,9 +2080,9 @@ impl TextWrapper {
+         &mut self,
+         metrics: Rc<[(Range<usize>, Pixels)]>,
+         cx: &mut App,
+-    ) {
++    ) -> bool {
+         if self.inline_metrics == metrics {
+-            return;
++            return false;
+         }
+         // Only rows whose element geometry changed need another wrap pass.
+         let mut affected = Vec::new();
+@@ -1388,7 +2113,7 @@ impl TextWrapper {
+         }
+         self.inline_metrics = metrics;
+         if self.wrap_width.is_none() {
+-            return;
++            return true;
+         }
+         let text = self.text.clone();
+         let mut rows: Vec<usize> = affected
+@@ -1407,6 +2132,7 @@ impl TextWrapper {
+             .collect();
+         // The font is unchanged, so the cached plain widths stay valid.
+         self.update_wrapped_ranges(&text, &edits, Reuse::Measurements, cx);
++        true
+     }
+ 
+     /// Move the font spans over an edit of `range` into `new_len` bytes, the way text
+@@ -1454,14 +2180,14 @@ impl TextWrapper {
+ 
+     /// Set the ranges drawn in another weight or style than the font, sorted and disjoint,
+     /// and wrap again the lines whose spans changed.
+-    pub(crate) fn set_font_spans(&mut self, spans: Rc<[FontSpan]>, cx: &mut App) {
++    pub(crate) fn set_font_spans(&mut self, spans: Rc<[FontSpan]>, cx: &mut App) -> bool {
+         if self.font_spans == spans {
+-            return;
++            return false;
+         }
+         let old = std::mem::replace(&mut self.font_spans, spans);
+         // Before the first layout there are no rows yet; that layout wraps with the spans.
+         if !self._initialized || self.wrap_width.is_none() {
+-            return;
++            return true;
+         }
+         // The spans in only one of the two lists are the ones that changed.
+         let new = self.font_spans.clone();
+@@ -1503,6 +2229,7 @@ impl TextWrapper {
+             .collect();
+         // The font is unchanged, so the cached plain widths stay valid.
+         self.update_wrapped_ranges(&text, &edits, Reuse::Measurements, cx);
++        true
+     }
+ 
+     /// Keep the existing synthetic edit tests independent of native glyph measurement.
+@@ -1650,6 +2377,9 @@ impl TextWrapper {
+ 
+         self.text = changed_text.clone();
+         self.version = self.version.wrapping_add(1);
++        if let Err(err) = self.reconcile_tracked_wrap_bytes() {
++            self.degrade_or_defer_wrapped_edit(changed_text, Some(err));
++        }
+     }
+ 
+     /// Splice changed rows into the sole display map, retaining valid rows on full width passes.
+@@ -1680,8 +2410,22 @@ impl TextWrapper {
+         let new_end_row = changed_text
+             .offset_to_point(range.start + new_text.len())
+             .row;
++        let rows_to_wrap = new_end_row.saturating_sub(new_start_row) + 1;
++
++        if let Err(err) = self.precheck_edit_wrap_budget(changed_text.lines_len()) {
++            self.degrade_or_defer_wrapped_edit(changed_text, Some(err));
++            return;
++        }
++        if self.defer_wrap_recompute
++            && !reuse_rows
++            && (rows_to_wrap > async_wrap::MAX_SYNC_EDIT_WRAP_LINES
++                || new_text.len() > async_wrap::MAX_SYNC_EDIT_WRAP_BYTES)
++        {
++            self.degrade_or_defer_wrapped_edit(changed_text, None);
++            return;
++        }
+ 
+-        let mut new_lines = Vec::with_capacity(new_end_row.saturating_sub(new_start_row) + 1);
++        let mut new_lines = Vec::with_capacity(rows_to_wrap);
+         let wrap_width = self.wrap_width;
+         let wrapping_indent = self.wrapping_indent;
+         let mut previous = self.lines.iter();
+@@ -1727,6 +2471,9 @@ impl TextWrapper {
+ 
+         self.text = changed_text.clone();
+         self.version = self.version.wrapping_add(1);
++        if let Err(err) = self.reconcile_tracked_wrap_bytes() {
++            self.degrade_or_defer_wrapped_edit(changed_text, Some(err));
++        }
+     }
+ 
+     /// Update the text wrapper and recalculate the wrapped lines.
+@@ -1743,6 +2490,34 @@ impl TextWrapper {
+         self.offset_to_display_point_with_affinity(offset, false)
+     }
+ 
++    /// Binary-search lookup of `local_offset` inside a monotonically ordered, contiguous
++    /// `wrapped_lines` slice, matching the exact `line_end_affinity` semantics of linear scan.
++    fn find_wrapped_row_for_local_offset(
++        wrapped_lines: &[Range<usize>],
++        wrapped_row: usize,
++        local_offset: usize,
++        line_end_affinity: bool,
++    ) -> WrapDisplayPoint {
++        let ix = if line_end_affinity {
++            wrapped_lines.partition_point(|range| range.end < local_offset)
++        } else {
++            wrapped_lines.partition_point(|range| range.end <= local_offset)
++        };
++        if let Some(range) = wrapped_lines.get(ix)
++            && (range.contains(&local_offset) || (line_end_affinity && local_offset == range.end))
++        {
++            return WrapDisplayPoint::new(
++                wrapped_row + ix,
++                ix,
++                local_offset.saturating_sub(range.start),
++            );
++        }
++        // Otherwise return the eof of the line.
++        let last_range = wrapped_lines.last().unwrap_or(&(0..0));
++        let last_ix = wrapped_lines.len().saturating_sub(1);
++        WrapDisplayPoint::new(wrapped_row + last_ix, last_ix, last_range.len())
++    }
++
+     /// Like [`Self::offset_to_display_point`], but honours the caret's line-end affinity.
+     ///
+     /// A soft wrap boundary is one offset shared by two visual rows. Without affinity it always
+@@ -1769,24 +2544,12 @@ impl TextWrapper {
+         };
+ 
+         let local_offset = offset.saturating_sub(start);
+-        for (ix, range) in line.wrapped_lines.iter().enumerate() {
+-            // With affinity the boundary offset closes the current row instead of opening the
+-            // next one, so the range is matched inclusively.
+-            let matches =
+-                range.contains(&local_offset) || (line_end_affinity && local_offset == range.end);
+-            if matches {
+-                return WrapDisplayPoint::new(
+-                    wrapped_row + ix,
+-                    ix,
+-                    local_offset.saturating_sub(range.start),
+-                );
+-            }
+-        }
+-
+-        // Otherwise return the eof of the line.
+-        let last_range = line.wrapped_lines.last().unwrap_or(&(0..0));
+-        let ix = line.lines_len().saturating_sub(1);
+-        return WrapDisplayPoint::new(wrapped_row + ix, ix, last_range.len());
++        Self::find_wrapped_row_for_local_offset(
++            &line.wrapped_lines,
++            wrapped_row,
++            local_offset,
++            line_end_affinity,
++        )
+     }
+ 
+     /// Return byte offset in the text from the given display point (with soft wrap).
+@@ -1938,9 +2701,15 @@ impl WrapDisplayPoint {
+ 
+ /// The layout info of a line with soft wrapped lines.
+ pub(crate) struct LineLayout {
+-    /// Total bytes length of this line.
++    /// Total bytes length of this line (including any virtualized prefix/suffix rows).
+     len: usize,
+-    /// The soft wrapped lines of this line (Include the first line).
++    /// Number of skipped visual sub-rows before `wrapped_lines[0]` (viewport virtualization).
++    pub(crate) row_offset: usize,
++    /// Total byte length covered by the skipped prefix rows before `wrapped_lines[0]`.
++    pub(crate) byte_offset: usize,
++    /// Number of skipped visual sub-rows after `wrapped_lines.last()`.
++    pub(crate) suffix_rows: usize,
++    /// The soft wrapped lines of this line (or only the near-viewport slice when virtualized).
+     pub(crate) wrapped_lines: SmallVec<[InputLine; 1]>,
+     /// Extra left offset applied to continuation wrapped lines, used to reserve the first line's
+     /// indentation when [`WrappingIndent::Same`] is used.
+@@ -1960,6 +2729,9 @@ impl LineLayout {
+     pub(crate) fn new() -> Self {
+         Self {
+             len: 0,
++            row_offset: 0,
++            byte_offset: 0,
++            suffix_rows: 0,
+             longest_width: px(0.),
+             align: TextAlign::Left,
+             wrapped_lines: SmallVec::new(),
+@@ -1970,6 +2742,28 @@ impl LineLayout {
+         }
+     }
+ 
++    /// Marks this layout as holding only `row_offset..row_offset + wrapped_lines.len()` of a
++    /// much longer wrapped logical line while preserving full row count and byte length.
++    pub(crate) fn with_virtual_window(
++        mut self,
++        row_offset: usize,
++        byte_offset: usize,
++        suffix_rows: usize,
++        full_len: usize,
++    ) -> Self {
++        self.row_offset = row_offset;
++        self.byte_offset = byte_offset;
++        self.suffix_rows = suffix_rows;
++        self.len = full_len;
++        self
++    }
++
++    /// Total visual sub-rows occupied by this logical line (including virtualized prefix/suffix).
++    #[inline]
++    pub(crate) fn wrapped_row_count(&self) -> usize {
++        self.row_offset + self.wrapped_lines.len() + self.suffix_rows
++    }
++
+     /// Record whether any run of this line carries a background color.
+     pub(crate) fn with_background(mut self, has_background: bool) -> Self {
+         self.has_background = has_background;
+@@ -1982,11 +2776,11 @@ impl LineLayout {
+         self
+     }
+ 
+-    /// The pixel indent applied to the given visual line, relative to the line's
+-    /// leading text. Only continuation lines (index > 0) are indented.
++    /// The pixel indent applied to the given local visual line, relative to the line's
++    /// leading text. Only continuation lines (global index > 0) are indented.
+     #[inline]
+     fn line_indent(&self, line_index: usize) -> Pixels {
+-        if line_index == 0 {
++        if self.row_offset + line_index == 0 {
+             px(0.)
+         } else {
+             self.wrap_indent
+@@ -2114,11 +2908,14 @@ impl LineLayout {
+         last_layout: &LastLayout,
+         line_end_affinity: bool,
+     ) -> Option<Point<Pixels>> {
+-        let mut acc_len = 0;
+-        let mut offset_y = px(0.);
++        if offset < self.byte_offset {
++            return None;
++        }
++        let mut acc_len = self.byte_offset;
++        let mut offset_y = self.row_offset * last_layout.line_height;
+ 
+         for (i, line) in self.wrapped_lines.iter().enumerate() {
+-            let is_last = i + 1 == self.wrapped_lines.len();
++            let is_last = self.suffix_rows == 0 && i + 1 == self.wrapped_lines.len();
+ 
+             let matches = if line.len == 0 {
+                 // Empty visual lines still own their boundary offset.
+@@ -2152,7 +2949,7 @@ impl LineLayout {
+     /// visual line. Wrapped layouts must use [`Self::closest_index_for_position`], which also
+     /// reports the caret affinity that a wrap boundary needs.
+     pub(crate) fn closest_index_for_x(&self, x: Pixels, last_layout: &LastLayout) -> usize {
+-        let mut acc_len = 0;
++        let mut acc_len = self.byte_offset;
+ 
+         for (i, line) in self.wrapped_lines.iter().enumerate() {
+             let x = x - self.row_x(i, last_layout.content_width);
+@@ -2174,8 +2971,8 @@ impl LineLayout {
+         pos: Point<Pixels>,
+         last_layout: &LastLayout,
+     ) -> Option<(usize, usize, Pixels)> {
+-        let mut offset = 0;
+-        let mut line_top = px(0.);
++        let mut offset = self.byte_offset;
++        let mut line_top = self.row_offset * last_layout.line_height;
+ 
+         for (i, line) in self.wrapped_lines.iter().enumerate() {
+             let line_bottom = line_top + last_layout.line_height;
+@@ -2208,7 +3005,8 @@ impl LineLayout {
+         let (i, offset, x) = self.wrapped_line_at(pos, last_layout)?;
+         let line = &self.wrapped_lines[i];
+         let ix = line.closest_index_for_x(x);
+-        let line_end_affinity = i + 1 < self.wrapped_lines.len() && ix == line.len;
++        let line_end_affinity =
++            (self.suffix_rows > 0 || i + 1 < self.wrapped_lines.len()) && ix == line.len;
+ 
+         Some((offset + ix, line_end_affinity))
+     }
+@@ -2232,7 +3030,7 @@ impl LineLayout {
+             return 0;
+         };
+ 
+-        if i + 1 < self.wrapped_lines.len() || last_layout.space_width <= px(0.) {
++        if self.suffix_rows > 0 || i + 1 < self.wrapped_lines.len() || last_layout.space_width <= px(0.) {
+             return 0;
+         }
+ 
+@@ -2262,7 +3060,7 @@ impl LineLayout {
+             .map(|(ix, line)| line.width + self.line_indent(ix))
+             .max()
+             .unwrap_or(self.longest_width);
+-        size(width, self.wrapped_lines.len() * line_height)
++        size(width, self.wrapped_row_count() * line_height)
+     }
+ 
+     /// Paint only the glyph background quads of this line.
+@@ -2285,7 +3083,10 @@ impl LineLayout {
+ 
+         for (ix, line) in self.wrapped_lines.iter().enumerate() {
+             _ = line.paint_background(
+-                pos + point(self.row_x(ix, content_width), ix * line_height),
++                pos + point(
++                    self.row_x(ix, content_width),
++                    (self.row_offset + ix) * line_height,
++                ),
+                 line_height,
+                 TextAlign::Left,
+                 None,
+@@ -2305,7 +3106,10 @@ impl LineLayout {
+     ) {
+         for (ix, line) in self.wrapped_lines.iter().enumerate() {
+             _ = line.paint(
+-                pos + point(self.row_x(ix, content_width), ix * line_height),
++                pos + point(
++                    self.row_x(ix, content_width),
++                    (self.row_offset + ix) * line_height,
++                ),
+                 line_height,
+                 TextAlign::Left,
+                 None,
+@@ -2319,7 +3123,7 @@ impl LineLayout {
+             for (line_index, x_position, tab_width) in &self.whitespace_chars {
+                 let origin = point(
+                     pos.x + *x_position + self.row_x(*line_index, content_width),
+-                    pos.y + *line_index as f32 * line_height,
++                    pos.y + (self.row_offset + *line_index) as f32 * line_height,
+                 );
+ 
+                 match tab_width {
+@@ -3362,4 +4166,73 @@ mod tests {
+             assert_eq!(wrapper.longest_row(), 1);
+         });
+     }
++
++    #[test]
++    fn binary_search_offset_to_display_point_matches_linear_reference_across_all_boundaries() {
++        let linear_ref = |wrapped_lines: &[Range<usize>],
++                          wrapped_row: usize,
++                          local_offset: usize,
++                          line_end_affinity: bool|
++         -> WrapDisplayPoint {
++            for (ix, range) in wrapped_lines.iter().enumerate() {
++                let matches = range.contains(&local_offset)
++                    || (line_end_affinity && local_offset == range.end);
++                if matches {
++                    return WrapDisplayPoint::new(
++                        wrapped_row + ix,
++                        ix,
++                        local_offset.saturating_sub(range.start),
++                    );
++                }
++            }
++            let last_range = wrapped_lines.last().unwrap_or(&(0..0));
++            let ix = wrapped_lines.len().saturating_sub(1);
++            WrapDisplayPoint::new(wrapped_row + ix, ix, last_range.len())
++        };
++
++        // Cover empty line, single-row line, multi-byte UTF-8 boundaries, and long multi-row line.
++        let cases: &[(&str, Vec<Range<usize>>)] = &[
++            ("empty", vec![0..0]),
++            ("single_ascii", vec![0..12]),
++            ("two_rows", vec![0..10, 10..20]),
++            ("utf8_cjk_rows", vec![0..9, 9..18, 18..25, 25..31]),
++            (
++                "many_rows",
++                (0..64).map(|i| (i * 17)..((i + 1) * 17)).collect(),
++            ),
++        ];
++
++        for (name, ranges) in cases {
++            let max_end = ranges.last().map_or(0, |r| r.end);
++            let mut offsets = vec![0usize, 1, max_end.saturating_sub(1), max_end, max_end + 1, max_end + 7];
++            for r in ranges {
++                offsets.push(r.start.saturating_sub(1));
++                offsets.push(r.start);
++                offsets.push(r.start + 1);
++                offsets.push(r.end.saturating_sub(1));
++                offsets.push(r.end);
++                offsets.push(r.end + 1);
++            }
++            offsets.sort_unstable();
++            offsets.dedup();
++
++            for wrapped_row in [0usize, 13] {
++                for &offset in &offsets {
++                    for affinity in [false, true] {
++                        let actual = TextWrapper::find_wrapped_row_for_local_offset(
++                            ranges,
++                            wrapped_row,
++                            offset,
++                            affinity,
++                        );
++                        let expected = linear_ref(ranges, wrapped_row, offset, affinity);
++                        assert_eq!(
++                            actual, expected,
++                            "case={name} wrapped_row={wrapped_row} offset={offset} affinity={affinity}"
++                        );
++                    }
++                }
++            }
++        }
++    }
+ }
+diff --git a/src/input/editor/display_map/text_wrapper/async_wrap.rs b/src/input/editor/display_map/text_wrapper/async_wrap.rs
+new file mode 100644
+index 0000000..ea9d6b8
+--- /dev/null
++++ b/src/input/editor/display_map/text_wrapper/async_wrap.rs
+@@ -0,0 +1,1789 @@
++//! Off-main-thread soft-wrap builder for large documents.
++//!
++//! Captures an O(1) `Rope` snapshot together with font advances verified once on the UI
++//! thread, wraps all monospace ASCII / tab / uniform-CJK lines on a background thread with
++//! live line progress, instant cancellation, incremental `SumTree` batching, and hard memory
++//! budgets, and returns any rare fallback lines (emoji, RTL, combining marks, font spans,
++//! inline elements) for strictly time-budgeted UI-thread resolution.
++use std::{
++    collections::HashMap,
++    mem::size_of,
++    ops::Range,
++    sync::{
++        Arc,
++        atomic::{AtomicBool, AtomicUsize, Ordering},
++    },
++    time::Instant,
++};
++
++use gpui::{App, Font, Global, Pixels, px};
++use ropey::{Rope, RopeSlice};
++use smallvec::SmallVec;
++use sum_tree::SumTree;
++use unicode_segmentation::UnicodeSegmentation as _;
++
++use super::{
++    LineItem, LinesFrom, WrapScratch, WrappingIndent,
++    char_widths::LineWidths,
++    fast_wrap,
++    monospace::{MonospaceWidths, TABLE_CHARS, is_printable_ascii},
++    monospace_wrap,
++    wrap_width::WidthRange,
++};
++use crate::input::tab_stops::next_tab_stop;
++
++/// Lines longer than this take the bounded chunked wrapper so `unicode_linebreak` never
++/// allocates multi-megabyte break tables for pathological single-line dumps.
++const MAX_UNICODE_LINEBREAK_BYTES: usize = 16 * 1024;
++
++/// Maximum bytes of a single fallback line sent whole to platform shaping; longer lines
++/// wrap incrementally through [`LongLineWrapCursor`] without copying the entire line.
++/// Tuned to 2 KiB based on Windows DirectWrite measurements where pure emoji/ZWJ lines
++/// of 4–8 KiB spend 8.3–9.5 ms in a single `measured_wrap` call.
++pub(super) const MAX_FALLBACK_SHAPE_LINE_BYTES: usize = 2 * 1024;
++
++/// How often the background loop publishes progress and polls cancellation.
++const PROGRESS_STRIDE_LINES: usize = 256;
++
++/// Flush wrapped `LineItem`s into the `SumTree` in fixed batches so peak temporary buffer
++/// usage stays ~128 KiB instead of duplicating an entire `Vec<LineItem>` alongside the tree.
++pub(super) const TREE_BATCH_SIZE: usize = 2048;
++
++/// Chunk size and lookahead for incremental grapheme-safe slicing of oversized lines.
++const LONG_LINE_CHUNK_BYTES: usize = 2048;
++const LONG_LINE_LOOKAHEAD_BYTES: usize = 256;
++/// Upper bound when extending a chunk window to cover a single pathological grapheme cluster
++/// (e.g. hundreds of combining marks or a long ZWJ sequence straddling a chunk boundary).
++const MAX_GRAPHEME_EXTEND_BYTES: usize = 64 * 1024;
++const LONG_LINE_POLL_STRIDE: usize = 64;
++
++/// Maximum inserted bytes / rows wrapped synchronously on the UI thread when editing an already
++/// soft-wrapped document with `defer_wrap_recompute` enabled; larger pastes defer to the async
++/// wrap pipeline in O(1) without blocking the UI thread.
++pub(super) const MAX_SYNC_EDIT_WRAP_BYTES: usize = 32 * 1024;
++pub(super) const MAX_SYNC_EDIT_WRAP_LINES: usize = 500;
++
++/// Estimated heap bytes per extra wrapped continuation row (`SmallVec<[Range<usize>; 1]>` spills
++/// to heap with power-of-2 growth averaging ~1.5x element count).
++pub(super) const EXTRA_WRAP_ROW_BYTES: usize =
++    size_of::<Range<usize>>() + size_of::<Range<usize>>() / 2;
++
++/// Maximum estimated memory for a single document's soft-wrap tree (256 MiB, rejecting
++/// pathological multi-million-line files such as 7 MiB / 3.5M lines of `"a\n"`).
++pub const MAX_WRAP_TREE_BYTES: usize = 256 * 1024 * 1024;
++
++/// Maximum estimated combined memory across all live, in-flight, and pending-drop wrap trees.
++pub const MAX_WORKSPACE_WRAP_BYTES: usize = 512 * 1024 * 1024;
++
++static WORKSPACE_WRAP_BYTES: AtomicUsize = AtomicUsize::new(0);
++
++/// Current tracked estimated bytes held by live, in-flight, and pending-drop wrap trees.
++pub fn workspace_wrap_bytes() -> usize {
++    WORKSPACE_WRAP_BYTES.load(Ordering::Relaxed)
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WrapBuildError {
++    Canceled,
++    MemoryBudgetExceeded {
++        estimated_bytes: usize,
++        budget_bytes: usize,
++    },
++    AllocationFailed,
++    UnsupportedFont,
++}
++
++/// Conservative amortized byte cost per logical line in `SumTree<LineItem>`.
++///
++/// `gpui_sum_tree::Node<LineItem>` is an enum whose `Leaf` variant allocates inline arrays of
++/// `2 * TREE_BASE` slots for BOTH `items: ArrayVec<LineItem, { 2 * TREE_BASE }, u8>` AND
++/// `item_summaries: ArrayVec<LineSummary, { 2 * TREE_BASE }, u8>`, plus the leaf `summary`
++/// (`LineSummary`), `Arc` strong/weak counts (`2 * usize`), and enum tag / ArrayVec metadata /
++/// allocator rounding (~32 B). With `TREE_BASE = 6` (12 slots/leaf), assuming 75% typical B-tree
++/// leaf fill (9 items/leaf) plus ~1/(fill - 1) internal nodes of the same enum size:
++///   leaf_bytes     = size_of::<LineSummary>()
++///                  + 2 * TREE_BASE * (size_of::<LineItem>() + size_of::<LineSummary>())
++///                  + 2 * size_of::<usize>() + 32
++///   amortized_node = leaf_bytes + ceil(leaf_bytes / (expected_fill - 1))
++///   per_item       = ceil(amortized_node / expected_fill)
++/// On 64-bit (`LineItem` = 48 B, `LineSummary` = 48 B, `TREE_BASE` = 6): 1248 B/leaf -> 156 B/line.
++pub(super) fn base_line_item_bytes() -> usize {
++    let max_leaf = 2 * sum_tree::TREE_BASE;
++    let leaf_bytes = size_of::<super::LineSummary>()
++        + max_leaf * (size_of::<LineItem>() + size_of::<super::LineSummary>())
++        + 2 * size_of::<usize>()
++        + 32;
++    let expected_fill = (max_leaf * 3 / 4).max(1);
++    let internal_denom = expected_fill.saturating_sub(1).max(1);
++    let amortized_node = leaf_bytes + leaf_bytes.div_ceil(internal_denom);
++    amortized_node.div_ceil(expected_fill)
++}
++
++/// Exact additive byte estimate of a `SumTree<LineItem>` computed in O(1) from its root summary.
++/// Keeping all builders and incremental edits reconciled against this formula guarantees zero
++/// ledger drift across inserts, deletes, rewraps, and drops.
++pub(super) fn tree_summary_estimated_bytes(summary: &super::LineSummary) -> usize {
++    let base = summary.buffer_rows.saturating_mul(base_line_item_bytes());
++    let extra = summary
++        .wrap_rows
++        .saturating_sub(summary.buffer_rows)
++        .saturating_mul(EXTRA_WRAP_ROW_BYTES);
++    base.saturating_add(extra)
++}
++
++fn slice_floor_char_boundary(slice: RopeSlice<'_>, mut byte: usize) -> usize {
++    byte = byte.min(slice.len());
++    while byte > 0 && !slice.is_char_boundary(byte) {
++        byte -= 1;
++    }
++    byte
++}
++
++fn slice_ceil_char_boundary(slice: RopeSlice<'_>, mut byte: usize) -> usize {
++    let len = slice.len();
++    byte = byte.min(len);
++    while byte < len && !slice.is_char_boundary(byte) {
++        byte += 1;
++    }
++    byte
++}
++
++/// Conservative base wrap-tree memory estimate for `total_lines` logical lines.
++pub fn estimate_base_wrap_bytes(total_lines: usize) -> Option<usize> {
++    total_lines.checked_mul(base_line_item_bytes())
++}
++
++pub(super) fn reserve_wrap_bytes(add: usize, per_doc_used: usize) -> Result<(), WrapBuildError> {
++    if add == 0 {
++        return Ok(());
++    }
++    let next_doc = per_doc_used.checked_add(add).ok_or(WrapBuildError::MemoryBudgetExceeded {
++        estimated_bytes: usize::MAX,
++        budget_bytes: MAX_WRAP_TREE_BYTES,
++    })?;
++    if next_doc > MAX_WRAP_TREE_BYTES {
++        return Err(WrapBuildError::MemoryBudgetExceeded {
++            estimated_bytes: next_doc,
++            budget_bytes: MAX_WRAP_TREE_BYTES,
++        });
++    }
++    let mut cur = WORKSPACE_WRAP_BYTES.load(Ordering::Relaxed);
++    loop {
++        let next = cur
++            .checked_add(add)
++            .ok_or(WrapBuildError::MemoryBudgetExceeded {
++                estimated_bytes: usize::MAX,
++                budget_bytes: MAX_WORKSPACE_WRAP_BYTES,
++            })?;
++        if next > MAX_WORKSPACE_WRAP_BYTES {
++            return Err(WrapBuildError::MemoryBudgetExceeded {
++                estimated_bytes: next,
++                budget_bytes: MAX_WORKSPACE_WRAP_BYTES,
++            });
++        }
++        match WORKSPACE_WRAP_BYTES.compare_exchange_weak(
++            cur,
++            next,
++            Ordering::AcqRel,
++            Ordering::Relaxed,
++        ) {
++            Ok(_) => return Ok(()),
++            Err(observed) => cur = observed,
++        }
++    }
++}
++
++pub(super) fn release_wrap_bytes(bytes: usize) {
++    if bytes == 0 {
++        return;
++    }
++    let mut cur = WORKSPACE_WRAP_BYTES.load(Ordering::Relaxed);
++    loop {
++        let next = cur.saturating_sub(bytes);
++        match WORKSPACE_WRAP_BYTES.compare_exchange_weak(
++            cur,
++            next,
++            Ordering::AcqRel,
++            Ordering::Relaxed,
++        ) {
++            Ok(_) => return,
++            Err(observed) => cur = observed,
++        }
++    }
++}
++
++pub(crate) struct WrapBytesGuard {
++    bytes: usize,
++}
++
++impl WrapBytesGuard {
++    pub(crate) fn new() -> Self {
++        Self { bytes: 0 }
++    }
++
++    pub(crate) fn reserve(&mut self, add: usize) -> Result<(), WrapBuildError> {
++        reserve_wrap_bytes(add, self.bytes)?;
++        self.bytes = self.bytes.saturating_add(add);
++        Ok(())
++    }
++
++    pub(super) fn release_some(&mut self, amount: usize) {
++        let take = amount.min(self.bytes);
++        if take > 0 {
++            self.bytes -= take;
++            release_wrap_bytes(take);
++        }
++    }
++
++    pub(crate) fn bytes(&self) -> usize {
++        self.bytes
++    }
++
++    pub(crate) fn into_bytes(mut self) -> usize {
++        let b = self.bytes;
++        self.bytes = 0;
++        b
++    }
++}
++
++impl Drop for WrapBytesGuard {
++    fn drop(&mut self) {
++        if self.bytes > 0 {
++            release_wrap_bytes(self.bytes);
++            self.bytes = 0;
++        }
++    }
++}
++
++/// Displaced `SumTree<LineItem>` returned from O(1) commit/disable/tab-close so callers drop
++/// large allocations on a background worker while keeping [`workspace_wrap_bytes`] exact until
++/// deallocation completes.
++pub struct DroppedWrapTree {
++    tree: SumTree<LineItem>,
++    bytes: usize,
++}
++
++impl DroppedWrapTree {
++    pub(super) fn new(tree: SumTree<LineItem>, bytes: usize) -> Self {
++        Self { tree, bytes }
++    }
++
++    pub fn estimated_bytes(&self) -> usize {
++        self.bytes
++    }
++}
++
++impl Drop for DroppedWrapTree {
++    fn drop(&mut self) {
++        let empty = SumTree::new(&());
++        let tree = std::mem::replace(&mut self.tree, empty);
++        drop(tree);
++        if self.bytes > 0 {
++            release_wrap_bytes(self.bytes);
++            self.bytes = 0;
++        }
++    }
++}
++
++/// Uniform-advance probe results for CJK ideographs and fullwidth punctuation.
++#[derive(Clone, Copy, Debug, Default)]
++pub(super) struct CjkAdvances {
++    pub(super) ideograph: Option<f64>,
++    pub(super) punctuation: Option<f64>,
++}
++
++#[derive(Default)]
++struct CjkAdvanceCache(HashMap<(Font, u32), CjkAdvances>);
++
++impl Global for CjkAdvanceCache {}
++
++fn probe_uniform_advance(
++    sample: &str,
++    glyph_starts: &mut impl FnMut(&str) -> Vec<Pixels>,
++) -> Option<f64> {
++    let count = sample.chars().count();
++    let starts = glyph_starts(sample);
++    if starts.len() != count + 1 {
++        return None;
++    }
++    let at = |ix: usize| f64::from(f32::from(starts[ix]));
++    let first = at(1) - at(0);
++    if first <= 0.0 || !first.is_finite() {
++        return None;
++    }
++    let mut sum = first;
++    for ix in 1..count {
++        let step = at(ix + 1) - at(ix);
++        if (step - first).abs() > 0.02 {
++            return None;
++        }
++        sum += step;
++    }
++    Some(sum / count as f64)
++}
++
++pub(super) fn cached_cjk_advances(
++    font: &Font,
++    font_size: Pixels,
++    mut glyph_starts: impl FnMut(&str) -> Vec<Pixels>,
++    cx: &mut App,
++) -> CjkAdvances {
++    let key = (font.clone(), f32::from(font_size).to_bits());
++    let cache = cx.default_global::<CjkAdvanceCache>();
++    if let Some(&adv) = cache.0.get(&key) {
++        return adv;
++    }
++    let ideograph = probe_uniform_advance("中文汉字测试日志一二三四五六七八", &mut glyph_starts);
++    let punctuation = probe_uniform_advance("，。（）【】；：！？、《》「」", &mut glyph_starts);
++    let adv = CjkAdvances {
++        ideograph,
++        punctuation,
++    };
++    cx.default_global::<CjkAdvanceCache>().0.insert(key, adv);
++    adv
++}
++
++fn is_cjk_ideograph(c: char) -> bool {
++    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
++}
++
++fn is_cjk_fullwidth_punct(c: char) -> bool {
++    matches!(c, '\u{3001}'..='\u{301F}' | '\u{FF01}'..='\u{FF60}')
++}
++
++#[derive(Clone, Copy)]
++struct WrapToken {
++    end: usize,
++    is_tab: bool,
++    base_w: f64,
++    is_break: bool,
++}
++
++fn is_soft_break_cluster(cluster: &str) -> bool {
++    let mut chars = cluster.chars();
++    let Some(ch) = chars.next() else {
++        return false;
++    };
++    if chars.next().is_some() {
++        return false;
++    }
++    (ch.is_ascii() && is_ascii_soft_break(ch as u8))
++        || matches!(ch, '，' | '。' | '、' | '；' | '：')
++}
++
++fn recompute_wrap_tokens(tokens: &[WrapToken], tab_stop: f64) -> (f64, Option<usize>) {
++    let mut row_w = 0.0f64;
++    let mut last_break_idx = None;
++    for (ix, tok) in tokens.iter().enumerate() {
++        if tok.is_tab {
++            row_w = next_tab_stop(row_w, tab_stop);
++        } else {
++            row_w += tok.base_w;
++        }
++        if tok.is_break {
++            last_break_idx = Some(ix);
++        }
++    }
++    (row_w, last_break_idx)
++}
++
++/// Resumable, grapheme-safe wrapper for a single oversized line (> 8 KiB) that never flattens
++/// the full `RopeSlice` into a `String`, enforces strict break overflow checking, and pauses
++/// cleanly at `deadline` so UI slices stay bounded even on 32 MiB single lines.
++pub(crate) struct LongLineWrapCursor {
++    pub(super) row: usize,
++    line_len: usize,
++    pos: usize,
++    row_start: usize,
++    row_w: f64,
++    indent: usize,
++    indent_w: f64,
++    indent_done: bool,
++    last_break_idx: Option<usize>,
++    row_tokens: Vec<WrapToken>,
++    wrapped_lines: SmallVec<[Range<usize>; 1]>,
++    measured_graphemes: HashMap<String, f64>,
++    extra_bytes: usize,
++    budget_bytes: usize,
++}
++
++impl LongLineWrapCursor {
++    pub(super) fn new(row: usize, line_len: usize, budget_bytes: usize) -> Self {
++        Self {
++            row,
++            line_len,
++            pos: 0,
++            row_start: 0,
++            row_w: 0.0,
++            indent: 0,
++            indent_w: 0.0,
++            indent_done: false,
++            last_break_idx: None,
++            row_tokens: Vec::new(),
++            wrapped_lines: SmallVec::new(),
++            measured_graphemes: HashMap::new(),
++            extra_bytes: 0,
++            budget_bytes,
++        }
++    }
++
++    fn resolve_grapheme_width(
++        &mut self,
++        cluster: &str,
++        monospace_ascii: Option<f64>,
++        cjk: CjkAdvances,
++        measure_grapheme: &mut impl FnMut(&str) -> f64,
++    ) -> f64 {
++        let mut chars = cluster.chars();
++        if let Some(ch) = chars.next()
++            && chars.next().is_none()
++        {
++            if let Some(adv) = monospace_ascii {
++                if matches!(ch, ' '..='~') {
++                    return adv;
++                }
++                if is_cjk_ideograph(ch)
++                    && let Some(a) = cjk.ideograph
++                {
++                    return a;
++                }
++                if is_cjk_fullwidth_punct(ch)
++                    && let Some(a) = cjk.punctuation
++                {
++                    return a;
++                }
++            }
++        }
++        if let Some(&w) = self.measured_graphemes.get(cluster) {
++            return w;
++        }
++        let w = measure_grapheme(cluster).max(0.0);
++        if self.measured_graphemes.len() < 4096 {
++            self.measured_graphemes.insert(cluster.to_owned(), w);
++        }
++        w
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn step(
++        &mut self,
++        line_slice: RopeSlice<'_>,
++        wrap_width: Pixels,
++        wrapping_indent: WrappingIndent,
++        tab_stop: f64,
++        monospace_ascii: Option<f64>,
++        cjk: CjkAdvances,
++        measure_grapheme: &mut impl FnMut(&str) -> f64,
++        deadline: Option<Instant>,
++        cancel: Option<&AtomicBool>,
++    ) -> Result<Option<LineItem>, WrapBuildError> {
++        let wrap_w = f64::from(f32::from(wrap_width)).max(1.0);
++        let min_w = monospace_ascii.unwrap_or(4.0).max(1.0);
++        if !self.indent_done {
++            self.indent_done = true;
++            if wrapping_indent == WrappingIndent::Same {
++                let max_indent =
++                    slice_floor_char_boundary(line_slice, gpui::LineWrapper::MAX_INDENT as usize);
++                let prefix = line_slice.slice(0..max_indent).to_string();
++                self.indent = prefix.bytes().take_while(|&b| b == b' ').count();
++                if self.indent > 0 {
++                    self.indent_w = match monospace_ascii {
++                        Some(adv) => self.indent as f64 * adv,
++                        None => measure_grapheme(&prefix[..self.indent]),
++                    };
++                }
++            }
++        }
++
++        let mut processed_graphemes = 0usize;
++        while self.pos < self.line_len {
++            if let Some(c) = cancel
++                && c.load(Ordering::Relaxed)
++            {
++                return Err(WrapBuildError::Canceled);
++            }
++            if processed_graphemes > 0
++                && let Some(dl) = deadline
++                && Instant::now() >= dl
++            {
++                return Ok(None);
++            }
++
++            // Grow the chunk window if needed so a single overlong grapheme cluster (e.g. >256 B
++            // of combining marks or a long ZWJ chain straddling the chunk boundary) is never split.
++            // Whenever `more_after` is true, we never consume the final grapheme touching
++            // `chunk_str.len()`, because following codepoints could extend it under UAX #29.
++            let mut window_len = LONG_LINE_CHUNK_BYTES + LONG_LINE_LOOKAHEAD_BYTES;
++            let (chunk_str, more_after) = loop {
++                let raw_end = self.pos.saturating_add(window_len).min(self.line_len);
++                let chunk_end = slice_ceil_char_boundary(line_slice, raw_end);
++                let candidate = line_slice.slice(self.pos..chunk_end).to_string();
++                let has_more = chunk_end < self.line_len;
++                if !has_more {
++                    break (candidate, false);
++                }
++                let has_interior_break = candidate
++                    .grapheme_indices(true)
++                    .any(|(g_ix, g)| g_ix + g.len() < candidate.len());
++                if has_interior_break || window_len >= MAX_GRAPHEME_EXTEND_BYTES {
++                    // If a single pathological cluster exceeded MAX_GRAPHEME_EXTEND_BYTES,
++                    // consume it cleanly at the char boundary rather than stalling or panicking.
++                    break (candidate, has_interior_break);
++                }
++                window_len = (window_len * 2).min(MAX_GRAPHEME_EXTEND_BYTES);
++            };
++            let chunk_byte_len = chunk_str.len();
++            let mut consumed = 0usize;
++
++            for (g_ix, grapheme) in chunk_str.grapheme_indices(true) {
++                let local_end = g_ix + grapheme.len();
++                if more_after && local_end >= chunk_byte_len {
++                    // Defer any cluster touching the synthetic chunk cut to the next window.
++                    break;
++                }
++                if more_after && g_ix >= LONG_LINE_CHUNK_BYTES && consumed > 0 {
++                    break;
++                }
++                if processed_graphemes > 0 && processed_graphemes % LONG_LINE_POLL_STRIDE == 0 {
++                    if let Some(c) = cancel
++                        && c.load(Ordering::Relaxed)
++                    {
++                        return Err(WrapBuildError::Canceled);
++                    }
++                    if let Some(dl) = deadline
++                        && Instant::now() >= dl
++                    {
++                        self.pos += consumed;
++                        return Ok(None);
++                    }
++                }
++                let g_end = self.pos + local_end;
++                let is_tab = grapheme == "\t" && tab_stop > 0.0;
++                let is_break = is_soft_break_cluster(grapheme);
++                let raw_w = if is_tab {
++                    0.0
++                } else {
++                    self.resolve_grapheme_width(grapheme, monospace_ascii, cjk, measure_grapheme)
++                };
++                let mut avail = if self.row_start == 0 {
++                    wrap_w
++                } else {
++                    (wrap_w - self.indent_w).max(min_w)
++                };
++                let mut step_w = if is_tab {
++                    next_tab_stop(self.row_w, tab_stop) - self.row_w
++                } else {
++                    raw_w
++                };
++
++                while !self.row_tokens.is_empty() && self.row_w + step_w > avail {
++                    let cut_tok_end = self
++                        .last_break_idx
++                        .filter(|&b_ix| {
++                            let byte = self.row_tokens[b_ix].end;
++                            byte > self.row_start && (self.row_start != 0 || byte > self.indent)
++                        })
++                        .map_or(self.row_tokens.len(), |b_ix| b_ix + 1);
++                    let cut_byte = self.row_tokens[cut_tok_end - 1].end;
++                    self.push_wrapped_range(self.row_start..cut_byte)?;
++                    self.row_start = cut_byte;
++                    self.row_tokens.drain(..cut_tok_end);
++                    let (next_w, next_break) = recompute_wrap_tokens(&self.row_tokens, tab_stop);
++                    self.row_w = next_w;
++                    self.last_break_idx = next_break;
++                    avail = (wrap_w - self.indent_w).max(min_w);
++                    step_w = if is_tab {
++                        next_tab_stop(self.row_w, tab_stop) - self.row_w
++                    } else {
++                        raw_w
++                    };
++                }
++
++                self.row_tokens.push(WrapToken {
++                    end: g_end,
++                    is_tab,
++                    base_w: raw_w,
++                    is_break,
++                });
++                self.row_w += step_w;
++                if is_break {
++                    self.last_break_idx = Some(self.row_tokens.len() - 1);
++                }
++                consumed = local_end;
++                processed_graphemes += 1;
++            }
++
++            if consumed == 0 {
++                // Failsafe forward progress on a valid UTF-8 boundary.
++                self.pos = slice_ceil_char_boundary(line_slice, self.pos.saturating_add(1));
++                break;
++            }
++            self.pos += consumed;
++        }
++
++        if self.row_start < self.line_len || self.wrapped_lines.is_empty() {
++            self.push_wrapped_range(self.row_start..self.line_len)?;
++        }
++        let wrapped_lines = std::mem::take(&mut self.wrapped_lines);
++        let indent = if wrapped_lines.len() > 1 {
++            self.indent as u32
++        } else {
++            0
++        };
++        Ok(Some(LineItem {
++            len: self.line_len,
++            indent,
++            wrapped_lines,
++            valid_widths: WidthRange::empty(),
++        }))
++    }
++
++    fn push_wrapped_range(&mut self, range: Range<usize>) -> Result<(), WrapBuildError> {
++        let next_extra = if self.wrapped_lines.is_empty() {
++            0
++        } else {
++            self.extra_bytes.saturating_add(EXTRA_WRAP_ROW_BYTES)
++        };
++        if next_extra > self.budget_bytes {
++            return Err(WrapBuildError::MemoryBudgetExceeded {
++                estimated_bytes: next_extra,
++                budget_bytes: self.budget_bytes,
++            });
++        }
++        self.wrapped_lines
++            .try_reserve(1)
++            .map_err(|_| WrapBuildError::AllocationFailed)?;
++        self.wrapped_lines.push(range);
++        self.extra_bytes = next_extra;
++        Ok(())
++    }
++}
++
++/// Self-contained, `Send` snapshot of everything needed to soft-wrap a document off the UI thread.
++pub struct AsyncWrapSnapshot {
++    pub(super) text: Rope,
++    pub(super) document_revision: u64,
++    pub(super) layout_version: u64,
++    pub(super) scale_bits: u32,
++    pub(super) wrap_width: Pixels,
++    pub(super) wrapping_indent: WrappingIndent,
++    pub(super) tab_stop: f64,
++    pub(super) monospace: Option<Arc<MonospaceWidths>>,
++    pub(super) ascii_advance: f64,
++    pub(super) cjk: CjkAdvances,
++    pub(super) known_chars: HashMap<char, f64>,
++    pub(super) guarded_ranges: Vec<Range<usize>>,
++    pub(super) total_lines: usize,
++}
++
++/// Precomputed soft-wrap tree produced off the UI thread and ready for bounded fallback
++/// resolution, off-thread tree merge, and O(1) atomic UI installation.
++pub struct PrecomputedWrap {
++    pub(super) document_revision: u64,
++    pub(super) layout_version: u64,
++    pub(super) scale_bits: u32,
++    pub(super) wrap_width: Pixels,
++    pub(super) wrapping_indent: WrappingIndent,
++    pub(super) tree: SumTree<LineItem>,
++    pub(super) fallback_rows: Vec<usize>,
++    pub(super) fallback_cursor: usize,
++    pub(super) resolved_fallbacks: Vec<(usize, LineItem)>,
++    pub(super) active_long_line: Option<LongLineWrapCursor>,
++    pub(super) tracked_bytes: usize,
++}
++
++impl Drop for PrecomputedWrap {
++    fn drop(&mut self) {
++        if self.tracked_bytes > 0 {
++            release_wrap_bytes(self.tracked_bytes);
++            self.tracked_bytes = 0;
++        }
++    }
++}
++
++impl PrecomputedWrap {
++    /// Document revision this wrap was computed against.
++    pub fn document_revision(&self) -> u64 {
++        self.document_revision
++    }
++
++    /// Layout version (font, size, tab size, indent, DPI, spans, inlays) captured at start.
++    pub fn layout_version(&self) -> u64 {
++        self.layout_version
++    }
++
++    /// Display scale factor bits captured at start.
++    pub fn scale_bits(&self) -> u32 {
++        self.scale_bits
++    }
++
++    /// Wrap width in logical pixels this tree targets.
++    pub fn wrap_width(&self) -> Pixels {
++        self.wrap_width
++    }
++
++    /// Estimated bytes reserved by this tree.
++    pub fn estimated_bytes(&self) -> usize {
++        self.tracked_bytes
++    }
++
++    /// Total rare lines requiring UI-thread platform shaping (emoji, RTL, spans, inlays).
++    pub fn fallback_row_count(&self) -> usize {
++        self.fallback_rows.len()
++    }
++
++    /// Fallback rows already shaped on the UI thread.
++    pub fn fallback_done_count(&self) -> usize {
++        self.fallback_cursor
++    }
++
++    /// Remaining fallback rows still awaiting time-budgeted UI shaping.
++    pub fn fallback_remaining(&self) -> usize {
++        self.fallback_rows.len().saturating_sub(self.fallback_cursor)
++    }
++
++    /// True when resolved fallback items must be merged back into `tree` on a background thread
++    /// before O(1) UI installation.
++    pub fn needs_background_merge(&self) -> bool {
++        self.fallback_remaining() == 0
++            && self.active_long_line.is_none()
++            && !self.resolved_fallbacks.is_empty()
++    }
++
++    /// True when the tree is completely finalized and ready for O(1) UI installation.
++    pub fn is_ready(&self) -> bool {
++        self.fallback_remaining() == 0
++            && self.active_long_line.is_none()
++            && self.resolved_fallbacks.is_empty()
++    }
++
++    /// Merge all UI-resolved fallback `LineItem`s into `self.tree` on a background thread in a
++    /// single sorted forward `SumTree` pass, polling `cancel` periodically so large merges abort
++    /// promptly without touching the UI thread.
++    pub fn merge_resolved_fallbacks(mut self, cancel: &AtomicBool) -> Option<Self> {
++        if self.resolved_fallbacks.is_empty() {
++            return Some(self);
++        }
++        let resolved = std::mem::take(&mut self.resolved_fallbacks);
++        let mut cursor = self.tree.cursor::<super::BufferRows>(&());
++        let mut new_tree = SumTree::new(&());
++        let mut step = 0usize;
++        for (row, item) in resolved {
++            if step % PROGRESS_STRIDE_LINES == 0 && cancel.load(Ordering::Relaxed) {
++                return None;
++            }
++            new_tree.append(
++                cursor.slice(&super::BufferRows(row), sum_tree::Bias::Right),
++                &(),
++            );
++            cursor.seek_forward(&super::BufferRows(row + 1), sum_tree::Bias::Right);
++            new_tree.push(item, &());
++            step += 1;
++        }
++        if cancel.load(Ordering::Relaxed) {
++            return None;
++        }
++        new_tree.append(cursor.suffix(), &());
++        drop(cursor);
++        self.tree = new_tree;
++        self.fallback_rows.clear();
++        self.fallback_rows.shrink_to_fit();
++        self.fallback_cursor = 0;
++        Some(self)
++    }
++
++    pub(super) fn take_tree_and_bytes(mut self) -> (SumTree<LineItem>, usize) {
++        let tree = std::mem::replace(&mut self.tree, SumTree::new(&()));
++        let bytes = std::mem::take(&mut self.tracked_bytes);
++        (tree, bytes)
++    }
++}
++
++/// Bounded grapheme-safe wrapper for a single oversized fallback line (> 8 KiB) that checks
++/// carry-over overflows strictly and never splits ZWJ/flag/combining grapheme clusters.
++#[cfg(test)]
++pub(super) fn wrap_oversized_fallback_line(
++    line_str: &str,
++    wrap_width: Pixels,
++    wrapping_indent: WrappingIndent,
++    sample_px_per_char: f64,
++) -> LineItem {
++    let rope = Rope::from(line_str);
++    let mut cursor = LongLineWrapCursor::new(0, line_str.len(), MAX_WRAP_TREE_BYTES);
++    let char_w = sample_px_per_char.max(1.0);
++    cursor
++        .step(
++            rope.slice(..),
++            wrap_width,
++            wrapping_indent,
++            char_w * 4.0,
++            Some(char_w),
++            CjkAdvances {
++                ideograph: Some(char_w * 2.0),
++                punctuation: Some(char_w * 2.0),
++            },
++            &mut |g| {
++                let mut chars = g.chars();
++                if let Some(ch) = chars.next()
++                    && chars.next().is_none()
++                    && ch.is_ascii()
++                {
++                    char_w
++                } else {
++                    char_w * 2.0
++                }
++            },
++            None,
++            None,
++        )
++        .ok()
++        .flatten()
++        .unwrap_or_else(|| identity_line_item(line_str.len()))
++}
++
++impl AsyncWrapSnapshot {
++    /// Total logical lines in the snapshot.
++    pub fn total_lines(&self) -> usize {
++        self.total_lines
++    }
++
++    /// Target wrap width in logical pixels.
++    pub fn wrap_width(&self) -> Pixels {
++        self.wrap_width
++    }
++
++    /// Document revision captured by this snapshot.
++    pub fn document_revision(&self) -> u64 {
++        self.document_revision
++    }
++
++    /// Layout version captured by this snapshot.
++    pub fn layout_version(&self) -> u64 {
++        self.layout_version
++    }
++
++    /// True when the active font passed monospace verification and can wrap off the UI thread.
++    pub fn is_fast_monospace(&self) -> bool {
++        self.monospace.is_some()
++    }
++
++    /// Build the wrap tree with hard memory budget checks and fallible allocation.
++    pub fn build_checked(
++        self,
++        progress: &AtomicUsize,
++        cancel: &AtomicBool,
++    ) -> Result<PrecomputedWrap, WrapBuildError> {
++        let monospace = self.monospace.ok_or(WrapBuildError::UnsupportedFont)?;
++        let wrap_width = self.wrap_width.max(px(1.));
++        let wrap_w_f64 = f64::from(f32::from(wrap_width));
++        let ascii_adv = self.ascii_advance.max(1.0);
++        let max_ascii_fit = max_fitting_ascii_len(&monospace, wrap_width);
++
++        // Reject pathological line counts (e.g. 32 MiB of `"a\n"` = 16.8M lines) BEFORE allocating.
++        let base_est = estimate_base_wrap_bytes(self.total_lines).ok_or(
++            WrapBuildError::MemoryBudgetExceeded {
++                estimated_bytes: usize::MAX,
++                budget_bytes: MAX_WRAP_TREE_BYTES,
++            },
++        )?;
++        let mut reservation = WrapBytesGuard::new();
++        reservation.reserve(base_est)?;
++
++        let mut tree = SumTree::new(&());
++        let mut batch = Vec::new();
++        batch
++            .try_reserve(self.total_lines.min(TREE_BATCH_SIZE))
++            .map_err(|_| WrapBuildError::AllocationFailed)?;
++        let mut fallback_rows = Vec::new();
++        let mut scratch = WrapScratch::default();
++        let mut prefix = Vec::new();
++        let mut tabs = Vec::new();
++        let mut guard_idx = 0usize;
++        let mut counted_rows = 0usize;
++
++        for (row, (line_start, line_str)) in LinesFrom::new(&self.text, 0).enumerate() {
++            if row % PROGRESS_STRIDE_LINES == 0 {
++                if cancel.load(Ordering::Relaxed) {
++                    return Err(WrapBuildError::Canceled);
++                }
++                progress.store(row, Ordering::Relaxed);
++            }
++            counted_rows = row + 1;
++
++            let line_end = line_start + line_str.len();
++            while guard_idx < self.guarded_ranges.len()
++                && self.guarded_ranges[guard_idx].end < line_start
++            {
++                guard_idx += 1;
++            }
++            let has_guard = self
++                .guarded_ranges
++                .get(guard_idx)
++                .is_some_and(|r| r.start <= line_end && r.end >= line_start);
++            let item = if has_guard {
++                fallback_rows
++                    .try_reserve(1)
++                    .map_err(|_| WrapBuildError::AllocationFailed)?;
++                fallback_rows.push(row);
++                identity_line_item(line_str.len())
++            } else if line_str.is_empty() {
++                LineItem {
++                    len: 0,
++                    indent: 0,
++                    wrapped_lines: smallvec::smallvec![0..0],
++                    valid_widths: WidthRange::all(),
++                }
++            } else if is_printable_ascii(&line_str) {
++                if line_str.len() <= max_ascii_fit {
++                    let line_w = monospace
++                        .width(line_str.len())
++                        .unwrap_or_else(|| px((line_str.len() as f64 * ascii_adv) as f32));
++                    let mut valid_widths = WidthRange::all();
++                    valid_widths.fits(line_w, wrap_width, px(0.));
++                    LineItem {
++                        len: line_str.len(),
++                        indent: 0,
++                        wrapped_lines: smallvec::smallvec![0..line_str.len()],
++                        valid_widths,
++                    }
++                } else if line_str.len() <= MAX_UNICODE_LINEBREAK_BYTES {
++                    wrap_ascii_line_item(
++                        &line_str,
++                        wrap_width,
++                        self.wrapping_indent,
++                        &mut scratch,
++                        &monospace,
++                        ascii_adv,
++                    )
++                } else {
++                    let remaining_budget = MAX_WRAP_TREE_BYTES.saturating_sub(reservation.bytes());
++                    wrap_long_ascii_chunked(
++                        &line_str,
++                        wrap_w_f64,
++                        self.wrapping_indent,
++                        ascii_adv,
++                        remaining_budget,
++                        cancel,
++                    )?
++                }
++            } else {
++                let remaining_budget = MAX_WRAP_TREE_BYTES.saturating_sub(reservation.bytes());
++                match try_wrap_fast_non_ascii(
++                    &line_str,
++                    wrap_width,
++                    wrap_w_f64,
++                    self.wrapping_indent,
++                    ascii_adv,
++                    self.tab_stop,
++                    self.cjk,
++                    &self.known_chars,
++                    remaining_budget,
++                    &mut scratch,
++                    &mut prefix,
++                    &mut tabs,
++                    cancel,
++                )? {
++                    Some(item) => item,
++                    None => {
++                        fallback_rows
++                            .try_reserve(1)
++                            .map_err(|_| WrapBuildError::AllocationFailed)?;
++                        fallback_rows.push(row);
++                        identity_line_item(line_str.len())
++                    }
++                }
++            };
++
++            let extra = item
++                .wrapped_lines
++                .len()
++                .saturating_sub(1)
++                .saturating_mul(EXTRA_WRAP_ROW_BYTES);
++            reservation.reserve(extra)?;
++            if row >= self.total_lines {
++                reservation.reserve(base_line_item_bytes())?;
++            }
++            batch.push(item);
++            if batch.len() >= TREE_BATCH_SIZE {
++                tree.extend(batch.drain(..), &());
++            }
++        }
++
++        if !batch.is_empty() {
++            tree.extend(batch.drain(..), &());
++        }
++        if cancel.load(Ordering::Relaxed) {
++            return Err(WrapBuildError::Canceled);
++        }
++        // Reconcile reservation with exact root summary formula so incremental edits & drops stay exact.
++        let exact = tree_summary_estimated_bytes(tree.summary());
++        if exact < reservation.bytes() {
++            reservation.release_some(reservation.bytes() - exact);
++        } else if exact > reservation.bytes() {
++            reservation.reserve(exact - reservation.bytes())?;
++        }
++        let _ = counted_rows;
++        progress.store(self.total_lines, Ordering::Relaxed);
++        Ok(PrecomputedWrap {
++            document_revision: self.document_revision,
++            layout_version: self.layout_version,
++            scale_bits: self.scale_bits,
++            wrap_width,
++            wrapping_indent: self.wrapping_indent,
++            tree,
++            fallback_rows,
++            fallback_cursor: 0,
++            resolved_fallbacks: Vec::new(),
++            active_long_line: None,
++            tracked_bytes: reservation.into_bytes(),
++        })
++    }
++
++    /// Wrap the full snapshot on a background thread, returning `None` on cancel or error.
++    pub fn build(
++        self,
++        progress: &AtomicUsize,
++        cancel: &AtomicBool,
++    ) -> Option<PrecomputedWrap> {
++        self.build_checked(progress, cancel).ok()
++    }
++}
++
++fn identity_line_item(len: usize) -> LineItem {
++    LineItem {
++        len,
++        indent: 0,
++        wrapped_lines: smallvec::smallvec![0..len],
++        valid_widths: WidthRange::empty(),
++    }
++}
++
++fn max_fitting_ascii_len(monospace: &MonospaceWidths, wrap_width: Pixels) -> usize {
++    let mut lo = 0usize;
++    let mut hi = TABLE_CHARS;
++    while lo < hi {
++        let mid = lo + (hi - lo).div_ceil(2);
++        if monospace.width(mid).is_some_and(|w| w <= wrap_width) {
++            lo = mid;
++        } else {
++            hi = mid - 1;
++        }
++    }
++    lo
++}
++
++fn wrap_ascii_line_item(
++    line_str: &str,
++    wrap_width: Pixels,
++    wrapping_indent: WrappingIndent,
++    scratch: &mut WrapScratch,
++    monospace: &MonospaceWidths,
++    ascii_adv: f64,
++) -> LineItem {
++    let mut wrap_slice = |slice: &str, width: Pixels| {
++        monospace_wrap(slice, width, wrapping_indent, scratch, monospace, |s| {
++            px((s.len() as f64 * ascii_adv) as f32)
++        })
++    };
++    assemble_line_item(line_str, wrap_width, wrapping_indent, &mut wrap_slice)
++}
++
++#[allow(clippy::too_many_arguments)]
++fn try_wrap_fast_non_ascii(
++    line_str: &str,
++    wrap_width: Pixels,
++    wrap_w_f64: f64,
++    wrapping_indent: WrappingIndent,
++    ascii_adv: f64,
++    tab_stop: f64,
++    cjk: CjkAdvances,
++    known_chars: &HashMap<char, f64>,
++    remaining_budget: usize,
++    scratch: &mut WrapScratch,
++    prefix: &mut Vec<f64>,
++    tabs: &mut Vec<usize>,
++    cancel: &AtomicBool,
++) -> Result<Option<LineItem>, WrapBuildError> {
++    if tab_stop <= 0.0 && line_str.contains('\t') {
++        return Ok(None);
++    }
++
++    // Ultra-long non-ASCII lines use bounded chunked wrapping without building a huge prefix Vec.
++    if line_str.len() > MAX_UNICODE_LINEBREAK_BYTES {
++        return wrap_long_non_ascii_chunked(
++            line_str,
++            wrap_w_f64,
++            wrapping_indent,
++            ascii_adv,
++            tab_stop,
++            cjk,
++            known_chars,
++            remaining_budget,
++            cancel,
++        );
++    }
++
++    prefix.clear();
++    tabs.clear();
++    prefix
++        .try_reserve(line_str.len().saturating_add(1).saturating_sub(prefix.len()))
++        .map_err(|_| WrapBuildError::AllocationFailed)?;
++    prefix.push(0.0);
++    let mut sum = 0.0;
++    for (offset, c) in line_str.char_indices() {
++        if c == '\t' {
++            tabs.push(offset);
++        } else if matches!(c, ' '..='~') {
++            sum += ascii_adv;
++        } else if is_cjk_ideograph(c) {
++            let Some(adv) = cjk.ideograph else {
++                return Ok(None);
++            };
++            sum += adv;
++        } else if is_cjk_fullwidth_punct(c) {
++            let Some(adv) = cjk.punctuation else {
++                return Ok(None);
++            };
++            sum += adv;
++        } else if let Some(&adv) = known_chars.get(&c) {
++            sum += adv;
++        } else {
++            return Ok(None);
++        }
++        for _ in 0..c.len_utf8() {
++            prefix.push(sum);
++        }
++    }
++
++    let widths = LineWidths::from_parts(prefix, tabs, tab_stop);
++    let total_w = widths.width(0..line_str.len());
++    if total_w <= wrap_width {
++        let mut valid_widths = WidthRange::all();
++        valid_widths.fits(total_w, wrap_width, px(0.));
++        return Ok(Some(LineItem {
++            len: line_str.len(),
++            indent: 0,
++            wrapped_lines: smallvec::smallvec![0..line_str.len()],
++            valid_widths,
++        }));
++    }
++
++    let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
++    let mut prev_boundary_ix = 0;
++    let mut indent_chars = 0u32;
++    let mut valid_widths = WidthRange::all();
++    match wrapping_indent {
++        WrappingIndent::Same => {
++            let measured = fast_wrap(line_str, wrap_width, WrappingIndent::Same, scratch, &widths);
++            valid_widths.intersect(measured.valid_widths);
++            for b in measured.boundaries {
++                wrapped_lines.push(prev_boundary_ix..b.ix);
++                prev_boundary_ix = b.ix;
++                indent_chars = b.next_indent;
++            }
++        }
++        WrappingIndent::None => {
++            let first = fast_wrap(line_str, wrap_width, WrappingIndent::None, scratch, &widths);
++            valid_widths.intersect(first.valid_widths);
++            for b in first.boundaries {
++                wrapped_lines.push(prev_boundary_ix..b.ix);
++                prev_boundary_ix = b.ix;
++            }
++        }
++    }
++    if prev_boundary_ix < line_str.len() || prev_boundary_ix == 0 {
++        wrapped_lines.push(prev_boundary_ix..line_str.len());
++    }
++    Ok(Some(LineItem {
++        len: line_str.len(),
++        indent: indent_chars,
++        wrapped_lines,
++        valid_widths,
++    }))
++}
++
++fn assemble_line_item(
++    line_str: &str,
++    wrap_width: Pixels,
++    wrapping_indent: WrappingIndent,
++    wrap_slice: &mut impl FnMut(&str, Pixels) -> super::wrap_width::MeasuredWrap,
++) -> LineItem {
++    let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
++    let mut prev_boundary_ix = 0;
++    let mut indent_chars = 0;
++    let mut valid_widths = WidthRange::all();
++    match wrapping_indent {
++        WrappingIndent::Same => {
++            let measured = wrap_slice(line_str, wrap_width);
++            valid_widths.intersect(measured.valid_widths);
++            for boundary in measured.boundaries {
++                wrapped_lines.push(prev_boundary_ix..boundary.ix);
++                prev_boundary_ix = boundary.ix;
++                indent_chars = boundary.next_indent;
++            }
++        }
++        WrappingIndent::None => {
++            let boundaries = wrap_slice(line_str, wrap_width);
++            valid_widths.intersect(boundaries.valid_widths);
++            if let Some(first_ix) = boundaries.boundaries.first().map(|b| b.ix) {
++                wrapped_lines.push(prev_boundary_ix..first_ix);
++                prev_boundary_ix = first_ix;
++
++                let continuation = wrap_slice(&line_str[first_ix..], wrap_width);
++                valid_widths.intersect(continuation.valid_widths);
++                for boundary in continuation.boundaries {
++                    let ix = first_ix + boundary.ix;
++                    wrapped_lines.push(prev_boundary_ix..ix);
++                    prev_boundary_ix = ix;
++                }
++            }
++        }
++    }
++    if prev_boundary_ix < line_str.len() || prev_boundary_ix == 0 {
++        wrapped_lines.push(prev_boundary_ix..line_str.len());
++    }
++    LineItem {
++        len: line_str.len(),
++        indent: indent_chars,
++        wrapped_lines,
++        valid_widths,
++    }
++}
++
++fn is_ascii_soft_break(b: u8) -> bool {
++    matches!(b, b' ' | b',' | b';' | b':' | b'/' | b'\\' | b']' | b'}' | b')' | b'-')
++}
++
++/// O(N) chunked wrapper for ultra-long printable ASCII lines (> 16 KiB) with zero huge scratch
++/// allocations, budget enforcement, and frequent cancellation polling.
++fn wrap_long_ascii_chunked(
++    line_str: &str,
++    wrap_w_f64: f64,
++    wrapping_indent: WrappingIndent,
++    ascii_adv: f64,
++    remaining_budget: usize,
++    cancel: &AtomicBool,
++) -> Result<LineItem, WrapBuildError> {
++    let bytes = line_str.as_bytes();
++    let indent = if wrapping_indent == WrappingIndent::Same {
++        bytes
++            .iter()
++            .take_while(|&&b| b == b' ')
++            .count()
++            .min(gpui::LineWrapper::MAX_INDENT as usize)
++    } else {
++        0
++    };
++    let max_first_cols = ((wrap_w_f64 / ascii_adv).floor() as usize).max(1);
++    let cont_w = (wrap_w_f64 - indent as f64 * ascii_adv).max(ascii_adv);
++    let max_cont_cols = ((cont_w / ascii_adv).floor() as usize).max(1);
++
++    let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
++    let mut start = 0usize;
++    let mut visual_rows = 0usize;
++    let mut extra_bytes = 0usize;
++    while start < bytes.len() {
++        if visual_rows % PROGRESS_STRIDE_LINES == 0 && cancel.load(Ordering::Relaxed) {
++            return Err(WrapBuildError::Canceled);
++        }
++        let max_cols = if start == 0 {
++            max_first_cols
++        } else {
++            max_cont_cols
++        };
++        let limit = (start + max_cols).min(bytes.len());
++        let end = if limit == bytes.len() {
++            bytes.len()
++        } else {
++            let search_floor = start + (max_cols / 2).max(1);
++            let mut chosen = limit;
++            if search_floor < limit {
++                for ix in (search_floor..limit).rev() {
++                    if is_ascii_soft_break(bytes[ix]) && (start != 0 || ix + 1 > indent) {
++                        chosen = ix + 1;
++                        break;
++                    }
++                }
++            }
++            chosen.max((start + 1).min(bytes.len()))
++        };
++        if !wrapped_lines.is_empty() {
++            extra_bytes = extra_bytes.saturating_add(EXTRA_WRAP_ROW_BYTES);
++            if extra_bytes > remaining_budget {
++                return Err(WrapBuildError::MemoryBudgetExceeded {
++                    estimated_bytes: extra_bytes,
++                    budget_bytes: remaining_budget,
++                });
++            }
++        }
++        wrapped_lines
++            .try_reserve(1)
++            .map_err(|_| WrapBuildError::AllocationFailed)?;
++        wrapped_lines.push(start..end);
++        start = end;
++        visual_rows += 1;
++    }
++    if wrapped_lines.is_empty() {
++        wrapped_lines.push(0..bytes.len());
++    }
++    Ok(LineItem {
++        len: bytes.len(),
++        indent: if wrapped_lines.len() > 1 {
++            indent as u32
++        } else {
++            0
++        },
++        wrapped_lines,
++        valid_widths: WidthRange::empty(),
++    })
++}
++
++/// O(N) chunked wrapper for ultra-long non-ASCII lines (> 16 KiB) using strict carry-over
++/// overflow checking so carried-over text after a soft break can never overflow a row.
++#[allow(clippy::too_many_arguments)]
++fn wrap_long_non_ascii_chunked(
++    line_str: &str,
++    wrap_w_f64: f64,
++    wrapping_indent: WrappingIndent,
++    ascii_adv: f64,
++    tab_stop: f64,
++    cjk: CjkAdvances,
++    known_chars: &HashMap<char, f64>,
++    remaining_budget: usize,
++    cancel: &AtomicBool,
++) -> Result<Option<LineItem>, WrapBuildError> {
++    let indent = if wrapping_indent == WrappingIndent::Same {
++        line_str
++            .chars()
++            .take_while(|&c| c == ' ')
++            .count()
++            .min(gpui::LineWrapper::MAX_INDENT as usize)
++    } else {
++        0
++    };
++    let indent_w = indent as f64 * ascii_adv;
++    let mut wrapped_lines = SmallVec::<[Range<usize>; 1]>::new();
++    let mut row_tokens: Vec<WrapToken> = Vec::new();
++    let mut row_start = 0usize;
++    let mut row_w = 0.0f64;
++    let mut last_break_idx: Option<usize> = None;
++    let mut visual_rows = 0usize;
++    let mut extra_bytes = 0usize;
++
++    for (idx, ch) in line_str.char_indices() {
++        let ch_end = idx + ch.len_utf8();
++        let is_tab = ch == '\t';
++        let raw_w = if is_tab {
++            0.0
++        } else if matches!(ch, ' '..='~') {
++            ascii_adv
++        } else if is_cjk_ideograph(ch) {
++            let Some(a) = cjk.ideograph else {
++                return Ok(None);
++            };
++            a
++        } else if is_cjk_fullwidth_punct(ch) {
++            let Some(a) = cjk.punctuation else {
++                return Ok(None);
++            };
++            a
++        } else if let Some(&a) = known_chars.get(&ch) {
++            a
++        } else {
++            return Ok(None);
++        };
++        let is_break = (ch.is_ascii() && is_ascii_soft_break(ch as u8))
++            || matches!(ch, '，' | '。' | '、' | '；' | '：');
++        let mut avail = if row_start == 0 {
++            wrap_w_f64
++        } else {
++            (wrap_w_f64 - indent_w).max(ascii_adv)
++        };
++        let mut step_w = if is_tab {
++            next_tab_stop(row_w, tab_stop) - row_w
++        } else {
++            raw_w
++        };
++
++        while !row_tokens.is_empty() && row_w + step_w > avail {
++            if visual_rows % PROGRESS_STRIDE_LINES == 0 && cancel.load(Ordering::Relaxed) {
++                return Err(WrapBuildError::Canceled);
++            }
++            let cut_tok_end = last_break_idx
++                .filter(|&b_ix| {
++                    let byte = row_tokens[b_ix].end;
++                    byte > row_start && (row_start != 0 || byte > indent)
++                })
++                .map_or(row_tokens.len(), |b_ix| b_ix + 1);
++            let cut_byte = row_tokens[cut_tok_end - 1].end;
++            if !wrapped_lines.is_empty() {
++                extra_bytes = extra_bytes.saturating_add(EXTRA_WRAP_ROW_BYTES);
++                if extra_bytes > remaining_budget {
++                    return Err(WrapBuildError::MemoryBudgetExceeded {
++                        estimated_bytes: extra_bytes,
++                        budget_bytes: remaining_budget,
++                    });
++                }
++            }
++            wrapped_lines
++                .try_reserve(1)
++                .map_err(|_| WrapBuildError::AllocationFailed)?;
++            wrapped_lines.push(row_start..cut_byte);
++            visual_rows += 1;
++            row_start = cut_byte;
++            row_tokens.drain(..cut_tok_end);
++            let (next_w, next_break) = recompute_wrap_tokens(&row_tokens, tab_stop);
++            row_w = next_w;
++            last_break_idx = next_break;
++            avail = (wrap_w_f64 - indent_w).max(ascii_adv);
++            step_w = if is_tab {
++                next_tab_stop(row_w, tab_stop) - row_w
++            } else {
++                raw_w
++            };
++        }
++
++        row_tokens.push(WrapToken {
++            end: ch_end,
++            is_tab,
++            base_w: raw_w,
++            is_break,
++        });
++        row_w += step_w;
++        if is_break {
++            last_break_idx = Some(row_tokens.len() - 1);
++        }
++    }
++    if row_start < line_str.len() || wrapped_lines.is_empty() {
++        wrapped_lines
++            .try_reserve(1)
++            .map_err(|_| WrapBuildError::AllocationFailed)?;
++        wrapped_lines.push(row_start..line_str.len());
++    }
++    Ok(Some(LineItem {
++        len: line_str.len(),
++        indent: if wrapped_lines.len() > 1 {
++            indent as u32
++        } else {
++            0
++        },
++        wrapped_lines,
++        valid_widths: WidthRange::empty(),
++    }))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::input::RopeExt;
++
++    const ASCII_ADV: f64 = 7.5;
++    const CJK_ADV: f64 = 14.0;
++
++    fn synthetic_monospace() -> Arc<MonospaceWidths> {
++        let starts = |text: &str| {
++            let mut x = 0.0;
++            let mut out = vec![px(0.)];
++            for _ in text.chars() {
++                x += ASCII_ADV;
++                out.push(px(x as f32));
++            }
++            out
++        };
++        let measure = |text: &str| px((text.chars().count() as f64 * ASCII_ADV) as f32);
++        Arc::new(MonospaceWidths::detect(starts, measure).unwrap())
++    }
++
++    fn make_snapshot(text: &str, wrap_width: Pixels) -> AsyncWrapSnapshot {
++        let rope = Rope::from(text);
++        AsyncWrapSnapshot {
++            total_lines: rope.lines_len(),
++            text: rope,
++            document_revision: 7,
++            layout_version: 3,
++            scale_bits: 1.0_f32.to_bits(),
++            wrap_width,
++            wrapping_indent: WrappingIndent::Same,
++            tab_stop: ASCII_ADV * 4.0,
++            monospace: Some(synthetic_monospace()),
++            ascii_advance: ASCII_ADV,
++            cjk: CjkAdvances {
++                ideograph: Some(CJK_ADV),
++                punctuation: Some(CJK_ADV),
++            },
++            known_chars: HashMap::new(),
++            guarded_ranges: Vec::new(),
++        }
++    }
++
++    #[test]
++    fn builds_ascii_cjk_and_flags_emoji_fallback_rows() {
++        let doc = "short ascii\n\
++            [26/12/29-18:51:29 016][MQTT] {\"payload\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n\
++            中文日志消息测试自动换行超宽分段展示内容\n\
++            has emoji 🚀 fallback\n";
++        let snap = make_snapshot(doc, px(150.));
++        let progress = AtomicUsize::new(0);
++        let cancel = AtomicBool::new(false);
++        let built = snap
++            .build_checked(&progress, &cancel)
++            .expect("wrap should complete");
++
++        assert_eq!(built.document_revision, 7);
++        assert_eq!(built.layout_version, 3);
++        assert_eq!(built.fallback_rows, vec![3]);
++        assert_eq!(progress.load(Ordering::Relaxed), 5);
++        assert_eq!(built.tree.summary().buffer_rows, 5);
++        assert!(built.tree.summary().wrap_rows > 5);
++
++        let items: Vec<&LineItem> = built.tree.iter().collect();
++        assert_eq!(items[0].lines_len(), 1);
++        assert!(items[1].lines_len() >= 3);
++        assert!(items[2].lines_len() >= 2);
++        for (row, line) in doc.split('\n').enumerate() {
++            let item = items[row];
++            assert_eq!(item.len(), line.len());
++            let mut pos = 0;
++            for r in &item.wrapped_lines {
++                assert_eq!(r.start, pos);
++                assert!(line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
++                pos = r.end;
++            }
++            assert_eq!(pos, line.len());
++        }
++    }
++
++    #[test]
++    fn cancellation_aborts_promptly_and_returns_err_canceled() {
++        let mut doc = String::new();
++        for i in 0..2000 {
++            doc.push_str(&format!("[{i}] {}\n", "payload,".repeat(30)));
++        }
++        let snap = make_snapshot(&doc, px(120.));
++        let progress = AtomicUsize::new(0);
++        let cancel = AtomicBool::new(true);
++        assert!(matches!(
++            snap.build_checked(&progress, &cancel),
++            Err(WrapBuildError::Canceled)
++        ));
++    }
++
++    #[test]
++    fn high_line_count_budget_rejects_before_allocating() {
++        let mut snap = make_snapshot("a\n", px(120.));
++        snap.total_lines = 16_777_216; // simulates 32 MiB of "a\n"
++        let progress = AtomicUsize::new(0);
++        let cancel = AtomicBool::new(false);
++        assert!(matches!(
++            snap.build_checked(&progress, &cancel),
++            Err(WrapBuildError::MemoryBudgetExceeded { .. })
++        ));
++    }
++
++    #[test]
++    fn carry_over_after_comma_before_cjk_never_overflows_row_width() {
++        // Prompt counterexample: width fits 10 ASCII chars; comma + 9 ASCII + 2-cell CJK + tail.
++        let mut line = String::from(",123456789中");
++        line.push_str(&"x".repeat(20_000));
++        let item = wrap_oversized_fallback_line(&line, px(10.0), WrappingIndent::None, 1.0);
++        let mut pos = 0;
++        for r in &item.wrapped_lines {
++            assert_eq!(r.start, pos);
++            let seg = &line[r.clone()];
++            let w: f64 = seg
++                .graphemes(true)
++                .map(|g| if g.is_ascii() { 1.0 } else { 2.0 })
++                .sum();
++            assert!(
++                w <= 10.0 + 1e-6 || seg.graphemes(true).count() == 1,
++                "overflowed width 10.0: seg={seg:?} width={w}"
++            );
++            pos = r.end;
++        }
++        assert_eq!(pos, line.len());
++
++        // Same counterexample in wrap_long_non_ascii_chunked.
++        let cancel = AtomicBool::new(false);
++        let item2 = wrap_long_non_ascii_chunked(
++            &line,
++            10.0,
++            WrappingIndent::None,
++            1.0,
++            4.0,
++            CjkAdvances {
++                ideograph: Some(2.0),
++                punctuation: Some(2.0),
++            },
++            &HashMap::new(),
++            MAX_WRAP_TREE_BYTES,
++            &cancel,
++        )
++        .unwrap()
++        .unwrap();
++        let mut pos2 = 0;
++        for r in &item2.wrapped_lines {
++            assert_eq!(r.start, pos2);
++            let seg = &line[r.clone()];
++            let w: f64 = seg
++                .chars()
++                .map(|c| if c.is_ascii() { 1.0 } else { 2.0 })
++                .sum();
++            assert!(
++                w <= 10.0 + 1e-6 || seg.chars().count() == 1,
++                "chunked non-ASCII overflowed width 10.0: seg={seg:?} width={w}"
++            );
++            pos2 = r.end;
++        }
++        assert_eq!(pos2, line.len());
++    }
++
++    #[test]
++    fn ultra_long_single_line_wraps_in_bounded_time_without_panic() {
++        let huge = "ab,".repeat(40_000); // 120 KB single ASCII line
++        let snap = make_snapshot(&huge, px(300.));
++        let progress = AtomicUsize::new(0);
++        let cancel = AtomicBool::new(false);
++        let built = snap.build_checked(&progress, &cancel).expect("huge line wraps");
++        assert!(built.fallback_rows.is_empty());
++        let item = built.tree.iter().next().unwrap();
++        assert!(item.lines_len() > 2000);
++        assert_eq!(item.wrapped_lines.last().unwrap().end, huge.len());
++    }
++
++    #[test]
++    fn directwrite_cumulative_drift_still_passes_monospace_detect() {
++        let base_adv = 7.200_000_286_102_295_f64;
++        let table_starts = |text: &str| {
++            let mut out = vec![px(0.)];
++            for ix in 1..=text.len() {
++                let drift = if text.as_bytes()[0] != b'0' {
++                    (ix as f64) * 3e-5
++                } else {
++                    0.0
++                };
++                out.push(px((ix as f64 * base_adv + drift) as f32));
++            }
++            out
++        };
++        let measure = |text: &str| *table_starts(text).last().unwrap();
++        assert!(
++            MonospaceWidths::detect(table_starts, measure).is_some(),
++            "JetBrains Mono DirectWrite rounding drift must keep monospace fast path active"
++        );
++    }
++
++    #[test]
++    fn long_line_cursor_never_splits_zwj_or_combining_clusters() {
++        let mut s = String::from("12345678");
++        s.push_str("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}");
++        s.push_str("e\u{0301}");
++        s.push_str("\u{1F1E8}\u{1F1F3}");
++        s.push_str(&"x".repeat(4096));
++        let item = wrap_oversized_fallback_line(&s, px(10.0), WrappingIndent::None, 1.0);
++        let mut pos = 0;
++        for r in &item.wrapped_lines {
++            assert_eq!(r.start, pos);
++            let seg = &s[r.clone()];
++            assert!(
++                !seg.starts_with('\u{200D}')
++                    && !seg.starts_with('\u{0301}')
++                    && !seg.ends_with('\u{200D}'),
++                "grapheme cluster split: {seg:?}"
++            );
++            pos = r.end;
++        }
++        assert_eq!(pos, s.len());
++    }
++
++    #[test]
++    fn long_line_cursor_clamps_multibyte_chunk_boundaries_without_panic() {
++        // Every character is 3-byte CJK or 4-byte emoji so fixed byte windows (2048 + 256)
++        // land strictly inside multi-byte UTF-8 sequences.
++        let mut s = String::with_capacity(12_000);
++        for i in 0..1500 {
++            if i % 3 == 0 {
++                s.push_str("🚀");
++            } else {
++                s.push_str("中");
++            }
++        }
++        assert!(s.len() > LONG_LINE_CHUNK_BYTES + LONG_LINE_LOOKAHEAD_BYTES);
++        let item = wrap_oversized_fallback_line(&s, px(80.0), WrappingIndent::None, 7.0);
++        let mut pos = 0;
++        for r in &item.wrapped_lines {
++            assert_eq!(r.start, pos);
++            assert!(s.is_char_boundary(r.start) && s.is_char_boundary(r.end));
++            pos = r.end;
++        }
++        assert_eq!(pos, s.len());
++    }
++
++    #[test]
++    fn estimate_base_wrap_bytes_covers_real_sum_tree_leaf_slots_and_summaries() {
++        let max_leaf = 2 * sum_tree::TREE_BASE;
++        let leaf_min = size_of::<super::super::LineSummary>()
++            + max_leaf * (size_of::<LineItem>() + size_of::<super::super::LineSummary>());
++        let typical_fill = (max_leaf * 3 / 4).max(1);
++        let conservative_per_line = leaf_min.div_ceil(typical_fill);
++
++        let lines = 10_000usize;
++        let est = estimate_base_wrap_bytes(lines).expect("10k lines estimate");
++        assert!(
++            est >= lines * conservative_per_line,
++            "estimate_base_wrap_bytes({lines}) = {est} underestimates real SumTree layout ({} B/line)",
++            conservative_per_line
++        );
++        let est_3_5m = estimate_base_wrap_bytes(3_500_000).expect("3.5M lines estimate");
++        assert!(
++            est_3_5m > MAX_WRAP_TREE_BYTES,
++            "3.5M lines estimate ({est_3_5m}) must exceed MAX_WRAP_TREE_BYTES ({MAX_WRAP_TREE_BYTES})"
++        );
++    }
++
++    #[test]
++    fn long_line_cursor_extends_across_chunk_boundary_for_over_256_byte_combining_cluster() {
++        // Construct a single grapheme cluster > 256 bytes (1 base char + 200 two-byte combining
++        // acute accents = 401 bytes) straddling the 2048-byte chunk boundary AND the 2304-byte
++        // default lookahead end, plus a second cluster > 2500 bytes (larger than an entire chunk!).
++        let cluster_401 = format!("e{}", "\u{0301}".repeat(200));
++        assert!(cluster_401.len() > LONG_LINE_LOOKAHEAD_BYTES);
++        let cluster_2601 = format!("a{}", "\u{0301}".repeat(1300));
++        assert!(cluster_2601.len() > LONG_LINE_CHUNK_BYTES + LONG_LINE_LOOKAHEAD_BYTES);
++
++        let mut s = "x".repeat(LONG_LINE_CHUNK_BYTES - 50);
++        let c1_start = s.len();
++        s.push_str(&cluster_401);
++        let c1_end = s.len();
++        s.push_str(&"y".repeat(200));
++        let c2_start = s.len();
++        s.push_str(&cluster_2601);
++        let c2_end = s.len();
++        s.push_str(&"z".repeat(300));
++
++        let item = wrap_oversized_fallback_line(&s, px(80.0), WrappingIndent::None, 7.0);
++        let mut pos = 0usize;
++        let mut saw_c1_intact = false;
++        let mut saw_c2_intact = false;
++        for r in &item.wrapped_lines {
++            assert_eq!(r.start, pos, "segments must form a contiguous cover of 0..len");
++            assert!(s.is_char_boundary(r.start) && s.is_char_boundary(r.end));
++            let seg = &s[r.clone()];
++            assert!(
++                !seg.starts_with('\u{0301}'),
++                "combining grapheme cluster was split at byte {}: {:?}",
++                r.start,
++                &seg[..seg.len().min(32)]
++            );
++            if r.start <= c1_start && r.end >= c1_end {
++                saw_c1_intact = true;
++            }
++            if r.start <= c2_start && r.end >= c2_end {
++                saw_c2_intact = true;
++            }
++            pos = r.end;
++        }
++        assert_eq!(pos, s.len());
++        assert!(saw_c1_intact, "401-byte combining cluster must remain intact in one row");
++        assert!(saw_c2_intact, "2601-byte combining cluster must remain intact in one row");
++    }
++}
+diff --git a/src/input/editor/display_map/text_wrapper/char_widths.rs b/src/input/editor/display_map/text_wrapper/char_widths.rs
+index a7bd141..e7b7cdc 100644
+--- a/src/input/editor/display_map/text_wrapper/char_widths.rs
++++ b/src/input/editor/display_map/text_wrapper/char_widths.rs
+@@ -308,6 +308,14 @@ impl CharWidths {
+         (summed - actual).abs() <= LINE_TOLERANCE.max(actual * LINE_TOLERANCE_RATIO)
+     }
+ 
++    /// Snapshot of verified per-character advances for background wrapping.
++    pub(super) fn known_advances(&self) -> HashMap<char, f64> {
++        self.others
++            .iter()
++            .filter_map(|(&c, adv)| adv.map(|w| (c, w)))
++            .collect()
++    }
++
+     fn view(&self, tab_stop: Pixels) -> LineWidths<'_> {
+         LineWidths {
+             prefix: &self.prefix,
+@@ -334,7 +342,15 @@ pub(super) struct LineWidths<'a> {
+     tab_stop: f64,
+ }
+ 
+-impl LineWidths<'_> {
++impl<'a> LineWidths<'a> {
++    pub(super) fn from_parts(prefix: &'a [f64], tabs: &'a [usize], tab_stop: f64) -> Self {
++        Self {
++            prefix,
++            tabs,
++            tab_stop,
++        }
++    }
++
+     /// Width of `line[range]` measured as a string of its own, so tab stops count from `range.start`.
+     pub(super) fn width(&self, range: Range<usize>) -> Pixels {
+         let first = self.tabs.partition_point(|&tab| tab < range.start);
+diff --git a/src/input/editor/display_map/text_wrapper/monospace.rs b/src/input/editor/display_map/text_wrapper/monospace.rs
+index c4a3215..28b5f7a 100644
+--- a/src/input/editor/display_map/text_wrapper/monospace.rs
++++ b/src/input/editor/display_map/text_wrapper/monospace.rs
+@@ -6,7 +6,7 @@
+ //! shaped run. A lookup must reproduce the shaped widths up to `f32` rounding, or a break could
+ //! move, so a font is only used here after its shaped widths have been checked against the table.
+ 
+-use std::{collections::HashMap, rc::Rc};
++use std::{collections::HashMap, sync::Arc};
+ 
+ use gpui::{App, Font, Global, Pixels, px};
+ 
+@@ -50,8 +50,16 @@ impl MonospaceWidths {
+         let this = Self { widths };
+ 
+         // Every character starts where the table says, so no character has its own advance.
++        // Allow bounded f32 rounding drift (e.g. DirectWrite sub-pixel accumulation on
++        // JetBrains Mono) while rejecting any real per-glyph advance difference.
+         let printable: String = (b' '..=b'~').map(char::from).collect();
+-        if glyph_starts(&printable) != this.widths[..=printable.len()] {
++        let printable_starts = glyph_starts(&printable);
++        if printable_starts.len() != printable.len() + 1
++            || !printable_starts
++                .iter()
++                .zip(&this.widths[..=printable.len()])
++                .all(|(&actual, &expected)| same_width(expected, actual))
++        {
+             return None;
+         }
+ 
+@@ -93,13 +101,13 @@ impl MonospaceWidths {
+         glyph_starts: impl FnMut(&str) -> Vec<Pixels>,
+         measure: impl FnMut(&str) -> Pixels,
+         cx: &mut App,
+-    ) -> Option<Rc<Self>> {
++    ) -> Option<Arc<Self>> {
+         let key = (font.clone(), f32::from(font_size).to_bits());
+         let cache = cx.default_global::<MonospaceCache>();
+         cache
+             .0
+             .entry(key)
+-            .or_insert_with(|| Self::detect(glyph_starts, measure).map(Rc::new))
++            .or_insert_with(|| Self::detect(glyph_starts, measure).map(Arc::new))
+             .clone()
+     }
+ 
+@@ -108,27 +116,30 @@ impl MonospaceWidths {
+     pub(super) fn width(&self, chars: usize) -> Option<Pixels> {
+         self.widths.get(chars).copied()
+     }
++
++    /// Average advance of one printable ASCII character derived from the full table run.
++    pub(super) fn ascii_advance(&self) -> f64 {
++        f64::from(f32::from(self.widths[TABLE_CHARS])) / TABLE_CHARS as f64
++    }
+ }
+ 
+ /// Whether a table width and a shaped width are the same up to `f32` rounding.
+ ///
+ /// The table reads glyph positions inside one long run, while a line shaped on its own reports
+ /// its width summed separately. For an advance that is not a short binary fraction (JetBrains
+-/// Mono at some sizes) the two differ in the last bits: 85.68001 against 85.68, and at worst
+-/// 783.36005 against 783.3596 (4.6 times `f32::EPSILON` of the width). Exact equality rejected
+-/// the font and sent every long soft-wrapped line through the shaper at every new wrap width.
+-/// The allowance is a share of the width (about 0.0015px at 800px), far below anything a break
+-/// could depend on; a font whose widths really differ (kerning, ligatures, a snapped grid)
+-/// still differs by much more.
++/// Mono at some sizes on Windows DirectWrite) the two differ in the last bits and accumulate
++/// up to ~0.012px across long runs. Allowing 64 `f32` ULPs (~7.6e-6 of the width) accepts that
++/// DirectWrite rounding while still rejecting snapped grids (1/64 px) and 0.01 px discrepancies
++/// on short samples.
+ fn same_width(table: Pixels, shaped: Pixels) -> bool {
+-    const F32_STEPS: f32 = 16.0;
++    const F32_STEPS: f32 = 64.0;
+     let (table, shaped) = (f32::from(table), f32::from(shaped));
+     (table - shaped).abs() <= table.abs().max(1.0) * F32_STEPS * f32::EPSILON
+ }
+ 
+ /// Results of [`MonospaceWidths::detect`] by font and font size bits.
+ #[derive(Default)]
+-struct MonospaceCache(HashMap<(Font, u32), Option<Rc<MonospaceWidths>>>);
++struct MonospaceCache(HashMap<(Font, u32), Option<Arc<MonospaceWidths>>>);
+ 
+ impl Global for MonospaceCache {}
+ 
+diff --git a/src/input/editor/display_map/wrap_map.rs b/src/input/editor/display_map/wrap_map.rs
+index dbbf8ed..8b002c7 100644
+--- a/src/input/editor/display_map/wrap_map.rs
++++ b/src/input/editor/display_map/wrap_map.rs
+@@ -140,21 +140,29 @@ impl WrapMap {
+         &mut self,
+         metrics: std::rc::Rc<[(std::ops::Range<usize>, Pixels)]>,
+         cx: &mut App,
+-    ) {
+-        self.wrapper.set_inline_metrics(metrics, cx);
++    ) -> bool {
++        self.wrapper.set_inline_metrics(metrics, cx)
+     }
+ 
+-    pub(super) fn set_font_spans(&mut self, spans: std::rc::Rc<[FontSpan]>, cx: &mut App) {
+-        self.wrapper.set_font_spans(spans, cx);
++    pub(super) fn set_font_spans(&mut self, spans: std::rc::Rc<[FontSpan]>, cx: &mut App) -> bool {
++        self.wrapper.set_font_spans(spans, cx)
+     }
+ 
+-    pub(super) fn on_layout_changed(&mut self, wrap_width: Option<Pixels>, cx: &mut App) {
+-        self.wrapper.set_wrap_width(wrap_width, cx);
++    pub(super) fn on_layout_changed(
++        &mut self,
++        wrap_width: Option<Pixels>,
++        cx: &mut App,
++    ) -> Option<super::text_wrapper::DroppedWrapTree> {
++        self.wrapper.set_wrap_width(wrap_width, cx)
+     }
+ 
+     /// Set the wrapping indent mode for continuation lines.
+-    pub(super) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
+-        self.wrapper.set_wrapping_indent(wrapping_indent, cx);
++    pub(super) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) -> bool {
++        self.wrapper.set_wrapping_indent(wrapping_indent, cx)
++    }
++
++    pub(super) fn set_wrapping_indent_deferred(&mut self, wrapping_indent: WrappingIndent) -> bool {
++        self.wrapper.set_wrapping_indent_deferred(wrapping_indent)
+     }
+ 
+     /// Set the number of spaces per tab stop. Returns whether it changed.
+@@ -167,9 +175,119 @@ impl WrapMap {
+         self.wrapper.prepare_wrap_width(wrap_width);
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn prepare_async_wrap(
++        &mut self,
++        text: &Rope,
++        document_revision: u64,
++        layout_version: u64,
++        scale_bits: u32,
++        wrap_width: Pixels,
++        cx: &mut App,
++    ) -> super::text_wrapper::AsyncWrapSnapshot {
++        self.wrapper.prepare_async_wrap(
++            text,
++            document_revision,
++            layout_version,
++            scale_bits,
++            wrap_width,
++            cx,
++        )
++    }
++
++    pub(super) fn set_font_deferred(&mut self, font: Font, font_size: Pixels) -> bool {
++        self.wrapper.set_font_deferred(font, font_size)
++    }
++
++    pub(super) fn set_tab_size_deferred(&mut self, tab_size: usize) -> bool {
++        self.wrapper.set_tab_size_deferred(tab_size)
++    }
++
++    pub(super) fn step_precomputed_fallback(
++        &mut self,
++        text: &Rope,
++        built: &mut super::text_wrapper::PrecomputedWrap,
++        budget: std::time::Duration,
++        cx: &mut App,
++    ) -> Result<(), super::text_wrapper::WrapBuildError> {
++        self.wrapper
++            .step_precomputed_fallback(text, built, budget, cx)
++    }
++
++    pub(super) fn install_precomputed_wrap(
++        &mut self,
++        text: &Rope,
++        built: super::text_wrapper::PrecomputedWrap,
++    ) -> Option<super::text_wrapper::DroppedWrapTree> {
++        self.wrapper.install_precomputed_wrap(text, built)
++    }
++
++    pub(super) fn take_wrap_tree_for_drop(&mut self) -> Option<super::text_wrapper::DroppedWrapTree> {
++        self.wrapper.take_wrap_tree_for_drop()
++    }
++
++    pub(super) fn set_defer_wrap_recompute(&mut self, defer: bool) {
++        self.wrapper.set_defer_wrap_recompute(defer);
++    }
++
++    pub(super) fn take_pending_dropped_wrap_trees(
++        &mut self,
++    ) -> Vec<super::text_wrapper::DroppedWrapTree> {
++        self.wrapper.take_pending_dropped_wrap_trees()
++    }
++
++    pub(super) fn take_edit_wrap_deferred(&mut self) -> bool {
++        self.wrapper.take_edit_wrap_deferred()
++    }
++
++    pub(super) fn take_edit_wrap_budget_error(
++        &mut self,
++    ) -> Option<super::text_wrapper::WrapBuildError> {
++        self.wrapper.take_edit_wrap_budget_error()
++    }
++
++    #[doc(hidden)]
++    pub(super) fn bench_wrap_single_line_measured(
++        &mut self,
++        line: &str,
++        wrap_width: Pixels,
++        cx: &mut App,
++    ) -> usize {
++        self.wrapper
++            .bench_wrap_single_line_measured(line, wrap_width, cx)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn wrap_rows_budgeted_into(
++        &mut self,
++        text: &Rope,
++        next_row: &mut usize,
++        total_lines: usize,
++        wrap_width: Pixels,
++        budget: std::time::Duration,
++        active_long_line: &mut Option<super::text_wrapper::LongLineWrapCursor>,
++        tree: &mut sum_tree::SumTree<LineItem>,
++        batch: &mut Vec<LineItem>,
++        reservation: &mut super::text_wrapper::WrapBytesGuard,
++        cx: &mut App,
++    ) -> Result<(), super::text_wrapper::WrapBuildError> {
++        self.wrapper.wrap_rows_budgeted_into(
++            text,
++            next_row,
++            total_lines,
++            wrap_width,
++            budget,
++            active_long_line,
++            tree,
++            batch,
++            reservation,
++            cx,
++        )
++    }
++
+     /// Set font parameters
+-    pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) {
+-        self.wrapper.set_font(font, font_size, cx);
++    pub(super) fn set_font(&mut self, font: Font, font_size: Pixels, cx: &mut App) -> bool {
++        self.wrapper.set_font(font, font_size, cx)
+     }
+ 
+     /// Ensure text is prepared (initializes wrapper if needed)
+@@ -202,8 +320,6 @@ impl WrapMap {
+     /// Calculate how many wrap rows of a buffer line are visible (not folded)
+     pub(super) fn visible_wrap_row_count_for_line(&self, line: usize, fold_map: &FoldMap) -> usize {
+         let wrap_range = self.buffer_line_to_wrap_row_range(line);
+-        wrap_range
+-            .filter(|&wr| fold_map.wrap_row_to_display_row(wr).is_some())
+-            .count()
++        fold_map.visible_wrap_row_count_in_range(wrap_range)
+     }
+ }
+diff --git a/src/input/mod.rs b/src/input/mod.rs
+index a3b0f99..f298f3f 100644
+--- a/src/input/mod.rs
++++ b/src/input/mod.rs
+@@ -108,7 +108,11 @@ pub use diagnostics::{
+     Diagnostic, DiagnosticEntry, DiagnosticRelatedInformation, DiagnosticSet, DiagnosticSeverity,
+     DiagnosticSummary, DiagnosticTag, RelatedInformation,
+ };
+-pub use display_map::{BufferPoint, DisplayMap, DisplayPoint, FoldRange, WrappingIndent};
++pub use display_map::{
++    AsyncWrapSnapshot, BufferPoint, DisplayMap, DisplayPoint, DroppedWrapTree, FoldRange,
++    MAX_WORKSPACE_WRAP_BYTES, MAX_WRAP_TREE_BYTES, PrecomputedWrap, WrapBuildError,
++    WrappingIndent, estimate_base_wrap_bytes, workspace_wrap_bytes,
++};
+ pub use editor::{Editor, EditorLineNumberRenderer, EditorState};
+ pub use highlighting::{
+     DiagnosticColors, FoldIconRenderer, FoldPlaceholderRenderer, HighlightStyleResolver,

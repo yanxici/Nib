@@ -44,7 +44,7 @@ fn main() {
 | **即时（Live）** | 日常 Markdown 写作 | 所见即所得块级编辑，安静专注 |
 | **分栏（Split）** | 长文排版与复杂表格 | 左源码高亮、右实时渲染对照 |
 | **阅读（Read）** | 文档审阅与知识阅读 | 居中纸面、划词复制、可直接勾选待办 |
-| **源码（Source）** | 代码 / 日志 / 配置 | Tree-sitter 语法高亮 + 32 MB 以上 mmap 只读秒开 |
+| **源码（Source）** | 代码 / 日志 / 配置 | Tree-sitter 高亮；512 KB–256 MiB 流式可编辑，>256 MiB 或超预算时 mmap 只读 |
 
 ## 常用快捷键
 
@@ -91,7 +91,7 @@ fn main() {
 | **Live** | Everyday Markdown writing | Quiet block-level WYSIWYG editing |
 | **Split** | Long articles & tables | Syntax-highlighted source beside live preview |
 | **Read** | Clean reading & review | Centered paper, selection copy, clickable tasks |
-| **Source** | Code, logs & configs | Tree-sitter highlighting + >32 MB mmap instant viewer |
+| **Source** | Code, logs & configs | Tree-sitter highlighting; 512 KB–256 MiB streaming editor, read-only mmap above that |
 "#;
 
 #[cfg(test)]

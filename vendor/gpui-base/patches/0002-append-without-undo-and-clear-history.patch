@@ -1,0 +1,169 @@
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -1434,6 +1434,107 @@
+         cx.notify();
+     }
+ 
++    /// Append `tail` directly at the end of the buffer without recording undo
++    /// history, emitting change events, flattening the existing `Rope`, or
++    /// resetting selection, LSP state, or scroll position.
++    ///
++    /// Syntax highlighting and display mapping update incrementally for the
++    /// appended range only. Existing undo history (such as mid-stream user
++    /// edits) is preserved; call [`Self::clear_undo_history`] explicitly if
++    /// needed. An empty `tail` is a no-op.
++    pub fn append_without_undo(
++        &mut self,
++        tail: &str,
++        window: &mut Window,
++        cx: &mut Context<Self>,
++    ) {
++        if tail.is_empty() {
++            return;
++        }
++        let tail = self.normalize_input(tail);
++        let tail: &str = &tail;
++        if tail.is_empty() {
++            return;
++        }
++
++        let was_ignoring = self.undo_manager.ignoring();
++        let was_emit_events = self.emit_events;
++        self.undo_manager.set_ignoring(true);
++        self.emit_events = false;
++
++        self.with_edits_allowed(|this| {
++            let old_text = this.text.clone();
++            let start = old_text.len();
++            let range = start..start;
++
++            // Single-line masked or validated inputs keep their validation path.
++            if this.is_single_line() && (!this.mask_pattern.is_none() || this.validate.is_some()) {
++                let saved_selections: Vec<CursorSelection> =
++                    this.selections.iter().copied().collect();
++                let saved_offset = this.scroll_handle.offset();
++                let end_utf16 = this.text.len_utf16();
++                this.replace_text_in_range_silent(Some(end_utf16..end_utf16), tail, window, cx);
++                let new_len = this.text.len();
++                let clamped = saved_selections
++                    .into_iter()
++                    .map(|mut sel| {
++                        sel.start = sel.start.min(new_len);
++                        sel.end = sel.end.min(new_len);
++                        sel
++                    })
++                    .collect();
++                this.selections.replace_all(clamped);
++                this.scroll_handle.set_offset(saved_offset);
++                return;
++            }
++
++            this.mode.adjust_auto_closed_pair(&range, tail.len());
++            this.text.replace(start..start, tail);
++            this.document_revision = this.document_revision.wrapping_add(1);
++            let _ = this.edit_tokens(&range, tail.len());
++
++            let edits = [(range.clone(), tail.len())];
++            M::adjust_annotations_batch(this, &edits);
++            this.display_map
++                .adjust_folds_for_edit(&old_text, &range, tail);
++            this.display_map
++                .on_text_changed_batch(&old_text, &this.text, &edits, cx);
++
++            let input_edit =
++                super::mode::replacement_input_edit(&old_text, &this.text, &range, tail);
++            this.mode.update_highlighter(
++                super::mode::HighlighterUpdate {
++                    selected_range: &range,
++                    old_text: &old_text,
++                    new_text: &this.text,
++                    change_text: tail,
++                    force: true,
++                    input_edit: Some(input_edit),
++                },
++                window,
++                cx,
++            );
++            this.update_fold_candidates_incremental(&range, tail);
++            if let Some(diagnostics) = this.mode.diagnostics_mut() {
++                diagnostics.reset(&this.text);
++            }
++            M::refresh_language_features(this, window, cx);
++            this.update_search(cx);
++            if this.is_multi_line() {
++                this.mode.update_auto_grow(&this.display_map);
++            }
++        });
++
++        self.undo_manager.set_ignoring(was_ignoring);
++        self.emit_events = was_emit_events;
++        cx.notify();
++    }
++
++    /// Discard all undo and redo transactions (and any open transaction state).
++    pub fn clear_undo_history(&mut self) {
++        self.undo_manager.clear();
++    }
++
+     /// Replace the entire text content.
+     ///
+     /// For editable inputs, this method records the replacement in the undo
+@@ -11230,6 +11331,45 @@
+                 let edits = state.last_input_edits.as_slice();
+                 assert_eq!(edits.len(), 1);
+                 assert_eq!(edits[0].1.to_string(), "replaced?");
++            });
++        });
++    }
++
++    #[gpui::test]
++    fn append_without_undo_preserves_selection_scroll_and_prior_undo(cx: &mut TestAppContext) {
++        let view = InputView::build_textarea(cx, |state| state.default_value("line1\nline2\n"));
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let input = view.input;
++        let events = Rc::new(std::cell::Cell::new(0usize));
++        let seen = events.clone();
++        let _sub = cx.update(|_, cx| {
++            cx.subscribe(&input, move |_, _: &InputEvent, _| {
++                seen.set(seen.get() + 1);
++            })
++        });
++
++        cx.update(|window, cx| {
++            input.update(cx, |state, cx| {
++                // Record a user edit mid-stream before appending.
++                state.replace_text_in_ranges(&[(0..0, "X".to_string())], window, cx);
++                state.set_selected_range(2..5, cx);
++                state.scroll_handle.set_offset(point(px(-12.), px(-40.)));
++                let rev_before = state.document_revision;
++                let events_before = events.get();
++
++                state.append_without_undo("", window, cx);
++                assert_eq!(state.document_revision, rev_before);
++
++                state.append_without_undo("line3\nline4", window, cx);
++                assert_eq!(state.text().to_string(), "Xline1\nline2\nline3\nline4");
++                assert_eq!(state.selected_range(), 2..5);
++                assert_eq!(state.scroll_handle.offset(), point(px(-12.), px(-40.)));
++                assert_eq!(events.get(), events_before);
++                assert!(state.document_revision > rev_before);
++                assert_eq!(state.undo_manager.undo_count(), 1);
++
++                state.clear_undo_history();
++                assert!(!state.undo_manager.has_undos());
+             });
+         });
+     }
+--- a/src/input/base/undo_manager.rs
++++ b/src/input/base/undo_manager.rs
+@@ -337,6 +337,10 @@
+         self.commit_transaction();
+     }
+ 
++    pub(super) fn ignoring(&self) -> bool {
++        self.ignoring
++    }
++
+     pub(super) fn is_ignoring(&self) -> bool {
+         self.ignoring || !self.enabled
+     }

@@ -8,13 +8,13 @@
 
 Nib is a Windows desktop workbench written in pure Rust and rendered natively on the GPU with GPUI, focused on Markdown writing and large-text reading. No Electron, no WebView: the window, typography, scrolling, and motion are driven directly on the GPU from Rust, with low-level Windows optimizations for Chinese text and code rendering.
 
-v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Split, Read, Source), four light/dark colour themes with an optional Liquid Glass shell, and automatic zero-copy memory-mapped read-only mode for files over 50 MB.
+v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Split, Read, Source), four light/dark colour themes with an optional Liquid Glass shell, and chunked streaming straight into the editable editor for 512 KB–256 MiB files (guarded by a 512 MiB multi-tab memory budget), with automatic zero-copy memory-mapped read-only mode above 256 MiB or when over budget.
 
 ## Why Nib
 
 - **Native GPU rendering, not a wrapper.** Pure Rust + GPUI (`gpui 0.3` / `gpui-component 1.0`) on Direct3D 11. No Electron, no WebView.
 - **Markdown-first and quiet.** Typora-inspired block-level live preview, split preview, centered reading paper, and a Tree-sitter-highlighted source editor. Write in one view, proofread in another.
-- **Serious about large files.** Files between 512 KB and 32 MB stream in 256 KB chunks straight into the editable editor with viewport-scoped dual-axis scrollbars; files above 32 MB open read-only via zero-copy memory mapping with a sparse line index and dual-axis `uniform_list` virtual scrolling.
+- **Serious about large files.** Files between 512 KB and 256 MiB stream in 256 KB chunks straight into the editable editor. Above 2 MiB, text lives in a single Rope (silent appends never touch undo or the caret, and editing mid-load never loses the tail). A 512 MiB multi-tab soft budget falls back to read-only mmap when exceeded.
 - **WPS & Office plain-text reading.** Pure-Rust extraction opens `.wps/.et/.dps/.ofd/.doc/.docx/.xls/.xlsx/.ppt/.pptx/.odt/.rtf` directly as clean Notepad-style plain text (Save exports as `.txt` without touching the original binary), while PDF and binary files open cleanly on a guard card with system-app launch and virtualized Hex inspection.
 - **Polished Windows CJK typography.** Minimal `vendor/` patches add DirectWrite 2D symmetric antialiasing, ClearType contrast clamping, a modern CJK fallback chain, and preserved 500/600 font weights.
 
@@ -24,7 +24,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | --- | --- |
 | **Markdown writing** | Four views (Live / Split / Read / Source); YAML Frontmatter cards; local relative-path images; clickable task-list checkboxes that write back to the source file; live outline; word count and reading-time stats |
 | **Workspace** | Multi-tab editing (status dots, horizontal tab scrolling, middle-click close, and full tab-bar context menu: close left/right/others/saved/all); left activity bar and draggable sidebar; spacious file tree with indent guides and full context menu (create, rename, move to Recycle Bin, reveal, open with default app); live document outline navigation; folder-wide full-text search |
-| **Large files & formats** | 512 KB–32 MB 256 KB streaming editor with viewport-scoped dual-axis scrollbars; >32 MB zero-copy mmap (`CreateFileMappingW` + sparse line index + dual-axis `uniform_list`); pure-Rust WPS / Office / ODF / OFD / RTF plain-text reader; PDF/binary guard card & virtualized Hex viewer; UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030; CRLF/LF preserved |
+| **Large files & formats** | 512 KB–256 MiB 256 KB streaming editor (single-Rope storage above 2 MiB, 512 MiB multi-tab soft budget, read-only fallback for over-budget or >256 MiB files); zero-copy mmap (`CreateFileMappingW` + sparse line index + dual-axis `uniform_list`); chunked atomic saves with external-change checks; pure-Rust WPS / Office / ODF / OFD / RTF plain-text reader; PDF/binary guard card & virtualized Hex viewer; UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030; CRLF/LF preserved |
 | **Appearance and themes** | 4×2 light/dark palettes (Emerald, Mono, Solarized, Dracula); optional Liquid Glass shell; live `zh-CN` / `en-US` switching |
 | **Editing and tools** | In-document find and replace, focus mode, standalone HTML export, customizable shortcuts, drag-and-drop file opening, built-in writing guide (`--sample`), in-app auto-updater (native WinHTTP + SHA-256 verification for installer & portable builds) |
 | **Rendering and performance** | GPUI + Direct3D 11; Tree-sitter syntax highlighting; DirectWrite 2D symmetric antialiasing and CJK font fallback; DXGI GPU memory trim on minimize |
@@ -53,7 +53,10 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 - Tabs show unsaved / read-only / saved status dots. The title-bar tab strip has a thin bottom horizontal scrollbar and supports horizontal mouse-wheel scrolling; middle-click closes a tab, and when tabs overflow the right-side action buttons and window controls stay pinned and are never pushed out.
 - The left activity bar hosts the file tree, document outline, and folder search; the sidebar is drag-resizable and the file tree supports live filtering.
 - The document outline updates as you edit and jumps to headings on click; folder-wide full-text search locates hits directly.
-- Files above 50 MB open automatically in read-only mode: on Windows via `CreateFileMappingW` zero-copy memory mapping, combined with a sparse line index and `uniform_list` virtual scrolling for instant opening and smooth scrolling.
+- **Streaming edits & local safeguards.** 512 KB–256 MiB text streams in 256 KB chunks. Above 2 MiB the editor's Rope is the single source of truth (no second full String copy); user edits and undo survive mid-load appends. Saving over the original is blocked while loading, after cancel, or if a later binary signature aborts the stream — partial content can be saved to a new file instead. Disk size/mtime stamps are checked before writing and again right before atomic rename so external edits are never overwritten. Large files encode in chunks on a background thread; edits made while saving stay marked dirty.
+- **Read-only fallback & budget.** Once open editable tabs reach the 512 MiB soft budget, newly opened large files open in zero-copy mmap read-only mode with a notice (existing tabs are never evicted). Files above 256 MiB also open via mmap.
+- **Long lines & soft wrap.** Incorporates Portix 4.0's `gpui-base` patches: unwrapped identity map (no per-line wrap items when wrap is off), a 32 MiB undo byte cap, windowed shaping for ultra-long lines (32 KiB hard cap, CJK/tab-aware cell indexing), shaped fallback font metrics and a two-level line-width cache with a 160 ms settle lock. Files over 16 MiB default to no soft wrap with a per-tab opt-in banner; wrapping runs asynchronously in budgeted slices, is cancellable and restores the visible byte anchor.
+- **WPS-style find from cursor.** `Ctrl+F` seeds the selected single-line word and searches downward from the cursor or selection end; typing reveals the first match at or after the cursor. `Enter` / `Shift+Enter`, the arrow buttons, or `F3` / `Shift+F3` from the editor step strictly forward/backward from the current match or manual cursor position and wrap at file boundaries. Searching uses bounded 128 KiB windows on background workers with a 5,000-hit window plus sparse checkpoints (no 5,000 ceiling on navigation), Unicode case folding (Greek sigma, İ, ẞ), and single-pass Replace All (capped at 256 MiB).
 - Full encoding detection for UTF-8, UTF-8 BOM, UTF-16 LE/BE, and GB18030, with CRLF/LF line endings preserved.
 - Focus mode (`Ctrl+Shift+Z`), in-document find and replace (`Ctrl+F`), standalone HTML export, drag-and-drop file opening, and a built-in writing guide via `--sample`.
 
@@ -64,6 +67,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 - **Windows low-level patches**:
   - `vendor/gpui_platform_windows`: DirectWrite 2D symmetric antialiasing, ClearType contrast clamping, modern CJK font fallback chain, and preserved 500/600 font weights.
   - `vendor/gpui_renderer_d3d11`: DXGI GPU memory trim on minimize.
+- `vendor/gpui-base`: upstream 1.0.0 (Apache-2.0) + Portix 4.0.x editor patches (MIT, see `vendor/gpui-base/LICENSE-PORTIX-MIT`) and Nib's `set_plain_rope` installer.
 
 ## Keyboard shortcuts
 
@@ -81,9 +85,11 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | Export standalone HTML | `Ctrl+Shift+E` |
 | Markdown bold / italic | `Ctrl+B` / `Ctrl+I` |
 | Toggle heading level 1 / 2 / 3 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+| Find next / previous match from editor (keeps document focus) | `F3` / `Shift+F3` |
+| Find next / previous inside find bar | `Enter` / `Shift+Enter` |
 | Close modal / close find / commit current editing block / exit focus mode | `Esc` |
 
-> All 18 key combinations above can be customized in Settings → Shortcuts; `Esc` is a fixed behavior key.
+> All 18 key combinations above can be customized in Settings → Shortcuts; `Esc` and the find keys `F3` / `Shift+F3` are fixed behavior keys.
 
 ## Build from source
 
@@ -131,12 +137,12 @@ cargo test --workspace
 | Path | Contents |
 | --- | --- |
 | `crates/nib-core/` | Core text buffer, positions, line index, and other low-level structures |
-| `crates/nib-app-core/` | Document loading and encoding detection, >32 MB mmap read-only engine, atomic saving, directory tree and folder search, settings and session persistence, native WinHTTP in-app updater |
+| `crates/nib-app-core/` | Document loading and encoding detection, >256 MiB / over-budget mmap read-only engine, chunked atomic saving, directory tree and folder search, settings and session persistence, native WinHTTP in-app updater |
 | `crates/nib-markdown/` | Markdown block splitting, outline extraction, word count / reading-time stats, task-checkbox write-back, standalone HTML export |
 | `crates/nib-ui-kit/` | Design tokens, 4×2 themes and Liquid Glass palette, brand mark, icons, motion, Chinese/English i18n |
 | `crates/nib-ui/` | GPUI main workbench (title bar, activity bar, sidebar, welcome screen, Live/Split/Read/Source and large-file views, settings modal, status bar) |
 | `crates/nib-desktop/` | Desktop executable entry point, bundled fonts (JetBrains Mono), and icon asset packaging |
-| `vendor/` | Minimal Windows platform and D3D11 renderer patches (`gpui_platform_windows`, `gpui_renderer_d3d11`) |
+| `vendor/` | Minimal Windows platform and D3D11 renderer patches (`gpui_platform_windows`, `gpui_renderer_d3d11`, `gpui-base` editor patches) |
 
 ## Documentation
 
@@ -155,7 +161,7 @@ cargo test --workspace
 ## Known limitations
 
 - Primarily targets Windows 11; Windows 10 and clean-machine installs have not yet been fully verified.
-- Files above 50 MB open automatically in read-only mmap mode, with no manual way to unlock editing yet.
+- Files above 256 MiB or exceeding the 512 MiB multi-tab budget open in read-only mmap mode with no manual unlock yet; files over 32 MiB stay in Source mode rather than Markdown preview.
 - No plugin system, multi-window mode, split editing, or complete accessibility tree yet.
 - The Liquid Glass shell only affects chrome such as the title bar and sidebar; the content canvas always remains opaque.
 

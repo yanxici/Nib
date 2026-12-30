@@ -687,7 +687,7 @@ fn render_search_panel(
                         if this.open_file_path(path.clone(), window, cx) {
                             let byte_offset = this
                                 .active_tab()
-                                .map(|t| t.byte_offset_for_line(line))
+                                .map(|t| t.byte_offset_for_line(line, cx))
                                 .unwrap_or(0);
                             this.jump_to_heading(byte_offset, line, window, cx);
                         }

@@ -1,0 +1,462 @@
+--- a/src/input/editor/display_map/text_wrapper.rs
++++ b/src/input/editor/display_map/text_wrapper.rs
+@@ -546,6 +546,12 @@
+     monospace: Option<Option<Rc<MonospaceWidths>>>,
+     scratch: WrapScratch,
+     char_widths: CharWidths,
++    /// True once an unwrapped prepare/update intentionally leaves `lines` empty
++    /// (identity buffer-row <-> wrap-row mapping backed directly by `text`).
++    unwrapped_ready: bool,
++    /// Cached `(row, byte_len)` of the longest line while in unwrapped identity mode;
++    /// `None` means recompute lazily on `longest_row()`.
++    unwrapped_longest_row: std::cell::Cell<Option<(usize, usize)>>,
+     /// Lets tests compare the summed-width path with the shaped one.
+     #[cfg(test)]
+     fast_non_ascii: bool,
+@@ -570,12 +576,31 @@
+             monospace: None,
+             scratch: WrapScratch::default(),
+             char_widths: CharWidths::default(),
++            unwrapped_ready: false,
++            unwrapped_longest_row: std::cell::Cell::new(None),
+             #[cfg(test)]
+             fast_non_ascii: true,
+             _initialized: false,
+         }
+     }
+ 
++    /// True when soft wrap is disabled and `lines` is intentionally empty,
++    /// using O(1) identity row mapping backed directly by `text`.
++    #[inline]
++    pub(crate) fn is_identity(&self) -> bool {
++        self.wrap_width.is_none() && self.lines.is_empty() && self.unwrapped_ready
++    }
++
++    #[inline]
++    fn identity_line_item(len: usize) -> LineItem {
++        LineItem {
++            len,
++            indent: 0,
++            wrapped_lines: smallvec::smallvec![0..len],
++            valid_widths: WidthRange::all(),
++        }
++    }
++
+     /// Whether the text has been shaped once, which happens at the first layout.
+     #[inline]
+     pub(crate) fn is_prepared(&self) -> bool {
+@@ -590,6 +615,8 @@
+         // rows as the new text has, and its lines are then read past their end.
+         if !self._initialized {
+             self.lines = SumTree::new(&());
++            self.unwrapped_ready = false;
++            self.unwrapped_longest_row.set(None);
+             self.version = self.version.wrapping_add(1);
+         }
+     }
+@@ -603,7 +630,11 @@
+     /// Get the total number of lines including wrapped lines.
+     #[inline]
+     pub(crate) fn len(&self) -> usize {
+-        self.lines.summary().wrap_rows
++        if self.is_identity() {
++            self.text.lines_len()
++        } else {
++            self.lines.summary().wrap_rows
++        }
+     }
+ 
+     /// A number that changes whenever the lines are wrapped again.
+@@ -615,32 +646,84 @@
+     /// Get the total number of buffer lines.
+     #[inline]
+     pub(crate) fn lines_count(&self) -> usize {
+-        self.lines.summary().buffer_rows
++        if self.is_identity() {
++            self.text.lines_len()
++        } else {
++            self.lines.summary().buffer_rows
++        }
+     }
+ 
+     /// Get the 0-based row index of the longest line (by byte length).
+     #[inline]
+     pub(crate) fn longest_row(&self) -> usize {
++        if self.is_identity() {
++            if let Some((row, _)) = self.unwrapped_longest_row.get() {
++                return row;
++            }
++            let mut best_row = 0;
++            let mut best_len = 0;
++            for (row, (_, line)) in LinesFrom::new(&self.text, 0).enumerate() {
++                if line.len() > best_len {
++                    best_len = line.len();
++                    best_row = row;
++                }
++            }
++            self.unwrapped_longest_row.set(Some((best_row, best_len)));
++            return best_row;
++        }
+         self.lines.summary().longest_row
+     }
+ 
+     /// Get the line item by buffer row index.
+     #[inline]
+-    pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
++    pub(crate) fn line(&self, row: usize) -> Option<Cow<'_, LineItem>> {
++        if self.is_identity() {
++            if row >= self.text.lines_len() {
++                return None;
++            }
++            return Some(Cow::Owned(Self::identity_line_item(self.text.line_len(row))));
++        }
+         let mut cursor = self.lines.cursor::<BufferRows>(&());
+         cursor.seek(&BufferRows(row), Bias::Right);
+-        cursor.item()
++        cursor.item().map(Cow::Borrowed)
+     }
+ 
+     /// Iterate buffer lines in order.
+     #[inline]
+-    pub(crate) fn iter_lines(&self) -> impl Iterator<Item = &LineItem> {
+-        self.lines.iter()
++    pub(crate) fn iter_lines(&self) -> impl Iterator<Item = Cow<'_, LineItem>> {
++        enum LinesIter<A, B> {
++            Tree(A),
++            Identity(B),
++        }
++        impl<'a, A, B> Iterator for LinesIter<A, B>
++        where
++            A: Iterator<Item = &'a LineItem>,
++            B: Iterator<Item = (usize, Cow<'a, str>)>,
++        {
++            type Item = Cow<'a, LineItem>;
++            fn next(&mut self) -> Option<Self::Item> {
++                match self {
++                    Self::Tree(iter) => iter.next().map(Cow::Borrowed),
++                    Self::Identity(lines) => {
++                        let (_, line) = lines.next()?;
++                        Some(Cow::Owned(TextWrapper::identity_line_item(line.len())))
++                    }
++                }
++            }
++        }
++        if self.is_identity() {
++            LinesIter::Identity(LinesFrom::new(&self.text, 0))
++        } else {
++            LinesIter::Tree(self.lines.iter())
++        }
+     }
+ 
+     /// First wrap row of buffer line `row`. Returns the total wrap row count if `row` is
+     /// out of range.
+     pub(crate) fn buffer_line_to_first_wrap_row(&self, row: usize) -> usize {
++        if self.is_identity() {
++            return row.min(self.text.lines_len());
++        }
+         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
+         cursor.seek(&BufferRows(row), Bias::Right);
+         cursor.start().1.0
+@@ -648,6 +731,14 @@
+ 
+     /// Wrap row range of buffer line `row`.
+     pub(crate) fn buffer_line_to_wrap_row_range(&self, row: usize) -> Range<usize> {
++        if self.is_identity() {
++            let count = self.text.lines_len();
++            return if row < count {
++                row..row + 1
++            } else {
++                count..count
++            };
++        }
+         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
+         cursor.seek(&BufferRows(row), Bias::Right);
+         let start = cursor.start().1.0;
+@@ -657,6 +748,9 @@
+ 
+     /// Buffer line containing wrap row `wrap_row`, clamped to the last line.
+     pub(crate) fn wrap_row_to_buffer_line(&self, wrap_row: usize) -> usize {
++        if self.is_identity() {
++            return wrap_row.min(self.text.lines_len().saturating_sub(1));
++        }
+         let mut cursor = self.lines.cursor::<Dimensions<WrapRows, BufferRows>>(&());
+         cursor.seek(&WrapRows(wrap_row), Bias::Right);
+         match cursor.item() {
+@@ -688,11 +782,24 @@
+ 
+         let width_only = self.wrap_width.is_some() && wrap_width.is_some();
+         self.wrap_width = wrap_width;
++        let Some(width) = wrap_width else {
++            // Transition true -> false: drop per-line metadata immediately.
++            self.lines = SumTree::new(&());
++            self.unwrapped_ready = true;
++            self.unwrapped_longest_row.set(None);
++            self.scratch.release_excess();
++            self.char_widths.release_excess();
++            self.width_measurements.borrow_mut().clear();
++            self.version = self.version.wrapping_add(1);
++            return;
++        };
++        self.unwrapped_ready = false;
++        self.unwrapped_longest_row.set(None);
+         let text = self.text.clone();
+-        let Some(width) = wrap_width.filter(|_| width_only) else {
++        if !width_only {
+             self.update_wrapped(&text, &(0..text.len()), &text, Reuse::Nothing, cx);
+             return;
+-        };
++        }
+         if self.lines.summary().valid_widths.contains(width) {
+             return;
+         }
+@@ -786,10 +893,76 @@
+         // The first layout wraps `text` from scratch, whatever rows were made before it.
+         self.lines = SumTree::new(&());
+         self.text = text.clone();
++        if self.wrap_width.is_none() {
++            self.unwrapped_ready = true;
++            self.unwrapped_longest_row.set(None);
++            self.version = self.version.wrapping_add(1);
++            return true;
++        }
+         self.update_all(text, cx);
+         true
+     }
+ 
++    fn update_unwrapped_for_edits(
++        &mut self,
++        old_text: &Rope,
++        changed_text: &Rope,
++        edits: &[(Range<usize>, usize)],
++    ) {
++        if !self.lines.is_empty() {
++            self.lines = SumTree::new(&());
++        }
++        if edits.len() == 1 {
++            let (range, inserted_len) = &edits[0];
++            self.update_unwrapped_longest_row(old_text, changed_text, range, *inserted_len);
++        } else {
++            self.unwrapped_longest_row.set(None);
++        }
++        self.text = changed_text.clone();
++        self.unwrapped_ready = true;
++        self.version = self.version.wrapping_add(1);
++    }
++
++    fn update_unwrapped_longest_row(
++        &mut self,
++        old_text: &Rope,
++        changed_text: &Rope,
++        range: &Range<usize>,
++        inserted_len: usize,
++    ) {
++        let Some((mut best_row, mut best_len)) = self.unwrapped_longest_row.get() else {
++            return;
++        };
++        let old_len = old_text.len();
++        let old_start = range.start.min(old_len);
++        let old_end = range.end.min(old_len);
++        let old_start_row = old_text.offset_to_point(old_start).row;
++        let old_end_row = old_text.offset_to_point(old_end).row;
++        if best_row >= old_start_row && best_row <= old_end_row {
++            // The previous longest line may have shrunk; recompute lazily if queried.
++            self.unwrapped_longest_row.set(None);
++            return;
++        }
++        let new_len = changed_text.len();
++        let new_start = old_start.min(new_len);
++        let new_end = (new_start + inserted_len).min(new_len);
++        let new_start_row = changed_text.offset_to_point(new_start).row;
++        let new_end_row = changed_text.offset_to_point(new_end).row;
++        if old_end_row < best_row {
++            let old_span = old_end_row - old_start_row;
++            let new_span = new_end_row - new_start_row;
++            best_row = best_row - old_span + new_span;
++        }
++        for row in new_start_row..=new_end_row {
++            let line_len = changed_text.line_len(row);
++            if line_len > best_len || (line_len == best_len && row < best_row) {
++                best_len = line_len;
++                best_row = row;
++            }
++        }
++        self.unwrapped_longest_row.set(Some((best_row, best_len)));
++    }
++
+     /// Update the text wrapper and recalculate the wrapped lines.
+     ///
+     /// If the `text` is the same as the current text, do nothing.
+@@ -821,6 +994,10 @@
+         if edits.is_empty() {
+             return;
+         }
++        if self.wrap_width.is_none() {
++            self.update_unwrapped_for_edits(old_text, changed_text, edits);
++            return;
++        }
+         let buffer_line_count = self.lines_count();
+         let old_len = old_text.len();
+         let new_len = changed_text.len();
+@@ -882,6 +1059,15 @@
+         reuse: Reuse,
+         cx: &mut App,
+     ) {
++        if self.wrap_width.is_none() {
++            let old_text = self.text.clone();
++            let raw_edits: Vec<(Range<usize>, usize)> = edits
++                .iter()
++                .map(|(range, rope)| (range.clone(), rope.len()))
++                .collect();
++            self.update_unwrapped_for_edits(&old_text, changed_text, &raw_edits);
++            return;
++        }
+         debug_assert!(reuse != Reuse::Widths || edits.len() == 1);
+         self.with_wrap_line(reuse, cx, |this, wrap_line| {
+             for (range, new_text) in edits {
+@@ -1201,6 +1387,9 @@
+             }
+         }
+         self.inline_metrics = metrics;
++        if self.wrap_width.is_none() {
++            return;
++        }
+         let text = self.text.clone();
+         let mut rows: Vec<usize> = affected
+             .iter()
+@@ -1474,6 +1663,11 @@
+     ) where
+         F: FnMut(&str, Pixels, usize) -> MeasuredWrap + ?Sized,
+     {
++        if self.wrap_width.is_none() {
++            let old_text = self.text.clone();
++            self.update_unwrapped_for_edits(&old_text, changed_text, &[(range.clone(), new_text.len())]);
++            return;
++        }
+         // Remove the old changed lines.
+         let buffer_line_count = self.lines_count();
+         let start_row = self.text.offset_to_point(range.start).row;
+@@ -1562,6 +1756,9 @@
+     ) -> WrapDisplayPoint {
+         let row = self.text.offset_to_point(offset).row;
+         let start = self.text.line_start_offset(row);
++        if self.is_identity() {
++            return WrapDisplayPoint::new(row, 0, offset.saturating_sub(start));
++        }
+ 
+         // Seek to buffer row
+         let mut cursor = self.lines.cursor::<Dimensions<BufferRows, WrapRows>>(&());
+@@ -1596,6 +1793,15 @@
+     ///
+     /// Panics if the `point.row` is out of bounds.
+     pub(crate) fn display_point_to_offset(&self, point: WrapDisplayPoint) -> usize {
++        if self.is_identity() {
++            let count = self.text.lines_len();
++            if point.row >= count {
++                return self.text.len();
++            }
++            let line_start = self.text.line_start_offset(point.row);
++            let line_len = self.text.line_len(point.row);
++            return line_start + point.column.min(line_len);
++        }
+         // Seek to wrap row `point.row`
+         let mut cursor = self.lines.cursor::<Dimensions<WrapRows, BufferRows>>(&());
+         cursor.seek(&WrapRows(point.row), Bias::Right);
+@@ -3092,5 +3298,68 @@
+             line_layout.position_for_index(6, &last_layout, false),
+             Some(point(px(20.), px(20.))),
+         )
++    }
++
++    #[gpui::test]
++    fn unwrapped_identity_mode_skips_line_items_and_toggles_soft_wrap(cx: &mut gpui::TestAppContext) {
++        cx.update(|cx| {
++            let mut wrapper = TextWrapper::new(test_font(), px(14.), None);
++            let mut text = Rope::from("alpha\nbeta\ngamma");
++            assert!(wrapper.prepare_if_need(&text, cx));
++            assert!(wrapper.is_identity());
++            assert!(wrapper.lines.is_empty());
++            assert_eq!(wrapper.lines_count(), 3);
++            assert_eq!(wrapper.len(), 3);
++            assert_eq!(wrapper.buffer_line_to_first_wrap_row(2), 2);
++            assert_eq!(wrapper.buffer_line_to_wrap_row_range(1), 1..2);
++            assert_eq!(wrapper.wrap_row_to_buffer_line(2), 2);
++            assert_eq!(wrapper.wrap_row_to_buffer_line(99), 2);
++            assert_eq!(wrapper.offset_to_display_point(7), WrapDisplayPoint::new(1, 0, 1));
++            assert_eq!(wrapper.display_point_to_offset(WrapDisplayPoint::new(1, 0, 1)), 7);
++            assert_eq!(wrapper.display_point_to_offset(WrapDisplayPoint::new(1, 0, 99)), 10);
++            assert_eq!(wrapper.display_point_to_offset(WrapDisplayPoint::new(99, 0, 0)), text.len());
++            assert_eq!(wrapper.line(1).unwrap().len(), 4);
++            assert_eq!(wrapper.longest_row(), 0);
++
++            // Insert a longer line after row 0 and delete row 0.
++            let old = text.clone();
++            let ins_at = text.len();
++            let tail = "\ndelta_longest";
++            text.replace(ins_at..ins_at, tail);
++            wrapper.update_batch(&old, &text, &[(ins_at..ins_at, tail.len())], cx);
++            assert!(wrapper.lines.is_empty());
++            assert_eq!(wrapper.lines_count(), 4);
++            assert_eq!(wrapper.longest_row(), 3);
++
++            let old = text.clone();
++            let del = 0..6; // "alpha\n"
++            text.replace(del.clone(), "");
++            wrapper.update_batch(&old, &text, &[(del, 0)], cx);
++            assert!(wrapper.lines.is_empty());
++            assert_eq!(wrapper.lines_count(), 3);
++            assert_eq!(wrapper.longest_row(), 2);
++
++            // Shrink the longest line lazily and verify recompute finds row 1 ("gamma").
++            let old = text.clone();
++            let start = text.line_start_offset(2);
++            let del_range = start..text.len();
++            text.replace(del_range.clone(), "z");
++            wrapper.update_batch(&old, &text, &[(del_range, 1)], cx);
++            assert!(wrapper.lines.is_empty());
++            assert_eq!(wrapper.longest_row(), 1);
++
++            // Toggle soft_wrap false -> true: builds SumTree on demand.
++            wrapper.set_wrap_width(Some(px(200.)), cx);
++            assert!(!wrapper.is_identity());
++            assert_eq!(wrapper.lines.summary().buffer_rows, 3);
++            assert_eq!(wrapper.longest_row(), 1);
++
++            // Toggle soft_wrap true -> false: drops SumTree immediately.
++            wrapper.set_wrap_width(None, cx);
++            assert!(wrapper.is_identity());
++            assert!(wrapper.lines.is_empty());
++            assert_eq!(wrapper.lines_count(), 3);
++            assert_eq!(wrapper.longest_row(), 1);
++        });
+     }
+ }
+--- a/src/input/editor/display_map/wrap_map.rs
++++ b/src/input/editor/display_map/wrap_map.rs
+@@ -190,7 +190,7 @@
+ 
+     /// Get the line item by buffer row index.
+     #[inline]
+-    pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
++    pub(crate) fn line(&self, row: usize) -> Option<std::borrow::Cow<'_, LineItem>> {
+         self.wrapper.line(row)
+     }
+ 
+--- a/src/input/editor/display_map/display_map.rs
++++ b/src/input/editor/display_map/display_map.rs
+@@ -717,8 +717,15 @@
+ 
+     /// Get the line item by buffer row index.
+     #[inline]
+-    pub(crate) fn line(&self, row: usize) -> Option<&LineItem> {
++    pub(crate) fn line(&self, row: usize) -> Option<std::borrow::Cow<'_, LineItem>> {
+         self.wrap_map.line(row)
++    }
++
++    /// True when soft wrap is disabled and the wrap layer uses O(1) identity
++    /// mapping with zero per-line metadata entries allocated.
++    #[inline]
++    pub fn is_unwrapped_identity(&self) -> bool {
++        self.wrap_map.wrapper().is_identity()
+     }
+ 
+     /// Get the rope text

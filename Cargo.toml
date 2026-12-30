@@ -79,6 +79,9 @@ codegen-units = 1
 # - gpui_platform_windows: 2D symmetric DirectWrite antialiasing, ClearType clamping,
 #   modern CJK fallback chain, preserved 500/600 font weights, and clipboard OpenClipboard retry.
 # - gpui_renderer_d3d11: DXGI GPU memory trim on minimize.
+# - gpui-base: Portix 4.0.2 editor patches (bounded long lines, streaming,
+#   undo budget, unwrapped identity map and cancellable soft wrapping).
 [patch.crates-io]
+gpui-base = { path = "vendor/gpui-base" }
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
 gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

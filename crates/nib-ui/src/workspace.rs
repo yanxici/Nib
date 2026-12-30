@@ -1,3 +1,5 @@
+mod local_save;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,17 +9,16 @@ use std::time::Duration;
 use nib_app_core::auto_check_disabled_by_env;
 use nib_app_core::{
     ASYNC_LOAD_THRESHOLD_BYTES, CheckOutcome, DISABLE_SYNTAX_HIGHLIGHT_BYTES, FileEntry,
-    HexInspector, LargeMmapFile, LoadPhase, LoadProgress, LoadedFile, NameError, NibSettings,
-    PreparedUpdate, ReleaseInfo, SearchHit, SessionState, StreamEvent, UnsupportedFileInfo,
-    UpdateError, ViewMode, check_latest_release, create_dir_in, create_file_in,
-    delete_entry_to_trash, download_and_verify, inspect_file, is_extractable_document_kind,
-    launch_prepared_update, list_directory, load_file, load_file_with_progress,
-    open_with_default_app, record_recent, rename_entry, reveal_in_explorer, save_file_atomic,
-    search_folder, spawn_file_stream, validate_entry_name,
+    HexInspector, LARGE_FILE_READ_ONLY_BYTES, LargeMmapFile, LoadPhase, LoadProgress, LoadedFile,
+    NameError, NibSettings, PreparedUpdate, ReleaseInfo, SearchHit, SessionState, StreamEvent,
+    UnsupportedFileInfo, UpdateError, ViewMode, check_latest_release, create_dir_in,
+    create_file_in, delete_entry_to_trash, download_and_verify, inspect_file,
+    is_extractable_document_kind, launch_prepared_update, list_directory, load_file,
+    open_with_default_app, record_recent, rename_entry, reveal_in_explorer, search_folder,
+    spawn_file_stream_with_limit, validate_entry_name,
 };
 use nib_markdown::{
-    block_index_for_offset, compute_stats, export_standalone_html, toggle_heading_line,
-    try_replace_block, wrap_inline,
+    block_index_for_offset, export_standalone_html, toggle_heading_line, wrap_inline,
 };
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
@@ -51,6 +52,35 @@ use crate::{
 
 /// Sentinel tab-id used to tag file-dialog input subscriptions inside `_subscriptions`.
 const DIALOG_SUB_TAG: u64 = u64::MAX;
+const WORKSPACE_TEXT_BUDGET: u64 = 512 * 1024 * 1024;
+
+// Reserve the entire file during asynchronous opening, not just the visible prefix.
+// Existing edits are never evicted. Small notes may still open over the soft budget.
+fn editable_limit(tabs: &[DocTab], opening: u64, cx: &App) -> usize {
+    let used = tabs
+        .iter()
+        .filter(|tab| tab.id != opening)
+        .fold(0u64, |sum, tab| {
+            let reserved = match &tab.special_state {
+                TabSpecialState::Loading { byte_len, .. }
+                    if !tab.budget_read_only && *byte_len <= LARGE_FILE_READ_ONLY_BYTES as u64 =>
+                {
+                    *byte_len
+                }
+                _ if tab.is_read_only_surface() => 0,
+                _ => {
+                    let len = tab.editor_state.read(cx).text().len() as u64;
+                    tab.stream
+                        .as_ref()
+                        .filter(|s| s.active)
+                        .map_or(len, |s| len.max(s.total_bytes))
+                }
+            };
+            sum.saturating_add(reserved)
+        });
+    (WORKSPACE_TEXT_BUDGET.saturating_sub(used) as usize)
+        .clamp(DISABLE_SYNTAX_HIGHLIGHT_BYTES, LARGE_FILE_READ_ONLY_BYTES)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeftPanel {
@@ -166,7 +196,7 @@ impl WorkspaceView {
                 &find_input,
                 window,
                 |this, _, ev: &InputEvent, window, cx| match ev {
-                    InputEvent::Change => this.refresh_find_matches(cx),
+                    InputEvent::Change => this.refresh_find_matches_in(Some(window), cx),
                     InputEvent::PressEnter { shift, .. } => {
                         this.step_find_match(if *shift { -1 } else { 1 }, window, cx);
                     }
@@ -340,6 +370,7 @@ impl WorkspaceView {
                 && let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
                 && tab.pull_from_editor(cx)
             {
+                crate::wrap_job::on_edit(tab, cx);
                 let target_rev = tab.revision;
                 cx.spawn(async move |weak, cx| {
                     cx.background_executor()
@@ -350,6 +381,9 @@ impl WorkspaceView {
                             && tab.revision == target_rev
                         {
                             tab.sync_derived_for_mode(cx);
+                            if this.find_open && this.active_tab().is_some_and(|t| t.id == tab_id) {
+                                this.refresh_find_matches(cx);
+                            }
                             cx.notify();
                         }
                     });
@@ -511,6 +545,9 @@ impl WorkspaceView {
             let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
                 continue;
             };
+            if self.tabs[idx].saving {
+                continue;
+            }
             self.tabs[idx].commit_active_block(window, cx);
             if self.tabs[idx].dirty {
                 if first_dirty.is_none() {
@@ -816,6 +853,16 @@ impl WorkspaceView {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
 
+        if self.tabs.iter().any(|tab| {
+            tab.saving
+                && tab
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| path_matches_or_inside(p, &path))
+        }) {
+            self.show_toast(t(self.locale(), Key::SavingDocument).into(), false, cx);
+            return;
+        }
         #[derive(Clone)]
         enum ReleaseKind {
             Large,
@@ -904,7 +951,7 @@ impl WorkspaceView {
                     }
                 }
                 for (tab_id, p, progress) in restart_loads {
-                    self.spawn_async_load(tab_id, p, progress, window, cx);
+                    self.spawn_stream_load(tab_id, p, progress, window, cx);
                 }
                 let msg = fill(
                     t(self.locale(), Key::ToastOpError),
@@ -923,6 +970,16 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.tabs.iter().any(|tab| {
+            tab.saving
+                && tab
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| path_matches_or_inside(p, old_path))
+        }) {
+            self.show_toast(t(self.locale(), Key::SavingDocument).into(), false, cx);
+            return;
+        }
         #[derive(Clone)]
         enum Reattach {
             Large,
@@ -1005,7 +1062,7 @@ impl WorkspaceView {
                     }
                 }
                 for (tab_id, p, progress) in restart_loads {
-                    self.spawn_async_load(tab_id, p, progress, window, cx);
+                    self.spawn_stream_load(tab_id, p, progress, window, cx);
                 }
                 let rebased_dirs: Vec<PathBuf> = self
                     .expanded_dirs
@@ -1065,7 +1122,7 @@ impl WorkspaceView {
                     }
                 }
                 for (tab_id, p, progress) in restart_loads {
-                    self.spawn_async_load(tab_id, p, progress, window, cx);
+                    self.spawn_stream_load(tab_id, p, progress, window, cx);
                 }
                 let msg = fill(
                     t(self.locale(), Key::ToastOpError),
@@ -1117,14 +1174,7 @@ impl WorkspaceView {
             window,
             cx,
         );
-        apply_editor_prefs(
-            &self.settings,
-            false,
-            &tab.editor_state,
-            &tab.soft_wrap_flag,
-            window,
-            cx,
-        );
+        crate::wrap_job::apply(&tab, &self.settings, window, cx);
         self.subscribe_editor(id, &tab.editor_state, cx);
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
@@ -1145,14 +1195,7 @@ impl WorkspaceView {
         };
         let md = sample_markdown(lang).to_owned();
         let tab = DocTab::new_empty(id, title, md, ViewMode::Live, window, cx);
-        apply_editor_prefs(
-            &self.settings,
-            false,
-            &tab.editor_state,
-            &tab.soft_wrap_flag,
-            window,
-            cx,
-        );
+        crate::wrap_job::apply(&tab, &self.settings, window, cx);
         self.subscribe_editor(id, &tab.editor_state, cx);
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
@@ -1176,9 +1219,7 @@ impl WorkspaceView {
             .iter()
             .position(|t| t.path.as_deref().map(normalized_path_key).as_ref() == Some(&key))
         {
-            self.active_tab = Some(existing);
-            self.tab_scroll.scroll_to_item(existing);
-            cx.notify();
+            self.select_tab(existing, window, cx);
             return true;
         }
 
@@ -1197,14 +1238,7 @@ impl WorkspaceView {
             let progress = LoadProgress::new(byte_len);
             let id = self.alloc_tab_id();
             let tab = DocTab::new_loading(id, path.clone(), byte_len, progress.clone(), window, cx);
-            apply_editor_prefs(
-                &self.settings,
-                false,
-                &tab.editor_state,
-                &tab.soft_wrap_flag,
-                window,
-                cx,
-            );
+            crate::wrap_job::apply(&tab, &self.settings, window, cx);
             self.subscribe_editor(id, &tab.editor_state, cx);
             self.tabs.push(tab);
             let idx = self.tabs.len() - 1;
@@ -1252,14 +1286,7 @@ impl WorkspaceView {
             window,
             cx,
         );
-        apply_editor_prefs(
-            &self.settings,
-            tab.fast_mode,
-            &tab.editor_state,
-            &tab.soft_wrap_flag,
-            window,
-            cx,
-        );
+        crate::wrap_job::apply(&tab, &self.settings, window, cx);
         self.subscribe_editor(id, &tab.editor_state, cx);
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
@@ -1277,45 +1304,6 @@ impl WorkspaceView {
         true
     }
 
-    fn spawn_async_load(
-        &mut self,
-        tab_id: u64,
-        path: PathBuf,
-        progress: Arc<LoadProgress>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn_in(window, async move |weak, cx| {
-            let load_path = path.clone();
-            let load_progress = progress.clone();
-            let tick_progress = progress.clone();
-            let weak_tick = weak.clone();
-            let ticker = cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(33))
-                        .await;
-                    if tick_progress.is_cancelled() || tick_progress.phase() == LoadPhase::Done {
-                        break;
-                    }
-                    if weak_tick.update_in(cx, |_, _, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                }
-            });
-            let load = cx
-                .background_spawn(async move {
-                    load_file_with_progress(&load_path, Some(&load_progress))
-                })
-                .await;
-            drop(ticker);
-            let _ = weak.update_in(cx, |this, window, cx| {
-                this.finish_async_load(tab_id, path, progress, load, window, cx);
-            });
-        })
-        .detach();
-    }
-
     fn spawn_stream_load(
         &mut self,
         tab_id: u64,
@@ -1324,10 +1312,15 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut rx = spawn_file_stream(path, progress.clone());
+        let limit = editable_limit(&self.tabs, tab_id, cx);
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.budget_read_only = progress.total() > limit as u64
+                && progress.total() <= LARGE_FILE_READ_ONLY_BYTES as u64;
+        }
+        let mut rx = spawn_file_stream_with_limit(path, progress.clone(), limit);
         cx.spawn_in(window, async move |weak, cx| {
             // Keep the loading progress bar animating smoothly while waiting for the first
-            // event (e.g. >32 MB mmap indexing or large WPS/Office text extraction).
+            // event (e.g. mmap indexing or large WPS/Office text extraction).
             let tick_progress = progress.clone();
             let weak_tick = weak.clone();
             let first_arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1354,8 +1347,14 @@ impl WorkspaceView {
                         let mut batch = Vec::new();
                         if let Ok(first) = rx.recv() {
                             batch.push(first);
-                            while let Ok(ev) = rx.try_recv() {
-                                batch.push(ev);
+                            // Publish the first screen immediately. Bound subsequent UI
+                            // turns even when local SSD reads outrun rendering.
+                            if matches!(batch[0], StreamEvent::Chunk { .. }) {
+                                while batch.len() < 8
+                                    && let Ok(ev) = rx.try_recv()
+                                {
+                                    batch.push(ev);
+                                }
                             }
                         }
                         (rx, batch)
@@ -1363,9 +1362,13 @@ impl WorkspaceView {
                     .await;
                 first_arrived.store(true, std::sync::atomic::Ordering::Relaxed);
                 rx = rx_back;
-                if batch.is_empty() {
-                    break;
-                }
+                let batch = if batch.is_empty() {
+                    vec![StreamEvent::Error(
+                        std::io::Error::from(std::io::ErrorKind::UnexpectedEof).to_string(),
+                    )]
+                } else {
+                    batch
+                };
                 let finished = weak
                     .update_in(cx, |this, window, cx| {
                         this.apply_stream_events(tab_id, &progress, batch, window, cx)
@@ -1375,7 +1378,7 @@ impl WorkspaceView {
                     break;
                 }
                 cx.background_executor()
-                    .timer(Duration::from_millis(16))
+                    .timer(Duration::from_millis(1))
                     .await;
             }
             drop(ticker);
@@ -1400,14 +1403,7 @@ impl WorkspaceView {
             window,
             cx,
         );
-        apply_editor_prefs(
-            &self.settings,
-            tab.fast_mode,
-            &tab.editor_state,
-            &tab.soft_wrap_flag,
-            window,
-            cx,
-        );
+        crate::wrap_job::apply(&tab, &self.settings, window, cx);
         self._subscriptions.retain(|(tid, _)| *tid != Some(tab_id));
         self.subscribe_editor(tab_id, &tab.editor_state, cx);
         if idx < self.tabs.len() && self.tabs[idx].id == tab_id {
@@ -1443,93 +1439,37 @@ impl WorkspaceView {
                     received_bytes,
                     done,
                 } => {
-                    let fast_mode = total_bytes > DISABLE_SYNTAX_HIGHLIGHT_BYTES as u64
-                        || text.len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES;
-                    {
-                        let tab = &mut self.tabs[idx];
-                        tab.special_state = TabSpecialState::None;
-                        tab.encoding = encoding;
-                        tab.line_ending = line_ending;
-                        tab.decode_lossy = lossy;
-                        tab.fast_mode = fast_mode;
-                        tab.view_mode = ViewMode::Source;
-                        tab.dirty = false;
-                        tab.content = text.clone();
-                        tab.revision = tab.revision.wrapping_add(1);
-                        tab.find_matches.clear();
-                        tab.find_current = 0;
-                        tab.suppressing_editor_sync = true;
-                        tab.editor_state.update(cx, |ed, cx| {
-                            ed.set_value(text.clone(), window, cx);
-                        });
-                        tab.suppressing_editor_sync = false;
-                        tab.stats = compute_stats(&tab.content);
-                        tab.derived_revision = tab.revision;
-                        if done {
-                            tab.stream = None;
-                        } else {
-                            tab.stream = Some(TabStreamState {
-                                progress: progress.clone(),
-                                received_bytes,
-                                total_bytes,
-                                active: true,
-                                partial: false,
-                                user_edited_during_stream: false,
-                                pending_append: String::new(),
-                            });
-                        }
-                    }
-                    apply_editor_prefs(
-                        &self.settings,
-                        fast_mode,
-                        &self.tabs[idx].editor_state,
-                        &self.tabs[idx].soft_wrap_flag,
-                        window,
-                        cx,
-                    );
-                    if done {
-                        finished = true;
-                    }
-                    cx.notify();
+                    let tab = &mut self.tabs[idx];
+                    tab.encoding = encoding;
+                    tab.line_ending = line_ending;
+                    tab.decode_lossy = lossy;
+                    tab.stream = (!done).then(|| TabStreamState {
+                        progress: progress.clone(),
+                        received_bytes,
+                        total_bytes,
+                        active: true,
+                        partial: false,
+                    });
+                    tab.start_stream(text, total_bytes, window, cx);
+                    finished = done;
                 }
                 StreamEvent::Chunk {
                     text,
+                    encoding,
                     received_bytes,
                     lossy,
                     done,
                 } => {
-                    let user_edited = self.tabs[idx]
-                        .stream
-                        .as_ref()
-                        .is_some_and(|s| s.user_edited_during_stream);
-                    {
-                        let tab = &mut self.tabs[idx];
-                        if lossy {
-                            tab.decode_lossy = true;
-                        }
-                        if !user_edited {
-                            tab.append_stream_text(&text, window, cx);
-                        } else if let Some(stream) = &mut tab.stream {
-                            stream.pending_append.push_str(&text);
-                        }
-                        if let Some(stream) = &mut tab.stream {
-                            stream.received_bytes = received_bytes;
-                            if done {
-                                stream.active = false;
-                            }
-                        }
-                        if done {
-                            if !user_edited {
-                                tab.reset_editor_from_content(window, cx);
-                            }
-                            tab.stats = compute_stats(&tab.content);
-                            tab.stream = None;
-                        }
-                    }
+                    let tab = &mut self.tabs[idx];
+                    tab.encoding = encoding;
+                    tab.decode_lossy |= lossy;
+                    tab.append_stream_text(&text, window, cx);
                     if done {
+                        tab.stream = None;
                         finished = true;
+                    } else if let Some(stream) = &mut tab.stream {
+                        stream.received_bytes = received_bytes;
                     }
-                    cx.notify();
                 }
                 StreamEvent::ExtractedText(doc) => {
                     let path = self.tabs[idx].path.clone().unwrap_or_default();
@@ -1544,6 +1484,9 @@ impl WorkspaceView {
                     finished = true;
                 }
                 StreamEvent::LargeReadOnly(mmap) => {
+                    if self.tabs[idx].budget_read_only {
+                        self.show_toast(t(self.locale(), Key::LargeFileBudget).into(), false, cx);
+                    }
                     let path = self.tabs[idx].path.clone().unwrap_or_default();
                     self.replace_tab_with_loaded(
                         idx,
@@ -1553,6 +1496,18 @@ impl WorkspaceView {
                         window,
                         cx,
                     );
+                    finished = true;
+                }
+                StreamEvent::Unsupported(_)
+                    if self.tabs[idx].is_streaming() && {
+                        self.tabs[idx].pull_from_editor(cx);
+                        self.tabs[idx].dirty
+                    } =>
+                {
+                    // A binary signature can arrive well after the first screen. Keep
+                    // the edited prefix, but never allow it to replace the original.
+                    self.cancel_stream(tab_id, cx);
+                    self.show_toast(t(self.locale(), Key::StreamSaveBlocked).into(), true, cx);
                     finished = true;
                 }
                 StreamEvent::Unsupported(info) => {
@@ -1591,79 +1546,31 @@ impl WorkspaceView {
                     finished = true;
                 }
             }
+            if finished {
+                break;
+            }
         }
+        if finished
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && !tab.is_read_only_surface()
+        {
+            tab.sync_derived_for_mode(cx);
+            crate::wrap_job::apply(tab, &self.settings, window, cx);
+            if self.find_open && self.active_tab().is_some_and(|t| t.id == tab_id) {
+                self.refresh_find_matches(cx);
+            }
+        }
+        cx.notify();
         finished
     }
 
     pub fn cancel_stream(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            && let Some(stream) = &mut tab.stream
-            && stream.active
+            && tab.is_streaming()
         {
-            stream.progress.cancel();
-            stream.active = false;
-            stream.partial = true;
+            tab.cancel_loading();
+            tab.sync_derived_for_mode(cx);
             cx.notify();
-        }
-    }
-
-    pub(crate) fn finish_async_load(
-        &mut self,
-        tab_id: u64,
-        path: PathBuf,
-        progress: Arc<LoadProgress>,
-        result: anyhow::Result<LoadedFile>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
-            return;
-        };
-        let is_current_generation = matches!(
-            &self.tabs[idx].special_state,
-            TabSpecialState::Loading { progress: cur, .. } if Arc::ptr_eq(cur, &progress)
-        );
-        if !is_current_generation {
-            return;
-        }
-        match result {
-            Ok(LoadedFile::Cancelled) => {
-                let name = self.tabs[idx].title.clone();
-                self.force_close_tab(idx, window, cx);
-                let msg = fill(t(self.locale(), Key::LoadingCancelled), &[("name", &name)]);
-                self.show_toast(msg, false, cx);
-            }
-            Ok(loaded) => {
-                let tab = DocTab::from_loaded(
-                    tab_id,
-                    path,
-                    loaded,
-                    self.settings.default_md_mode,
-                    window,
-                    cx,
-                );
-                apply_editor_prefs(
-                    &self.settings,
-                    tab.fast_mode,
-                    &tab.editor_state,
-                    &tab.soft_wrap_flag,
-                    window,
-                    cx,
-                );
-                self._subscriptions.retain(|(tid, _)| *tid != Some(tab_id));
-                self.subscribe_editor(tab_id, &tab.editor_state, cx);
-                self.tabs[idx] = tab;
-                self.persist_session();
-                cx.notify();
-            }
-            Err(err) => {
-                self.force_close_tab(idx, window, cx);
-                let msg = fill(
-                    t(self.locale(), Key::ToastOpenError),
-                    &[("err", &err.to_string())],
-                );
-                self.show_toast(msg, true, cx);
-            }
         }
     }
 
@@ -1691,12 +1598,19 @@ impl WorkspaceView {
             next.ensure_derived_synced(cx);
         }
         self.tab_scroll.scroll_to_item(idx);
+        if self.find_open {
+            self.refresh_find_matches(cx);
+        }
         self.persist_session();
         cx.notify();
     }
 
     pub fn request_close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.get_mut(idx) {
+            if tab.saving {
+                self.show_toast(t(self.locale(), Key::SavingDocument).into(), false, cx);
+                return;
+            }
             tab.commit_active_block(window, cx);
             if tab.dirty {
                 let tab_id = tab.id;
@@ -1711,6 +1625,10 @@ impl WorkspaceView {
 
     pub fn force_close_tab(&mut self, idx: usize, _window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[idx].saving {
+            self.show_toast(t(self.locale(), Key::SavingDocument).into(), false, cx);
             return;
         }
         let mut removed = self.tabs.remove(idx);
@@ -1749,6 +1667,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.tabs.iter().any(|tab| tab.saving) {
+            self.show_toast(t(self.locale(), Key::SavingDocument).into(), false, cx);
+            return false;
+        }
         if self.closing_confirmed {
             return true;
         }
@@ -1846,6 +1768,10 @@ impl WorkspaceView {
                 return;
             }
             tab.commit_active_block(window, cx);
+            if mode != ViewMode::Source && !tab.prepare_markdown(cx) {
+                self.show_toast(t(self.locale(), Key::LargeSourceOnly).into(), false, cx);
+                return;
+            }
             tab.view_mode = mode;
             tab.ensure_derived_synced(cx);
             cx.notify();
@@ -1902,14 +1828,7 @@ impl WorkspaceView {
         Palette::apply(&self.settings, window, cx);
         let settings = &self.settings;
         for tab in &self.tabs {
-            apply_editor_prefs(
-                settings,
-                tab.fast_mode,
-                &tab.editor_state,
-                &tab.soft_wrap_flag,
-                window,
-                cx,
-            );
+            crate::wrap_job::apply(tab, settings, window, cx);
         }
         let lang = self.locale();
         self.file_filter_input.update(cx, |st, cx| {
@@ -2008,155 +1927,6 @@ impl WorkspaceView {
         self.save_tab_by_id(tab_id, false, true, continue_window, window, cx);
     }
 
-    fn save_tab_by_id(
-        &mut self,
-        tab_id: u64,
-        force_save_as: bool,
-        close_after_save: bool,
-        continue_window: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
-            if continue_window {
-                self.continue_window_close(window, cx);
-            }
-            return;
-        };
-        // Notepad-mode extracted documents (WPS/Office/RTF...) must never overwrite the
-        // original container; saving always routes through Save-As with a `.txt` suggestion.
-        let extracted_text = self.tabs[idx].is_extracted_text();
-        let force_save_as = force_save_as || extracted_text;
-        if let Some(tab) = self.tabs.get_mut(idx) {
-            if tab.is_read_only_surface() {
-                if close_after_save {
-                    self.force_close_tab_by_id(tab_id, window, cx);
-                }
-                if continue_window {
-                    self.continue_window_close(window, cx);
-                }
-                return;
-            }
-            tab.commit_active_block(window, cx);
-            tab.ensure_derived_synced(cx);
-        }
-
-        let existing_path = self.tabs[idx].path.clone();
-        if !force_save_as && let Some(path) = existing_path {
-            if self.tabs[idx].decode_lossy {
-                let name = self.tabs[idx].title.clone();
-                let msg = fill(t(self.locale(), Key::LossySaveBlocked), &[("name", &name)]);
-                self.abort_pending_window_close();
-                self.show_toast(msg, true, cx);
-                return;
-            }
-            let res = save_file_atomic(
-                &path,
-                &self.tabs[idx].content,
-                self.tabs[idx].encoding,
-                self.tabs[idx].line_ending,
-            );
-            match res {
-                Ok(()) => {
-                    self.tabs[idx].dirty = false;
-                    let name = self.tabs[idx].title.clone();
-                    self.invalidate_dir_for_path(&path);
-                    let msg = fill(t(self.locale(), Key::ToastSaved), &[("name", &name)]);
-                    self.show_toast(msg, false, cx);
-                    if close_after_save {
-                        self.force_close_tab_by_id(tab_id, window, cx);
-                    }
-                    if continue_window {
-                        self.continue_window_close(window, cx);
-                    }
-                }
-                Err(err) => {
-                    self.abort_pending_window_close();
-                    let msg = fill(
-                        t(self.locale(), Key::ToastSaveError),
-                        &[("err", &err.to_string())],
-                    );
-                    self.show_toast(msg, true, cx);
-                }
-            }
-            return;
-        }
-
-        let dir = self
-            .session
-            .workspace_folder
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let suggested = if extracted_text {
-            extracted_txt_suggested(&self.tabs[idx])
-        } else {
-            self.tabs[idx].title.clone()
-        };
-        let picker = cx.prompt_for_new_path(&dir, Some(&suggested));
-        cx.spawn_in(window, async move |weak, cx| {
-            let Ok(Ok(Some(path))) = picker.await else {
-                if continue_window {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.abort_pending_window_close();
-                        cx.notify();
-                    });
-                }
-                return;
-            };
-            let _ = weak.update_in(cx, |this, window, cx| {
-                let Some(idx) = this.tabs.iter().position(|t| t.id == tab_id) else {
-                    if continue_window {
-                        this.continue_window_close(window, cx);
-                    }
-                    return;
-                };
-                let (content, encoding, line_ending) = {
-                    let tab = &this.tabs[idx];
-                    (tab.content.clone(), tab.encoding, tab.line_ending)
-                };
-                match save_file_atomic(&path, &content, encoding, line_ending) {
-                    Ok(()) => {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        {
-                            let tab = &mut this.tabs[idx];
-                            tab.title = name.clone();
-                            tab.path = Some(path.clone());
-                            tab.dirty = false;
-                            tab.decode_lossy = false;
-                            if tab.is_extracted_text() {
-                                tab.special_state = TabSpecialState::None;
-                            }
-                        }
-                        record_recent(&mut this.session.recent_files, &path);
-                        this.invalidate_dir_for_path(&path);
-                        this.persist_session();
-                        let msg = fill(t(this.locale(), Key::ToastSaved), &[("name", &name)]);
-                        this.show_toast(msg, false, cx);
-                        if close_after_save {
-                            this.force_close_tab_by_id(tab_id, window, cx);
-                        }
-                        if continue_window {
-                            this.continue_window_close(window, cx);
-                        }
-                    }
-                    Err(err) => {
-                        this.abort_pending_window_close();
-                        let msg = fill(
-                            t(this.locale(), Key::ToastSaveError),
-                            &[("err", &err.to_string())],
-                        );
-                        this.show_toast(msg, true, cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
     pub fn export_active_html(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = self.settings.dark;
         let Some(tab) = self.active_tab_mut() else {
@@ -2166,6 +1936,10 @@ impl WorkspaceView {
             return;
         }
         tab.commit_active_block(window, cx);
+        if !tab.prepare_markdown(cx) {
+            self.show_toast(t(self.locale(), Key::LargeSourceOnly).into(), false, cx);
+            return;
+        }
         tab.ensure_derived_synced(cx);
         let title = tab.title.trim_end_matches(".md").to_owned();
         let html = export_standalone_html(&title, &tab.content, dark);
@@ -2261,6 +2035,10 @@ impl WorkspaceView {
         if !tab.is_markdown() || tab.view_mode == ViewMode::Read {
             return;
         }
+        if !tab.prepare_markdown(cx) {
+            self.show_toast(t(self.locale(), Key::LargeSourceOnly).into(), false, cx);
+            return;
+        }
         tab.ensure_derived_synced(cx);
         if tab.view_mode == ViewMode::Live {
             if let Some(ta) = tab.block_editor.clone() {
@@ -2298,6 +2076,10 @@ impl WorkspaceView {
             return;
         };
         if !tab.is_markdown() || tab.view_mode == ViewMode::Read {
+            return;
+        }
+        if !tab.prepare_markdown(cx) {
+            self.show_toast(t(self.locale(), Key::LargeSourceOnly).into(), false, cx);
             return;
         }
         tab.ensure_derived_synced(cx);
@@ -2345,6 +2127,10 @@ impl WorkspaceView {
         if !tab.is_markdown() || tab.view_mode == ViewMode::Read {
             return;
         }
+        if !tab.prepare_markdown(cx) {
+            self.show_toast(t(self.locale(), Key::LargeSourceOnly).into(), false, cx);
+            return;
+        }
         tab.ensure_derived_synced(cx);
         if tab.view_mode == ViewMode::Live {
             tab.append_new_block(snippet, window, cx);
@@ -2361,104 +2147,45 @@ impl WorkspaceView {
     }
 
     pub fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let already_open = self.find_open;
         self.find_open = true;
+        let selection = self
+            .active_tab()
+            .map(|tab| tab.editor_state.read(cx).selected_range())
+            .unwrap_or(0..0);
+        let selected = self
+            .active_tab()
+            .and_then(|tab| {
+                let text = tab.editor_state.read(cx).text();
+                text.try_slice(selection.clone())
+                    .ok()
+                    .map(|s| s.to_string())
+            })
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains(['\n', '\r']))
+            .unwrap_or_default();
+        if !already_open && !selected.is_empty() {
+            // WPS style: seed the query from the highlighted word and search
+            // downward from the end of that selection.
+            let end = selected.len();
+            self.find_input.update(cx, |st, cx| {
+                st.set_value(selected, window, cx);
+                st.set_selected_range(0..end, cx);
+            });
+            if let Some(tab) = self.active_tab_mut() {
+                tab.find_index.set_open_anchor(Some(
+                    selection.end.min(tab.editor_state.read(cx).text().len()),
+                ));
+            }
+        } else if !already_open && let Some(tab) = self.active_tab_mut() {
+            let end = selection.end.min(tab.editor_state.read(cx).text().len());
+            tab.find_index.set_open_anchor(Some(end));
+        } else if already_open {
+            let len = self.find_input.read(cx).value().len();
+            self.find_input
+                .update(cx, |st, cx| st.set_selected_range(0..len, cx));
+        }
         self.find_input.update(cx, |st, cx| st.focus(window, cx));
-        self.refresh_find_matches(cx);
-    }
-
-    pub fn refresh_find_matches(&mut self, cx: &mut Context<Self>) {
-        let query = self.find_input.read(cx).value().to_string();
-        let match_case = self.find_match_case;
-        if let Some(tab) = self.active_tab_mut() {
-            tab.recompute_find(&query, match_case);
-        }
-        cx.notify();
-    }
-
-    pub fn step_find_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.find_input.read(cx).value().to_string();
-        let match_case = self.find_match_case;
-        let Some(tab) = self.active_tab_mut() else {
-            return;
-        };
-        let committed = tab.commit_active_block(window, cx);
-        tab.ensure_derived_synced(cx);
-        if committed || (tab.find_matches.is_empty() && !query.is_empty()) {
-            tab.recompute_find(&query, match_case);
-        }
-        if tab.find_matches.is_empty() {
-            return;
-        }
-        let len = tab.find_matches.len() as isize;
-        let next_idx = (tab.find_current as isize + delta).rem_euclid(len) as usize;
-        let candidate = tab.find_matches[next_idx].clone();
-        if candidate.end > tab.content.len()
-            || !tab.content.is_char_boundary(candidate.start)
-            || !tab.content.is_char_boundary(candidate.end)
-        {
-            tab.recompute_find(&query, match_case);
-            if tab.find_matches.is_empty() {
-                return;
-            }
-            tab.find_current = 0;
-        } else {
-            tab.find_current = next_idx;
-        }
-        let range = tab.find_matches[tab.find_current].clone();
-        let line_no = tab.content[..range.start]
-            .bytes()
-            .filter(|&b| b == b'\n')
-            .count()
-            + 1;
-        let start = range.start;
-        self.jump_to_heading(start, line_no, window, cx);
-    }
-
-    pub fn replace_current_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let replacement = self.replace_input.read(cx).value().to_string();
-        let query = self.find_input.read(cx).value().to_string();
-        let match_case = self.find_match_case;
-        if let Some(tab) = self.active_tab_mut() {
-            tab.commit_active_block(window, cx);
-            tab.ensure_derived_synced(cx);
-            if !query.is_empty() {
-                let prev_cur = tab.find_current;
-                tab.recompute_find(&query, match_case);
-                if !tab.find_matches.is_empty() {
-                    tab.find_current = prev_cur.min(tab.find_matches.len() - 1);
-                }
-            }
-            if let Some(range) = tab.find_matches.get(tab.find_current).cloned()
-                && let Some(updated) = try_replace_block(&tab.content, range, &replacement)
-            {
-                tab.set_content(updated, true, window, cx);
-                tab.recompute_find(&query, match_case);
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn replace_all_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.find_input.read(cx).value().to_string();
-        if query.is_empty() {
-            return;
-        }
-        let replacement = self.replace_input.read(cx).value().to_string();
-        let match_case = self.find_match_case;
-        if let Some(tab) = self.active_tab_mut() {
-            tab.commit_active_block(window, cx);
-            tab.ensure_derived_synced(cx);
-            tab.recompute_find(&query, match_case);
-            let mut updated = tab.content.clone();
-            for range in tab.find_matches.iter().rev() {
-                if let Some(next) = try_replace_block(&updated, range.clone(), &replacement) {
-                    updated = next;
-                }
-            }
-            tab.set_content(updated, true, window, cx);
-            tab.recompute_find(&query, match_case);
-        }
-        cx.notify();
+        self.refresh_find_matches_in(Some(window), cx);
     }
 
     pub fn toggle_auto_check_updates(
@@ -2753,6 +2480,10 @@ impl WorkspaceView {
     }
 
     pub fn confirm_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|tab| tab.saving) {
+            self.show_toast(t(self.locale(), Key::SavingDocument).into(), false, cx);
+            return;
+        }
         self.update_confirm_open = false;
         let UpdateState::ReadyToInstall(prepared) = self.update_state.clone() else {
             cx.notify();
@@ -3001,6 +2732,24 @@ impl WorkspaceView {
             || self.context_menu.is_some()
             || ev.prefer_character_input
         {
+            return;
+        }
+
+        if key == "f3" && !ctrl && !mods.alt {
+            cx.stop_propagation();
+            if !self.find_open {
+                // With a remembered query F3 jumps straight from the editor cursor
+                // and keeps focus in the document, ideal for reading long logs.
+                if self.find_input.read(cx).value().is_empty() {
+                    self.open_find_bar(window, cx);
+                    return;
+                }
+                // step_find_match searches from the editor cursor directly;
+                // running a refresh first would land on the cursor's match and
+                // then immediately step past it (skipping a whole entry).
+                self.find_open = true;
+            }
+            self.step_find_match(if mods.shift { -1 } else { 1 }, window, cx);
             return;
         }
 
@@ -3552,21 +3301,4 @@ impl Render for WorkspaceView {
             })
             .when_some(render_toast(self, p, window, cx), |d, toast| d.child(toast))
     }
-}
-
-fn apply_editor_prefs(
-    settings: &NibSettings,
-    fast_mode: bool,
-    editor: &Entity<EditorState>,
-    soft_wrap_flag: &crate::hscroll::SoftWrapFlag,
-    window: &mut Window,
-    cx: &mut Context<WorkspaceView>,
-) {
-    // Large editable files (> 2 MB) force soft-wrap off to avoid layout stalls.
-    let wrap = if fast_mode { false } else { settings.word_wrap };
-    soft_wrap_flag.set(wrap);
-    editor.update(cx, |ed, cx| {
-        ed.set_soft_wrap(wrap, window, cx);
-        ed.set_line_number(settings.show_line_numbers, window, cx);
-    });
 }

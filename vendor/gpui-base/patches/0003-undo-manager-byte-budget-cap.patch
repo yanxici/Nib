@@ -1,0 +1,249 @@
+--- a/src/input/base/undo_manager.rs
++++ b/src/input/base/undo_manager.rs
+@@ -8,7 +8,12 @@
+ 
+ const MAX_UNDO_TRANSACTIONS: usize = 1000;
+ const MAX_CHANGES_PER_TRANSACTION: usize = 1000;
++pub(super) const MAX_UNDO_BYTES: usize = 32 * 1024 * 1024;
+ 
++fn change_bytes(change: &Change) -> usize {
++    change.old_text.len().saturating_add(change.new_text.len())
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(crate) enum EditIntent {
+     Typing,
+@@ -29,6 +34,8 @@
+     /// single-cursor keystrokes is merged into one change, so this, not
+     /// `changes.len()`, decides when the transaction is full.
+     recorded_changes: usize,
++    /// Total UTF-8 byte length of `old_text + new_text` across `changes`.
++    bytes: usize,
+     /// The cursors as they stood before this transaction, restored on undo.
+     selections_before: Option<Vec<CursorSelection>>,
+     /// The cursors as they stood after it, restored on redo.
+@@ -69,6 +76,9 @@
+ pub(crate) struct UndoManager {
+     undo_transactions: Vec<UndoTransaction>,
+     redo_transactions: Vec<UndoTransaction>,
++    undo_bytes: usize,
++    redo_bytes: usize,
++    max_undo_bytes: usize,
+     enabled: bool,
+     ignoring: bool,
+     transaction_depth: usize,
+@@ -84,6 +94,9 @@
+         Self {
+             undo_transactions: Vec::new(),
+             redo_transactions: Vec::new(),
++            undo_bytes: 0,
++            redo_bytes: 0,
++            max_undo_bytes: MAX_UNDO_BYTES,
+             enabled: true,
+             ignoring: false,
+             transaction_depth: 0,
+@@ -95,6 +108,23 @@
+         }
+     }
+ 
++    #[cfg(test)]
++    fn with_max_bytes(max_undo_bytes: usize) -> Self {
++        Self {
++            max_undo_bytes,
++            ..Self::new()
++        }
++    }
++
++    fn evict_excess_undo(&mut self, incoming_bytes: usize) {
++        while !self.undo_transactions.is_empty()
++            && self.undo_bytes.saturating_add(incoming_bytes) > self.max_undo_bytes
++        {
++            let evicted = self.undo_transactions.remove(0);
++            self.undo_bytes = self.undo_bytes.saturating_sub(evicted.bytes);
++        }
++    }
++
+     pub(super) fn set_group_interval(&mut self, interval: Duration) {
+         self.group_interval = Some(interval);
+     }
+@@ -199,6 +229,22 @@
+         }
+ 
+         self.redo_transactions.clear();
++        self.redo_bytes = 0;
++        let batch_bytes = changes
++            .iter()
++            .map(change_bytes)
++            .fold(0usize, usize::saturating_add);
++        if batch_bytes > self.max_undo_bytes {
++            // An oversized single edit (e.g. a huge replace_all) must not pin
++            // twice the file size in memory; drop prior history so undo stays
++            // consistent with the new document state.
++            self.undo_transactions.clear();
++            self.undo_bytes = 0;
++            self.coalescing_boundary = true;
++            self.last_changed_at = Some(Instant::now());
++            return;
++        }
++
+         let group_interval_elapsed = self.group_interval.is_some_and(|interval| {
+             self.last_changed_at
+                 .is_some_and(|last_changed_at| last_changed_at.elapsed() > interval)
+@@ -210,6 +256,7 @@
+                 previous.intent == intent
+                     && previous.last_batch_len == changes.len()
+                     && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
++                    && previous.bytes.saturating_add(batch_bytes) <= self.max_undo_bytes
+                     && is_adjacent_batch(intent, previous.trailing_batch(), &changes)
+             });
+         self.last_changed_at = Some(Instant::now());
+@@ -228,29 +275,47 @@
+                 && let [change] = changes.as_slice()
+                 && let Some(last) = previous.changes.last_mut()
+             {
++                let old_item_bytes = change_bytes(last);
+                 last.new_text
+                     .truncate(change.old_range.start - last.new_range.start);
+                 last.new_text.push_str(&change.new_text);
+                 last.new_range.end = change.new_range.end;
++                let new_item_bytes = change_bytes(last);
++                previous.bytes = previous
++                    .bytes
++                    .saturating_sub(old_item_bytes)
++                    .saturating_add(new_item_bytes);
++                self.undo_bytes = self
++                    .undo_bytes
++                    .saturating_sub(old_item_bytes)
++                    .saturating_add(new_item_bytes);
++                self.evict_excess_undo(0);
+                 return;
+             }
+             previous.changes.extend(changes);
++            previous.bytes = previous.bytes.saturating_add(batch_bytes);
++            self.undo_bytes = self.undo_bytes.saturating_add(batch_bytes);
++            self.evict_excess_undo(0);
+             return;
+         }
+ 
++        self.evict_excess_undo(batch_bytes);
+         if self.undo_transactions.len() >= MAX_UNDO_TRANSACTIONS {
+-            self.undo_transactions.remove(0);
++            let evicted = self.undo_transactions.remove(0);
++            self.undo_bytes = self.undo_bytes.saturating_sub(evicted.bytes);
+         }
+         self.undo_transactions.push(UndoTransaction {
+             intent,
+             last_batch_len: changes.len(),
+             recorded_changes: changes.len(),
++            bytes: batch_bytes,
+             changes,
+             selections_before: None,
+             selections_after: None,
+             auto_closed_pairs_before: None,
+             auto_closed_pairs_after: None,
+         });
++        self.undo_bytes = self.undo_bytes.saturating_add(batch_bytes);
+         self.coalescing_boundary = intent == EditIntent::Atomic;
+     }
+ 
+@@ -363,6 +428,8 @@
+     pub(super) fn clear(&mut self) {
+         self.undo_transactions.clear();
+         self.redo_transactions.clear();
++        self.undo_bytes = 0;
++        self.redo_bytes = 0;
+         self.transaction_depth = 0;
+         self.pending = None;
+         self.pending_intent = None;
+@@ -373,6 +440,8 @@
+     pub(super) fn undo(&mut self) -> Option<Replay> {
+         self.commit_all_transactions();
+         let transaction = self.undo_transactions.pop()?;
++        self.undo_bytes = self.undo_bytes.saturating_sub(transaction.bytes);
++        self.redo_bytes = self.redo_bytes.saturating_add(transaction.bytes);
+         let replay = Replay {
+             changes: transaction.changes.iter().rev().cloned().collect(),
+             selections: transaction.selections_before.clone(),
+@@ -387,6 +456,8 @@
+     pub(super) fn redo(&mut self) -> Option<Replay> {
+         self.commit_all_transactions();
+         let transaction = self.redo_transactions.pop()?;
++        self.redo_bytes = self.redo_bytes.saturating_sub(transaction.bytes);
++        self.undo_bytes = self.undo_bytes.saturating_add(transaction.bytes);
+         let replay = Replay {
+             changes: transaction.changes.clone(),
+             selections: transaction.selections_after.clone(),
+@@ -655,5 +726,73 @@
+             [typing_change(0, &"a".repeat(MAX_CHANGES_PER_TRANSACTION))]
+         );
+         assert!(manager.undo().is_none());
++    }
++
++    #[test]
++    fn default_undo_byte_budget_is_32_mib() {
++        assert_eq!(MAX_UNDO_BYTES, 32 * 1024 * 1024);
++    }
++
++    #[test]
++    fn evicts_oldest_transactions_to_stay_within_byte_budget() {
++        let mut manager = UndoManager::with_max_bytes(25);
++        manager.record_transaction(typing_change(0, "1234567890"), EditIntent::Atomic); // 10
++        manager.record_transaction(typing_change(10, "abcdefghij"), EditIntent::Atomic); // 20
++        assert_eq!(manager.undo_bytes, 20);
++        assert_eq!(manager.undo_count(), 2);
++
++        // Adding 10 bytes exceeds 25 -> evicts the oldest entry.
++        manager.record_transaction(typing_change(20, "0123456789"), EditIntent::Atomic);
++        assert_eq!(manager.undo_bytes, 20);
++        assert_eq!(manager.undo_count(), 2);
++
++        // Undo moves bytes to redo, redo moves them back with no drift.
++        assert_eq!(manager.undo().unwrap().changes[0].new_text, "0123456789");
++        assert_eq!(manager.undo_bytes, 10);
++        assert_eq!(manager.redo_bytes, 10);
++        assert_eq!(manager.redo().unwrap().changes[0].new_text, "0123456789");
++        assert_eq!(manager.undo_bytes, 20);
++        assert_eq!(manager.redo_bytes, 0);
++        assert_eq!(manager.undo().unwrap().changes[0].new_text, "0123456789");
++        assert_eq!(manager.undo().unwrap().changes[0].new_text, "abcdefghij");
++        assert!(manager.undo().is_none());
++        assert_eq!(manager.undo_bytes, 0);
++    }
++
++    #[test]
++    fn oversized_single_transaction_drops_history_instead_of_pinning_memory() {
++        let mut manager = UndoManager::with_max_bytes(16);
++        manager.record_transaction(typing_change(0, "hello"), EditIntent::Atomic);
++        assert_eq!(manager.undo_count(), 1);
++
++        let big = Change::new(0..5, "hello", 0..32, &"x".repeat(32));
++        manager.record_transaction(big, EditIntent::Atomic);
++        assert_eq!(manager.undo_count(), 0);
++        assert_eq!(manager.undo_bytes, 0);
++        assert_eq!(manager.redo_bytes, 0);
++        assert!(manager.undo().is_none());
++    }
++
++    #[test]
++    fn coalesced_typing_tracks_byte_budget_without_drift_or_underflow() {
++        // Coalescing within transaction cap evicts the older atomic entry.
++        let mut manager = UndoManager::with_max_bytes(12);
++        manager.record_transaction(typing_change(0, "12345"), EditIntent::Atomic); // 5
++        manager.record_transaction(typing_change(5, "abcd"), EditIntent::Typing); // 9
++        manager.record_transaction(typing_change(9, "efgh"), EditIntent::Typing); // merges to 8, total 13 > 12 -> evicts "12345"
++        assert_eq!(manager.undo_bytes, 8);
++        assert_eq!(manager.undo_count(), 1);
++        assert_eq!(manager.undo().unwrap().changes[0].new_text, "abcdefgh");
++        assert!(manager.undo().is_none());
++        assert_eq!(manager.undo_bytes, 0);
++
++        // Coalescing that would push the current transaction over budget splits instead.
++        let mut split_mgr = UndoManager::with_max_bytes(10);
++        split_mgr.record_transaction(typing_change(0, "abcdef"), EditIntent::Typing); // 6
++        split_mgr.record_transaction(typing_change(6, "ghijk"), EditIntent::Typing); // 6 + 5 = 11 > 10 -> split & evict "abcdef"
++        assert_eq!(split_mgr.undo_bytes, 5);
++        assert_eq!(split_mgr.undo_count(), 1);
++        assert_eq!(split_mgr.undo().unwrap().changes[0].new_text, "ghijk");
++        assert_eq!(split_mgr.undo_bytes, 0);
+     }
+ }
