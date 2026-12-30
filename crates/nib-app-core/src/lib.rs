@@ -5,6 +5,7 @@ pub mod fs_ops;
 pub mod office_text;
 pub mod session;
 pub mod settings;
+pub mod updater;
 
 pub use document::{
     ASYNC_LOAD_THRESHOLD_BYTES, DISABLE_SYNTAX_HIGHLIGHT_BYTES, Encoding,
@@ -25,3 +26,8 @@ pub use fs_ops::{
 pub use office_text::{ExtractedDocument, extract_office_text, is_extractable_document_kind};
 pub use session::{SessionState, record_recent};
 pub use settings::{MotionMode, NibSettings, TextRendering, ViewMode};
+pub use updater::{
+    CURRENT_VERSION, CheckOutcome, PreparedUpdate, REPO_NAME, REPO_OWNER, ReleaseAsset,
+    ReleaseInfo, UpdateError, auto_check_disabled_by_env, check_latest_release,
+    download_and_verify, is_portable_install, launch_prepared_update,
+};

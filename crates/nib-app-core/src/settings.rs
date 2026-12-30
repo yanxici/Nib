@@ -56,6 +56,7 @@ pub struct NibSettings {
     pub word_wrap: bool,
     pub show_line_numbers: bool,
     pub auto_save: bool,
+    pub auto_check_updates: bool,
     /// User overrides keyed by stable action code.
     pub shortcuts: BTreeMap<String, String>,
 }
@@ -81,6 +82,7 @@ impl Default for NibSettings {
             word_wrap: true,
             show_line_numbers: true,
             auto_save: false,
+            auto_check_updates: true,
             shortcuts: BTreeMap::new(),
         }
     }
@@ -172,13 +174,19 @@ mod tests {
         assert_eq!(s.color_theme, "vscode");
         assert!(s.glass_enabled);
         assert_eq!(s.default_md_mode, ViewMode::Live);
+        assert!(s.auto_check_updates);
     }
 
     #[test]
-    fn legacy_settings_default_to_empty_shortcuts() {
+    fn legacy_settings_default_to_empty_shortcuts_and_auto_check_enabled() {
         let settings: NibSettings = serde_json::from_str(r#"{"locale":"en-US"}"#).unwrap();
         assert_eq!(settings.locale, "en-US");
         assert!(settings.shortcuts.is_empty());
+        assert!(settings.auto_check_updates);
+
+        let disabled: NibSettings =
+            serde_json::from_str(r#"{"auto_check_updates":false}"#).unwrap();
+        assert!(!disabled.auto_check_updates);
     }
 
     #[test]
