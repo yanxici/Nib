@@ -1089,6 +1089,16 @@ pub fn render_update_confirm_dialog(
     } else {
         Key::UpdateDialogModeInstaller
     };
+    let current_dir_line = if !prepared.portable {
+        nib_app_core::current_install_dir().ok().map(|dir| {
+            fill(
+                t(lang, Key::UpdateDialogCurrentDir),
+                &[("dir", &dir.display().to_string())],
+            )
+        })
+    } else {
+        None
+    };
     let opacity = progress;
     let lift = px((1.0 - progress) * 8.0);
 
@@ -1199,6 +1209,21 @@ pub fn render_update_confirm_dialog(
                                 .text_color(p.body)
                                 .child(t(lang, mode_key)),
                         )
+                        .when_some(current_dir_line, |d, dir_line| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .px(px(9.))
+                                    .py(px(6.))
+                                    .rounded(px(RADIUS_MD))
+                                    .bg(alpha(p.accent, if p.dark { 0.12 } else { 0.08 }))
+                                    .text_size(px(TEXT_XS))
+                                    .line_height(px(LINE_XS + 2.))
+                                    .text_color(p.text)
+                                    .truncate()
+                                    .child(dir_line),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(TEXT_XS))

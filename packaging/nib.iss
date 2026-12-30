@@ -3,7 +3,7 @@
   #define MyAppVersion AppVersion
 #else
   #ifndef MyAppVersion
-    #define MyAppVersion "0.3.2"
+    #define MyAppVersion "0.3.3"
   #endif
 #endif
 #ifndef ExeSource
@@ -18,6 +18,8 @@ AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={localappdata}\Programs\Nib
+DisableDirPage=no
+UsePreviousAppDir=yes
 DefaultGroupName=Nib
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -54,3 +56,95 @@ Name: "{autodesktop}\Nib"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch Nib"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
+
+[Code]
+const
+  PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+
+function EnumProcesses(var ProcessIds: DWORD; Count: DWORD; var Needed: DWORD): BOOL;
+  external 'EnumProcesses@psapi.dll stdcall';
+function OpenProcess(DesiredAccess: DWORD; InheritHandle: BOOL; ProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+function QueryFullProcessImageNameW(ProcessHandle: THandle; Flags: DWORD;
+  ExeName: String; var Size: DWORD): BOOL;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+
+// Find the directory of a running Nib.exe so in-app updates from older builds
+// (which invoke the installer with /SILENT and without /DIR) still update the
+// copy the user is actually running instead of DefaultDirName on C:.
+var
+  DetectedNibDir: String;
+
+function FindRunningNibDir: String;
+var
+  Pids: array of DWORD;
+  Needed, Count, i, BufLen: DWORD;
+  Handle: THandle;
+  Buf, Path: String;
+begin
+  Result := '';
+  SetLength(Pids, 4096);
+  Needed := 0;
+  if not EnumProcesses(Pids[0], 16384, Needed) then
+    exit;
+  Count := Needed div 4;
+  if Count > 4096 then
+    Count := 4096;
+  SetLength(Buf, 32768);
+  for i := 0 to Count - 1 do
+  begin
+    Handle := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, Pids[i]);
+    if Handle <> 0 then
+    begin
+      SetLength(Buf, 32768);
+      BufLen := 32768;
+      if QueryFullProcessImageNameW(Handle, 0, Buf, BufLen) then
+      begin
+        SetLength(Buf, BufLen);
+        Path := Buf;
+        if CompareText(ExtractFileName(Path), '{#MyAppExeName}') = 0 then
+        begin
+          Log(Format('Found running %s (PID %d): %s', ['{#MyAppExeName}', Pids[i], Path]));
+          Result := ExtractFileDir(Path);
+          CloseHandle(Handle);
+          exit;
+        end;
+      end;
+      CloseHandle(Handle);
+    end;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  // Capture the running copy as early as possible: the legacy updater closes
+  // Nib right after spawning Setup, so Nib may already be gone later on.
+  if ExpandConstant('{param:DIR}') = '' then
+    DetectedNibDir := FindRunningNibDir;
+  Result := True;
+end;
+
+procedure InitializeWizard;
+begin
+  if ExpandConstant('{param:DIR}') = '' then
+  begin
+    if DetectedNibDir = '' then
+      DetectedNibDir := FindRunningNibDir;
+    if DetectedNibDir <> '' then
+    begin
+      WizardForm.DirEdit.Text := DetectedNibDir;
+      Log('Using running app directory for update: ' + DetectedNibDir);
+    end;
+  end;
+end;
+
+// Legacy in-app updaters (v0.3.1/v0.3.2) spawn Setup with `/SILENT` and then
+// close Nib, which previously skipped `[Run]` and left the app closed. Relaunch
+// Nib after a silent update, while leaving `/VERYSILENT` automation alone.
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+begin
+  Result := Pos('/VERYSILENT', Uppercase(GetCmdTail)) = 0;
+end;

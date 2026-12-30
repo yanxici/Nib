@@ -286,8 +286,9 @@ where
 #[cfg(target_os = "windows")]
 pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateError> {
     if !prepared.portable {
+        let install_dir = current_install_dir()?;
         Command::new(&prepared.asset_path)
-            .args(["/SILENT", "/CLOSEAPPLICATIONS"])
+            .args(installer_update_args(&install_dir))
             .spawn()
             .map_err(|e| UpdateError::Io(e.to_string()))?;
         return Ok(());
@@ -330,6 +331,24 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateErr
         .spawn()
         .map_err(|e| UpdateError::Io(e.to_string()))?;
     Ok(())
+}
+
+pub fn current_install_dir() -> Result<PathBuf, UpdateError> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .ok_or_else(|| UpdateError::Io("unable to locate current install directory".into()))
+}
+
+/// Build Inno Setup arguments for an in-app update of an installed copy.
+///
+/// Never pass `/SILENT` or `/VERYSILENT`: the wizard's directory page must stay
+/// visible so the user can confirm or change the target folder. `/DIR=` overrides
+/// both `DefaultDirName` and any stale registry uninstall path.
+pub fn installer_update_args(install_dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut dir_arg = std::ffi::OsString::from("/DIR=");
+    dir_arg.push(install_dir.as_os_str());
+    vec![dir_arg, std::ffi::OsString::from("/CLOSEAPPLICATIONS")]
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1385,6 +1404,23 @@ mod tests {
         let v1_portable = TempDir::new("v1_portable");
         fs::write(v1_portable.0.join("portable.ini"), "portable=1\n").unwrap();
         assert!(is_portable_install_dir(&v1_portable.0));
+    }
+
+    #[test]
+    fn installer_update_args_preselect_current_dir_without_silent_flags() {
+        let target = Path::new(r"D:\Tools\Nib Editor");
+        let args = installer_update_args(target);
+        assert_eq!(args.len(), 2);
+        assert_eq!(
+            args[0],
+            std::ffi::OsString::from(r"/DIR=D:\Tools\Nib Editor")
+        );
+        assert_eq!(args[1], std::ffi::OsString::from("/CLOSEAPPLICATIONS"));
+        for arg in &args {
+            let text = arg.to_string_lossy();
+            assert_ne!(text, "/SILENT");
+            assert_ne!(text, "/VERYSILENT");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 **A minimal, restrained Markdown and large-text workbench**
 
-`v0.3.2` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.3.3` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 [简体中文](README.md) · English
 

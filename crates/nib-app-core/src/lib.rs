@@ -30,5 +30,6 @@ pub use settings::{MotionMode, NibSettings, TextRendering, ViewMode};
 pub use updater::{
     CURRENT_VERSION, CheckOutcome, PreparedUpdate, REPO_NAME, REPO_OWNER, ReleaseAsset,
     ReleaseInfo, UpdateError, auto_check_disabled_by_env, check_latest_release,
-    download_and_verify, is_portable_install, launch_prepared_update,
+    current_install_dir, download_and_verify, installer_update_args, is_portable_install,
+    launch_prepared_update,
 };
