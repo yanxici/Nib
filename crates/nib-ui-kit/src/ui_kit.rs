@@ -23,7 +23,7 @@ pub use gpui::{
     UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowDecorations, WindowOptions, actions, anchored, black,
     bounds, canvas, deferred, div, fill, font, hsla, img, linear_color_stop, linear_gradient, list,
-    opaque_grey, point, px, relative, rems, rgb, rgba, size, transparent_black, uniform_list,
+    opaque_grey, point, px, relative, rems, rgb, rgba, size, svg, transparent_black, uniform_list,
     white,
 };
 

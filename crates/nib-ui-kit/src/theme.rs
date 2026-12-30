@@ -206,12 +206,11 @@ impl Palette {
     }
 
     pub fn shadow_brand(&self) -> Vec<BoxShadow> {
-        let (drop_a, glow_a) = if self.dark {
-            (0.45, 0.18)
+        let (drop_a, contact_a) = if self.dark {
+            (0.42, 0.24)
         } else {
-            (0.10, 0.12)
+            (0.11, 0.06)
         };
-        let sat = if self.brand.s < 0.08 { 0.0 } else { 1.0 };
         vec![
             BoxShadow {
                 color: hsla(0., 0., 0., drop_a),
@@ -221,9 +220,9 @@ impl Palette {
                 inset: false,
             },
             BoxShadow {
-                color: alpha(self.brand, glow_a * sat),
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(16.),
+                color: hsla(0., 0., 0., contact_a),
+                offset: point(px(0.), px(1.)),
+                blur_radius: px(3.),
                 spread_radius: px(0.),
                 inset: false,
             },
