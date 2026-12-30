@@ -61,6 +61,8 @@ fn main() {
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if is_msvc {
         println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winhttp.dll");
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

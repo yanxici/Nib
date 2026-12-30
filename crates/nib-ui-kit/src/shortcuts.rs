@@ -15,6 +15,7 @@ pub enum ActionId {
     ToggleTheme,
     ToggleSidebar,
     OpenSettings,
+    CheckUpdate,
     ExportHtml,
     MdBold,
     MdItalic,
@@ -97,6 +98,12 @@ pub const SHORTCUTS: &[ShortcutDef] = &[
         code: "openSettings",
         default: "Ctrl+,",
         label: Key::ShortcutOpenSettings,
+    },
+    ShortcutDef {
+        id: ActionId::CheckUpdate,
+        code: "checkUpdate",
+        default: "Ctrl+Shift+U",
+        label: Key::ShortcutCheckUpdate,
     },
     ShortcutDef {
         id: ActionId::ExportHtml,
@@ -435,7 +442,8 @@ mod tests {
         let overrides = Overrides::new();
         assert_eq!(validate(&overrides), Ok(()));
         let bindings = Bindings::resolve(&overrides);
-        assert_eq!(SHORTCUTS.len(), 17);
+        assert_eq!(SHORTCUTS.len(), 18);
+        assert_eq!(effective(&overrides, ActionId::CheckUpdate), "Ctrl+Shift+U");
         for def in SHORTCUTS {
             let chord = effective_chord(&overrides, def.id);
             assert_eq!(chord.recorded().as_deref(), Some(def.default));
