@@ -2483,3 +2483,167 @@ fn editor_focused_ctrl_f_opens_nib_find_bar_not_engine_panel(cx: &mut TestAppCon
     );
     draw(vcx);
 }
+
+#[gpui::test]
+fn notepad_timestamp_go_to_and_encoding_controls_work_end_to_end(cx: &mut TestAppContext) {
+    use nib_app_core::{Encoding, LineEnding};
+
+    let dir = TempDir::new("notepad_features");
+    let note_path = dir.path.join("note.txt");
+    fs::write(&note_path, "第一行\r\n第二行\r\n第三行 中文 abc\r\n").unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            // Use Source mode so cursor position and edit visibility are exact.
+            assert!(this.open_file_path(note_path.clone(), window, cx));
+            let tab = this.active_tab_mut().unwrap();
+            tab.view_mode = ViewMode::Source;
+            tab.ensure_derived_synced(cx);
+        });
+    });
+    draw(vcx);
+
+    // 1) Go to line 3, column 5 via Ctrl+G (tested through open + submit methods).
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.open_go_to_bar(window, cx);
+            assert!(this.go_to_open);
+            assert!(!this.find_open);
+            this.go_to_input
+                .update(cx, |st, cx| st.set_value("3:5".to_owned(), window, cx));
+            this.submit_go_to_line(window, cx);
+            assert!(!this.go_to_open);
+
+            let tab = this.active_tab().unwrap();
+            assert!(!tab.dirty, "jumping cursor must never dirty the file");
+            let pos = tab.editor_state.read(cx).cursor_position();
+            assert_eq!(pos.line, 2, "line 3 is 0-based row 2");
+            assert_eq!(pos.character, 4, "column 5 is 0-based character index 4");
+        });
+    });
+
+    // Invalid input keeps the go-to bar open and shows an error.
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.open_go_to_bar(window, cx);
+            this.go_to_input
+                .update(cx, |st, cx| st.set_value("0".to_owned(), window, cx));
+            this.submit_go_to_line(window, cx);
+            assert!(this.go_to_open);
+            assert!(this.go_to_error.is_some());
+            this.close_go_to_bar(window, cx);
+            assert!(!this.go_to_open);
+        });
+    });
+
+    // 2) F5 timestamp inserts at cursor, marks dirty, and Ctrl+Z undoes cleanly.
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            let tab = this.active_tab_mut().unwrap();
+            tab.editor_state.update(cx, |ed, cx| {
+                ed.set_cursor_position(gpui_base::input::Position::new(2, 0), window, cx);
+                // Select "第三行" (first 3 characters of row 2) so F5 replaces selection like Notepad.
+                let line_start = ed.text().line_start_offset(2);
+                ed.set_selected_range(line_start..line_start + 9, cx);
+            });
+        });
+    });
+    vcx.simulate_keystrokes("f5");
+    vcx.update(|_, cx| {
+        ws.read_with(cx, |this, cx| {
+            let tab = this.active_tab().unwrap();
+            assert!(tab.dirty, "F5 insertion must mark document dirty");
+            let text = tab.editor_state.read(cx).text().to_string();
+            assert!(
+                text.contains(" 202"),
+                "expected Notepad-style timestamp in {text}"
+            );
+        });
+    });
+    // Undo via keyboard returns to original text.
+    vcx.simulate_keystrokes("ctrl-z");
+    vcx.update(|_, cx| {
+        ws.read_with(cx, |this, cx| {
+            let tab = this.active_tab().unwrap();
+            let text = tab.editor_state.read(cx).text().to_string();
+            assert!(
+                text.contains("第三行 中文"),
+                "undo must restore original selected text, got {text:?}"
+            );
+        });
+    });
+
+    // 3) Encoding switch refuses lossy GBK conversion, allows clean ones.
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            let tab = this.active_tab_mut().unwrap();
+            tab.editor_state.update(cx, |ed, cx| {
+                ed.set_cursor_position(gpui_base::input::Position::new(0, 0), window, cx);
+                ed.insert("🚀", window, cx);
+            });
+            let tab = this.active_tab_mut().unwrap();
+            tab.pull_from_editor(cx);
+        });
+    });
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.set_active_encoding(Encoding::Gbk, window, cx);
+            assert_ne!(
+                this.active_tab().unwrap().encoding,
+                Encoding::Gbk,
+                "cannot switch to GBK when emoji is present"
+            );
+            this.set_active_encoding(Encoding::Utf8Bom, window, cx);
+            assert_eq!(this.active_tab().unwrap().encoding, Encoding::Utf8Bom);
+            this.set_active_line_ending(LineEnding::Lf, cx);
+            assert_eq!(this.active_tab().unwrap().line_ending, LineEnding::Lf);
+        });
+    });
+}
+
+#[gpui::test]
+fn opening_forwarded_files_reuses_existing_window_tabs_and_skips_duplicates(
+    cx: &mut TestAppContext,
+) {
+    let dir = TempDir::new("forward_tabs");
+    let a = dir.path.join("a.txt");
+    let b = dir.path.join("b.txt");
+    let c = dir.path.join("c.txt");
+    fs::write(&a, "alpha").unwrap();
+    fs::write(&b, "beta").unwrap();
+    fs::write(&c, "gamma").unwrap();
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            assert!(this.open_file_path(a.clone(), window, cx));
+            assert_eq!(this.tabs.len(), 1);
+        });
+    });
+    draw(vcx);
+
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            // Simulate a second Nib.exe forwarding multiple files to this instance.
+            this.open_forwarded_paths(vec![a.clone(), b.clone(), c.clone()], window, cx);
+        });
+    });
+    for _ in 0..20 {
+        vcx.executor().advance_clock(Duration::from_millis(50));
+        vcx.run_until_parked();
+    }
+
+    vcx.update(|_, cx| {
+        ws.read_with(cx, |this, _| {
+            // Existing 'a.txt' tab reused, 'b.txt' and 'c.txt' appended -> 3 tabs total.
+            assert_eq!(
+                this.tabs.len(),
+                3,
+                "forwarded files must share one window's tabs"
+            );
+            assert_eq!(this.active_tab, Some(this.tabs.len() - 1));
+            assert_eq!(this.tabs[this.active_tab.unwrap()].title, "c.txt");
+        });
+    });
+}

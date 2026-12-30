@@ -113,7 +113,13 @@ pub fn render_editor_stage(
         motion::fade_in_on_key("nib-stage-fade", fade_key, 3.0, window, cx);
     let find_presence = motion::reveal_presence(
         format!("nib-find-presence-{}", tab.id),
-        view.find_open,
+        view.find_open && !view.go_to_open,
+        window,
+        cx,
+    );
+    let go_to_presence = motion::reveal_presence(
+        format!("nib-go-to-presence-{}", tab.id),
+        view.go_to_open,
         window,
         cx,
     );
@@ -144,6 +150,13 @@ pub fn render_editor_stage(
                 ("nib-find-reveal", tab.id),
                 find_presence.progress,
                 render_find_bar(view, tab, p, lang, cx).into_any_element(),
+            ))
+        })
+        .when(go_to_presence.should_render(), |d| {
+            d.child(MotionReveal::new(
+                ("nib-go-to-reveal", tab.id),
+                go_to_presence.progress,
+                render_go_to_bar(view, p, lang, cx).into_any_element(),
             ))
         })
         .when(show_lossy_banner, |d| {
@@ -551,6 +564,64 @@ fn render_markdown_toolbar(
                     })),
                 ),
         )
+}
+
+fn render_go_to_bar(
+    view: &WorkspaceView,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
+    let mut bar = div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .items_center()
+        .gap(px(10.))
+        .px(px(12.))
+        .py(px(6.))
+        .bg(if p.dark { p.raised } else { p.chrome })
+        .border_b_1()
+        .border_color(p.hairline())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .text_size(px(TEXT_XS))
+                .line_height(px(LINE_XS))
+                .font_weight(WEIGHT_SEMIBOLD)
+                .text_color(p.text)
+                .child(t(lang, Key::GoToBarTitle)),
+        )
+        .child(
+            div()
+                .w(px(240.))
+                .child(Input::new(&view.go_to_input).small()),
+        )
+        .child(
+            Button::new("go-to-submit")
+                .primary()
+                .small()
+                .label(t(lang, Key::DialogConfirmCreate))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.submit_go_to_line(window, cx);
+                })),
+        )
+        .child(
+            div()
+                .text_size(px(TEXT_2XS))
+                .line_height(px(LINE_2XS))
+                .text_color(p.muted)
+                .child(t(lang, Key::GoToHint)),
+        );
+    if let Some(err) = &view.go_to_error {
+        bar = bar.child(
+            div()
+                .text_size(px(TEXT_2XS))
+                .text_color(p.danger)
+                .child(err.clone()),
+        );
+    }
+    bar
 }
 
 fn render_find_bar(

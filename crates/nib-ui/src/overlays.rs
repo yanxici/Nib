@@ -647,7 +647,11 @@ pub fn render_settings_modal(
                                             return;
                                         }
                                         let m = ev.keystroke.modifiers;
-                                        if m.control || m.platform || m.alt {
+                                        let is_fn_key =
+                                            Chord::new(false, false, false, &ev.keystroke.key)
+                                                .recorded()
+                                                .is_some();
+                                        if m.control || m.platform || m.alt || is_fn_key {
                                             let chord = Chord::new(
                                                 m.control || m.platform,
                                                 m.shift,
@@ -715,142 +719,166 @@ pub fn render_settings_modal(
             )
     };
 
-    let general_page = {
-        let lang_card = card_with_rows(
-            p,
-            vec![setting_row(
-                p,
-                t(lang, Key::SettingsLanguage),
-                None,
-                seg_track(p)
-                    .child(
-                        seg_item("st-lang-zh", p, lang == Locale::ZhCn, "简体中文").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.settings.locale = "zh-CN".into();
-                                this.apply_and_save_settings(window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        seg_item("st-lang-en", p, lang == Locale::EnUs, "English").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.settings.locale = "en-US".into();
-                                this.apply_and_save_settings(window, cx);
-                            }),
-                        ),
-                    ),
-            )],
-        );
-
-        let upd = update_settings_presentation(lang, &view.update_state);
-        let status_color = if upd.is_error {
-            p.danger
-        } else if upd.action_primary {
-            p.accent
-        } else {
-            p.muted
-        };
-        let action_btn = {
-            let btn = Button::new("st-update-action")
-                .small()
-                .disabled(upd.busy)
-                .label(upd.action_label)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.trigger_update_action(window, cx);
-                }));
-            if upd.action_primary {
-                btn.primary()
-            } else {
-                btn.ghost()
-            }
-        };
-
-        let update_status_row = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
+    let general_page =
+        {
+            let lang_card =
+                card_with_rows(
+                    p,
+                    vec![setting_row(
+                        p,
+                        t(lang, Key::SettingsLanguage),
+                        None,
+                        seg_track(p)
                             .child(
-                                div()
-                                    .text_size(px(TEXT_XS))
-                                    .line_height(px(LINE_XS))
-                                    .font_weight(WEIGHT_UI_LABEL)
-                                    .text_color(p.text)
-                                    .child(t(lang, Key::SettingsUpdateSection)),
+                                seg_item("st-lang-zh", p, lang == Locale::ZhCn, "简体中文")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings.locale = "zh-CN".into();
+                                        this.apply_and_save_settings(window, cx);
+                                    })),
                             )
                             .child(
-                                div()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(TEXT_2XS))
-                                    .line_height(px(LINE_2XS))
-                                    .text_color(p.muted)
-                                    .child(format!(
-                                        "{} v{CURRENT_VERSION}",
-                                        t(lang, Key::SettingsUpdateCurrentVersion)
-                                    )),
+                                seg_item("st-lang-en", p, lang == Locale::EnUs, "English")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings.locale = "en-US".into();
+                                        this.apply_and_save_settings(window, cx);
+                                    })),
                             ),
+                    )],
+                );
+
+            let upd = update_settings_presentation(lang, &view.update_state);
+            let status_color = if upd.is_error {
+                p.danger
+            } else if upd.action_primary {
+                p.accent
+            } else {
+                p.muted
+            };
+            let action_btn = {
+                let btn = Button::new("st-update-action")
+                    .small()
+                    .disabled(upd.busy)
+                    .label(upd.action_label)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.trigger_update_action(window, cx);
+                    }));
+                if upd.action_primary {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                }
+            };
+
+            let update_status_row = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_XS))
+                                        .line_height(px(LINE_XS))
+                                        .font_weight(WEIGHT_UI_LABEL)
+                                        .text_color(p.text)
+                                        .child(t(lang, Key::SettingsUpdateSection)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_MONO)
+                                        .text_size(px(TEXT_2XS))
+                                        .line_height(px(LINE_2XS))
+                                        .text_color(p.muted)
+                                        .child(format!(
+                                            "{} v{CURRENT_VERSION}",
+                                            t(lang, Key::SettingsUpdateCurrentVersion)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_2XS))
+                                .line_height(px(LINE_2XS))
+                                .text_color(status_color)
+                                .child(upd.status),
+                        ),
+                )
+                .child(div().flex_none().child(action_btn));
+
+            let auto_check_row = setting_row(
+                p,
+                t(lang, Key::SettingsUpdateAutoCheck),
+                Some(t(lang, Key::SettingsUpdateAutoCheckDesc)),
+                seg_track(p)
+                    .child(
+                        seg_item(
+                            "st-auto-update-off",
+                            p,
+                            !s.auto_check_updates,
+                            t(lang, Key::SettingsOff),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_auto_check_updates(false, window, cx);
+                        })),
                     )
                     .child(
-                        div()
-                            .text_size(px(TEXT_2XS))
-                            .line_height(px(LINE_2XS))
-                            .text_color(status_color)
-                            .child(upd.status),
+                        seg_item(
+                            "st-auto-update-on",
+                            p,
+                            s.auto_check_updates,
+                            t(lang, Key::SettingsOn),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_auto_check_updates(true, window, cx);
+                        })),
                     ),
-            )
-            .child(div().flex_none().child(action_btn));
+            );
 
-        let auto_check_row = setting_row(
-            p,
-            t(lang, Key::SettingsUpdateAutoCheck),
-            Some(t(lang, Key::SettingsUpdateAutoCheckDesc)),
-            seg_track(p)
-                .child(
-                    seg_item(
-                        "st-auto-update-off",
-                        p,
-                        !s.auto_check_updates,
-                        t(lang, Key::SettingsOff),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_auto_check_updates(false, window, cx);
-                    })),
-                )
-                .child(
-                    seg_item(
-                        "st-auto-update-on",
-                        p,
-                        s.auto_check_updates,
-                        t(lang, Key::SettingsOn),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_auto_check_updates(true, window, cx);
-                    })),
-                ),
-        );
+            let update_card = card_with_rows(p, vec![update_status_row, auto_check_row]);
 
-        let update_card = card_with_rows(p, vec![update_status_row, auto_check_row]);
+            let shell_on = view.shell_integration_enabled();
+            let shell_card = card_with_rows(
+                p,
+                vec![setting_row(
+                    p,
+                    t(lang, Key::SettingsShellContextMenu),
+                    Some(t(lang, Key::SettingsShellContextMenuDesc)),
+                    seg_track(p)
+                        .child(
+                            seg_item("st-shell-off", p, !shell_on, t(lang, Key::SettingsOff))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_shell_integration(false, cx);
+                                })),
+                        )
+                        .child(
+                            seg_item("st-shell-on", p, shell_on, t(lang, Key::SettingsOn))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_shell_integration(true, cx);
+                                })),
+                        ),
+                )],
+            );
 
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(14.))
-            .child(lang_card)
-            .child(update_card)
-    };
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(14.))
+                .child(lang_card)
+                .child(update_card)
+                .child(shell_card)
+        };
 
     let (tab_label, tab_desc, page) = match tab {
         SettingsTab::Appearance => (

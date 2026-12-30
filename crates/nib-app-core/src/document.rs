@@ -126,6 +126,7 @@ pub enum Encoding {
     Utf16Le,
     Utf16Be,
     Gb18030,
+    Gbk,
 }
 
 impl Encoding {
@@ -137,6 +138,15 @@ impl Encoding {
         Self::Gb18030,
     ];
 
+    /// Choices offered in the status bar encoding menu, ordered by everyday usage.
+    pub const PICKER_ALL: [Self; 5] = [
+        Self::Utf8,
+        Self::Utf8Bom,
+        Self::Gbk,
+        Self::Gb18030,
+        Self::Utf16Le,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Utf8 => "UTF-8",
@@ -144,15 +154,22 @@ impl Encoding {
             Self::Utf16Le => "UTF-16 LE",
             Self::Utf16Be => "UTF-16 BE",
             Self::Gb18030 => "GB18030",
+            Self::Gbk => "GBK (ANSI)",
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LineEnding {
-    #[default]
     Lf,
+    #[default]
     CrLf,
+}
+
+impl std::fmt::Display for Encoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
 }
 
 impl LineEnding {
@@ -432,6 +449,7 @@ fn stream_decoder(encoding: Encoding) -> encoding_rs::Decoder {
     match encoding {
         Encoding::Utf8 | Encoding::Utf8Bom => encoding_rs::UTF_8,
         Encoding::Gb18030 => GB18030,
+        Encoding::Gbk => encoding_rs::GBK,
         Encoding::Utf16Le => encoding_rs::UTF_16LE,
         Encoding::Utf16Be => encoding_rs::UTF_16BE,
     }
@@ -531,7 +549,7 @@ impl LargeMmapFile {
                 line_idx.is_multiple_of(4096) && report_cancelled(progress, next)
             };
             match encoding {
-                Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 => {
+                Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 | Encoding::Gbk => {
                     for offset in memchr::memchr_iter(b'\n', block) {
                         if record(base + offset, base + offset + 1) {
                             return Ok(None);
@@ -678,15 +696,20 @@ impl LargeMmapFile {
                 }
                 decode_utf16_bytes(slice, be).0
             }
-            Encoding::Gb18030 => {
+            Encoding::Gb18030 | Encoding::Gbk => {
+                let enc = if self.encoding == Encoding::Gbk {
+                    encoding_rs::GBK
+                } else {
+                    GB18030
+                };
                 if slice.len() > MAX_LINE_BYTES {
-                    let mut dec = GB18030.new_decoder_without_bom_handling();
+                    let mut dec = enc.new_decoder_without_bom_handling();
                     let mut out = String::with_capacity(MAX_LINE_BYTES + 4);
                     let _ = dec.decode_to_string(&slice[..MAX_LINE_BYTES], &mut out, false);
                     out.push_str(" ...");
                     return out;
                 }
-                GB18030.decode_without_bom_handling(slice).0.into_owned()
+                enc.decode_without_bom_handling(slice).0.into_owned()
             }
         }
     }
@@ -775,7 +798,7 @@ fn find_next_newline(
         return None;
     }
     match encoding {
-        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 => {
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 | Encoding::Gbk => {
             memchr(b'\n', &data[from..]).map(|rel| (from + rel, from + rel + 1))
         }
         Encoding::Utf16Le => {
@@ -808,7 +831,7 @@ fn find_next_newline(
 
 fn strip_trailing_cr(slice: &[u8], encoding: Encoding) -> &[u8] {
     match encoding {
-        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 => {
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 | Encoding::Gbk => {
             slice.strip_suffix(b"\r").unwrap_or(slice)
         }
         Encoding::Utf16Le => slice.strip_suffix(&[0x0D, 0x00]).unwrap_or(slice),
@@ -1176,6 +1199,20 @@ pub(crate) fn detect_bomless_utf16(raw: &[u8], partial: bool) -> Option<Encoding
     (controls * 100 <= pairs.len() * 5).then_some(encoding)
 }
 
+/// Marker embedded in `io::Error` messages when text contains characters that
+/// cannot be represented in the selected legacy encoding (GBK / GB18030).
+pub const ENCODING_UNREPRESENTABLE_TAG: &str = "nib-encoding-unrepresentable";
+
+/// Whether `text` can be encoded in `encoding` without losing or altering any
+/// character (used to protect files from silent data loss on encoding switch).
+pub fn text_is_representable_in(text: &str, encoding: Encoding) -> bool {
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Utf16Le | Encoding::Utf16Be => true,
+        Encoding::Gb18030 => !GB18030.encode(text).2,
+        Encoding::Gbk => !encoding_rs::GBK.encode(text).2,
+    }
+}
+
 pub fn encode_bytes(text: &str, encoding: Encoding, line_ending: LineEnding) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(text.len());
     write_encoded_chunks(&mut bytes, [text], encoding, line_ending)
@@ -1193,7 +1230,7 @@ fn write_encoded_chunks<'a>(
         Encoding::Utf8Bom => b"\xef\xbb\xbf",
         Encoding::Utf16Le => b"\xff\xfe",
         Encoding::Utf16Be => b"\xfe\xff",
-        Encoding::Utf8 | Encoding::Gb18030 => b"",
+        Encoding::Utf8 | Encoding::Gb18030 | Encoding::Gbk => b"",
     })?;
 
     // Coalesce small Rope leaves but also cap a single arbitrarily large &str.
@@ -1213,6 +1250,41 @@ fn write_encoded_chunks<'a>(
         }
     }
     write_encoded_block(out, &buf, encoding, line_ending)
+}
+
+fn write_legacy_encoding_strict(
+    out: &mut impl Write,
+    text: &str,
+    enc: &'static encoding_rs::Encoding,
+    label: Encoding,
+) -> io::Result<()> {
+    let mut encoder = enc.new_encoder();
+    let mut src = text;
+    let mut dst = [0u8; 4096];
+    loop {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(src, &mut dst[..], true);
+        src = &src[read..];
+        if written > 0 {
+            out.write_all(&dst[..written])?;
+        }
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => return Ok(()),
+            encoding_rs::EncoderResult::OutputFull if read > 0 || written > 0 => continue,
+            encoding_rs::EncoderResult::OutputFull => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{ENCODING_UNREPRESENTABLE_TAG}|{label}|"),
+                ));
+            }
+            encoding_rs::EncoderResult::Unmappable(ch) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{ENCODING_UNREPRESENTABLE_TAG}|{label}|{ch}"),
+                ));
+            }
+        }
+    }
 }
 
 fn write_encoded_block(
@@ -1242,7 +1314,14 @@ fn write_encoded_block(
             }
             out.write_all(&bytes)
         }
-        Encoding::Gb18030 => out.write_all(&GB18030.encode(&text).0),
+        Encoding::Gb18030 | Encoding::Gbk => {
+            let enc = if encoding == Encoding::Gbk {
+                encoding_rs::GBK
+            } else {
+                GB18030
+            };
+            write_legacy_encoding_strict(out, &text, enc, encoding)
+        }
     }
 }
 
@@ -1739,6 +1818,38 @@ mod tests {
             LoadedFile::Editable { lossy, .. } => assert!(lossy),
             _ => panic!("expected editable, got non-editable variant"),
         }
+    }
+
+    #[test]
+    fn legacy_encoding_never_silently_corrupts_unrepresentable_characters() {
+        let dir = TempDir::new("strict_encoding");
+        let path = dir.path().join("note.txt");
+
+        // Plain Chinese fits both GBK (ANSI / CP936) and GB18030.
+        save_file_atomic(&path, "中文测试\r\n第二行", Encoding::Gbk, LineEnding::CrLf).unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.starts_with(&[0xef, 0xbb, 0xbf]));
+        assert_eq!(
+            raw,
+            encoding_rs::GBK.encode("中文测试\r\n第二行").0.to_vec()
+        );
+
+        // Emoji and rare extension-B characters are not in GBK.
+        let before = fs::read(&path).unwrap();
+        for bad in ["带 emoji 🚀 的文本", "生僻字 \u{20000}"] {
+            let err = save_file_atomic(&path, bad, Encoding::Gbk, LineEnding::CrLf).unwrap_err();
+            assert!(
+                err.to_string().contains(ENCODING_UNREPRESENTABLE_TAG),
+                "expected encoding guard error, got: {err}"
+            );
+            assert!(!text_is_representable_in(bad, Encoding::Gbk));
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                before,
+                "failed save must not touch original"
+            );
+        }
+        assert!(text_is_representable_in("普通中文 ABC", Encoding::Gbk));
     }
 
     #[test]

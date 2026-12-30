@@ -12,8 +12,142 @@ use nib_ui_kit::{
 use crate::{
     doc_tab::TabSpecialState,
     updater_ui::{UpdateState, update_badge_text},
-    workspace::WorkspaceView,
+    workspace::{StatusPicker, WorkspaceView},
 };
+
+pub fn render_status_picker(
+    view: &WorkspaceView,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Option<AnyElement> {
+    let picker = view.status_picker?;
+    let (title, position) = match picker {
+        StatusPicker::Encoding(pos) => (t(lang, Key::EncodingMenuTitle), pos),
+        StatusPicker::LineEnding(pos) => (t(lang, Key::LineEndingMenuTitle), pos),
+    };
+    let current_encoding = view.active_tab().map(|t| t.encoding);
+    let current_ending = view.active_tab().map(|t| t.line_ending);
+
+    let mut card = div()
+        .id("nib-status-picker-menu")
+        .flex()
+        .flex_col()
+        .min_w(px(168.))
+        .p(px(5.))
+        .gap(px(2.))
+        .rounded(px(RADIUS_SM + 2.))
+        .bg(p.surface)
+        .border_1()
+        .border_color(p.hairline())
+        .shadow(p.shadow_pop())
+        .occlude()
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+            this.status_picker = None;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .px(px(8.))
+                .py(px(4.))
+                .text_size(px(TEXT_3XS))
+                .line_height(px(LINE_2XS))
+                .text_color(p.muted)
+                .child(title),
+        );
+
+    match picker {
+        StatusPicker::Encoding(_) => {
+            for enc in nib_app_core::Encoding::PICKER_ALL {
+                let active = current_encoding == Some(enc);
+                card = card.child(
+                    div()
+                        .id(("status-encoding-opt", enc as usize))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .bg(if active {
+                            alpha(p.accent, if p.dark { 0.16 } else { 0.10 })
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(move |st| st.bg(alpha(p.accent, 0.14)))
+                        .font_family(FONT_MONO)
+                        .text_size(px(TEXT_2XS))
+                        .text_color(if active { p.accent } else { p.body })
+                        .child(enc.label())
+                        .child(if active {
+                            glyph(Ico::CircleCheck, ICON_2XS, p.accent)
+                        } else {
+                            glyph(Ico::CircleCheck, ICON_2XS, transparent_black())
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_active_encoding(enc, window, cx);
+                        })),
+                );
+            }
+        }
+        StatusPicker::LineEnding(_) => {
+            for (ending, label) in [
+                (nib_app_core::LineEnding::CrLf, "CRLF (Windows)"),
+                (nib_app_core::LineEnding::Lf, "LF (Unix / Linux)"),
+            ] {
+                let active = current_ending == Some(ending);
+                card = card.child(
+                    div()
+                        .id(("status-eol-opt", ending as usize))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .bg(if active {
+                            alpha(p.accent, if p.dark { 0.16 } else { 0.10 })
+                        } else {
+                            transparent_black()
+                        })
+                        .hover(move |st| st.bg(alpha(p.accent, 0.14)))
+                        .font_family(FONT_MONO)
+                        .text_size(px(TEXT_2XS))
+                        .text_color(if active { p.accent } else { p.body })
+                        .child(label)
+                        .child(if active {
+                            glyph(Ico::CircleCheck, ICON_2XS, p.accent)
+                        } else {
+                            glyph(Ico::CircleCheck, ICON_2XS, transparent_black())
+                        })
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.set_active_line_ending(ending, cx);
+                        })),
+                );
+            }
+        }
+    }
+
+    // Position menu above the clicked badge and keep it inside the window.
+    let above = Point {
+        x: position.x,
+        y: px((f32::from(position.y) - 30.).max(0.)),
+    };
+    Some(
+        deferred(
+            anchored()
+                .anchor(gpui::Anchor::BottomLeft)
+                .position(above)
+                .snap_to_window()
+                .child(card),
+        )
+        .with_priority(4)
+        .into_any_element(),
+    )
+}
 
 pub fn render_status_bar(
     view: &WorkspaceView,
@@ -223,6 +357,88 @@ pub fn render_status_bar(
                 .child(text)
         };
 
+        let can_change_format =
+            !tab.is_read_only_surface() && !tab.is_streaming() && tab.large_file.is_none();
+        let enc_tab_id = tab.id;
+        let eol_tab_id = tab.id;
+        let encoding_badge = div()
+            .id(("status-encoding-badge", enc_tab_id))
+            .flex_none()
+            .px(px(6.))
+            .py(px(1.))
+            .rounded(px(RADIUS_SM - 1.))
+            .bg(alpha(p.chrome, 0.9))
+            .border_1()
+            .border_color(
+                if matches!(view.status_picker, Some(StatusPicker::Encoding(_))) {
+                    alpha(p.accent, 0.45)
+                } else {
+                    p.hairline()
+                },
+            )
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_3XS))
+            .line_height(px(LINE_2XS))
+            .text_color(if can_change_format { p.body } else { p.muted })
+            .whitespace_nowrap()
+            .when(can_change_format, |d| {
+                d.cursor_pointer()
+                    .hover(move |st| st.bg(alpha(p.accent, 0.14)))
+                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                        this.context_menu = None;
+                        this.find_open = false;
+                        let pos = ev.position();
+                        let next = Some(StatusPicker::Encoding(pos));
+                        this.status_picker =
+                            if matches!(this.status_picker, Some(StatusPicker::Encoding(_))) {
+                                None
+                            } else {
+                                next
+                            };
+                        let _ = window;
+                        cx.notify();
+                    }))
+            })
+            .child(tab.encoding.label());
+        let line_ending_badge = div()
+            .id(("status-eol-badge", eol_tab_id))
+            .flex_none()
+            .px(px(6.))
+            .py(px(1.))
+            .rounded(px(RADIUS_SM - 1.))
+            .bg(alpha(p.chrome, 0.9))
+            .border_1()
+            .border_color(
+                if matches!(view.status_picker, Some(StatusPicker::LineEnding(_))) {
+                    alpha(p.accent, 0.45)
+                } else {
+                    p.hairline()
+                },
+            )
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_3XS))
+            .line_height(px(LINE_2XS))
+            .text_color(if can_change_format { p.body } else { p.muted })
+            .whitespace_nowrap()
+            .when(can_change_format, |d| {
+                d.cursor_pointer()
+                    .hover(move |st| st.bg(alpha(p.accent, 0.14)))
+                    .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                        this.context_menu = None;
+                        this.find_open = false;
+                        let pos = ev.position();
+                        let next = Some(StatusPicker::LineEnding(pos));
+                        this.status_picker =
+                            if matches!(this.status_picker, Some(StatusPicker::LineEnding(_))) {
+                                None
+                            } else {
+                                next
+                            };
+                        cx.notify();
+                    }))
+            })
+            .child(tab.line_ending.label());
+
         let wrap_available = !tab.is_large_read_only()
             && !tab.is_streaming()
             && (tab.view_mode != ViewMode::Live && tab.view_mode != ViewMode::Read
@@ -287,8 +503,8 @@ pub fn render_status_bar(
                 })
                 .child(lines)
                 .when(wrap_available, |d| d.child(wrap_pill))
-                .child(badge(tab.encoding.label().into(), false))
-                .child(badge(tab.line_ending.label().into(), false))
+                .child(encoding_badge)
+                .child(line_ending_badge)
                 .when(!tab.is_large_read_only(), |d| {
                     d.when(tab.fast_mode, |d| {
                         d.child(badge(t(lang, Key::LargeFilePerfHint).into(), true))

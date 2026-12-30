@@ -2,7 +2,7 @@
 
 **A minimal, restrained Markdown and large-text workbench**
 
-`v0.3.3` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.3.4` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 [简体中文](README.md) · English
 
@@ -44,8 +44,8 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 - **Liquid Glass Shell**: toggle it in Settings → Appearance. When enabled, the title bar and sidebar use translucent glass with dual-corner ambient glow while the content canvas stays opaque and crisp.
 - **Text rendering and motion**: soft grayscale or sharp subpixel text rendering; motion follows the system, uses fluid springs, or reduces motion.
 - **Typography and editing parameters**: reading font size, source font size, reading max width, default Markdown mode, word wrap, and line numbers in Source mode.
-- **Custom shortcuts**: in Settings → Shortcuts, click a shortcut field and press a new key combination to record and rebind any of the 18 core shortcuts. Conflicts and reserved system editing keys are validated in real time, with per-item reset and one-click Restore Defaults; valid changes are saved automatically to `settings.json`.
-- **In-app auto-update**: checks GitHub Releases silently 3s after launch by default (notifying via a status-bar pill only when a newer version is available), toggleable in Settings → General or triggered manually with `Ctrl+Shift+U`. Built on delay-loaded native WinHTTP with zero third-party HTTP crates, SHA-256 verification against `SHA256SUMS.txt`, and unsaved-document protection before exit; installer editions run the updated setup silently while portable editions replace binaries in place and preserve `NibData/`. Set `NIB_NO_UPDATE_CHECK=1` to skip startup checks.
+- **Custom shortcuts**: in Settings → Shortcuts, click a shortcut field and press a new key combination to record and rebind any of the 20 core shortcuts. Conflicts and reserved system editing keys are validated in real time, with per-item reset and one-click Restore Defaults; valid changes are saved automatically to `settings.json`.
+- **In-app auto-update**: checks GitHub Releases silently 3s after launch by default (notifying via a status-bar pill only when a newer version is available), toggleable in Settings → General or triggered manually with `Ctrl+Shift+U`. Built on delay-loaded native WinHTTP with zero third-party HTTP crates, SHA-256 verification against `SHA256SUMS.txt`, and unsaved-document protection before exit; installer editions launch the updated setup wizard preselected to the current install directory so you can confirm or change it while portable editions replace binaries in place and preserve `NibData/`. Set `NIB_NO_UPDATE_CHECK=1` to skip startup checks.
 - **Language and persistence**: live switching between Simplified Chinese (`zh-CN`) and English (`en-US`); settings and session state are written atomically as JSON. Portable mode stores them in `NibData/` next to the executable; otherwise they live in `%APPDATA%\Nib-v2`, falling back to `~/.config/nib-v2` when `APPDATA` is unavailable.
 
 ## Workspace and large files
@@ -57,7 +57,9 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 - **Read-only fallback & budget.** Once open editable tabs reach the 512 MiB soft budget, newly opened large files open in zero-copy mmap read-only mode with a notice (existing tabs are never evicted). Files above 256 MiB also open via mmap.
 - **Long lines & soft wrap.** Incorporates Portix 4.0's `gpui-base` patches: unwrapped identity map (no per-line wrap items when wrap is off), a 32 MiB undo byte cap, windowed shaping for ultra-long lines (32 KiB hard cap, CJK/tab-aware cell indexing), shaped fallback font metrics and a two-level line-width cache with a 160 ms settle lock. A persistent Word Wrap toggle button lives in the status bar and Markdown toolbar (fixed shortcut `Alt+Z`) for per-tab toggling; files over 16 MiB default to off and can be forced on with the button. Prewarmed common punctuation widths keep smart quotes, dashes and ellipses off the UI-thread fallback path, with a live spinner and progress bar shown during builds, cancellation support and visible-anchor restoration.
 - **WPS-style find from cursor.** `Ctrl+F` seeds the selected single-line word and searches downward from the cursor or selection end; typing reveals the first match at or after the cursor. Clicking the `下一个` (Next) button, `Enter`, or `F3` runs **one single logic: search downward from the current cursor position** (wrapping at EOF) — synchronous and immediate on large files while total counts are filled in the background without stealing the caret. `上一个` / `Shift+Enter` / `Shift+F3` search upward from the cursor. Searching uses bounded 128 KiB windows on background workers with a 5,000-hit window plus sparse checkpoints (no 5,000 ceiling on navigation), Unicode case folding (Greek sigma, İ, ẞ), and single-pass Replace All (capped at 256 MiB).
-- Full encoding detection for UTF-8, UTF-8 BOM, UTF-16 LE/BE, and GB18030, with CRLF/LF line endings preserved.
+- Full encoding detection for UTF-8, UTF-8 BOM, UTF-16 LE/BE, and GB18030. New files default to CRLF and existing files keep their line endings. Click the encoding / line-ending badges in the bottom-right status bar to switch save encoding (UTF-8, UTF-8 BOM, GBK/ANSI, GB18030, UTF-16 LE) and line endings (CRLF / LF). Saving is blocked with a clear warning if the text contains characters the target encoding cannot represent (such as emoji in GBK), never silently replacing them with `?`.
+- **Notepad-style shortcuts**: `F5` inserts the current date and time at the caret (`HH:mm yyyy/M/d`, undoable with `Ctrl+Z`); `Ctrl+G` jumps to `line` or `line:column` in both editable documents and large read-only files.
+- **Explorer context menu & single-window tabs**: the installer registers "Open with Nib" and "Open with" for the current user (`HKCU`, no admin needed, optional task in setup, cleaned up on uninstall, or toggleable in Settings → General). When a Nib window is already running, opening files via Explorer right-click or CLI file arguments forwards them to tabs in that window and brings it to the foreground. Launch with a directory path (or set `NIB_DISABLE_SINGLE_INSTANCE=1`) for a separate window.
 - Focus mode (`Ctrl+Shift+Z`), in-document find and replace (`Ctrl+F`), standalone HTML export, drag-and-drop file opening, and a built-in writing guide via `--sample`.
 
 ## Architecture and tech stack
@@ -87,10 +89,12 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | Toggle heading level 1 / 2 / 3 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
 | Find next / previous match from editor (keeps document focus) | `F3` / `Shift+F3` |
 | Find next / previous inside find bar | `Enter` / `Shift+Enter` |
+| Go to a specific line (`line:column` supported) | `Ctrl+G` |
+| Insert current date and time (Notepad format) | `F5` |
 | Toggle word wrap for current tab (fixed key) | `Alt+Z` |
 | Close modal / close find / commit current editing block / exit focus mode | `Esc` |
 
-> All 18 key combinations above can be customized in Settings → Shortcuts; `Esc`, `F3` / `Shift+F3` and `Alt+Z` are fixed behavior keys.
+> All 20 key combinations above can be customized in Settings → Shortcuts; `Esc`, `F3` / `Shift+F3` and `Alt+Z` are fixed behavior keys.
 
 ## Build from source
 

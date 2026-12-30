@@ -24,6 +24,8 @@ pub enum ActionId {
     MdHeading1,
     MdHeading2,
     MdHeading3,
+    GoToLine,
+    InsertTimestamp,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -143,6 +145,18 @@ pub const SHORTCUTS: &[ShortcutDef] = &[
         default: "Ctrl+3",
         label: Key::ShortcutMdHeading3,
     },
+    ShortcutDef {
+        id: ActionId::GoToLine,
+        code: "goToLine",
+        default: "Ctrl+G",
+        label: Key::ShortcutGoToLine,
+    },
+    ShortcutDef {
+        id: ActionId::InsertTimestamp,
+        code: "insertTimestamp",
+        default: "F5",
+        label: Key::ShortcutInsertTimestamp,
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,13 +245,22 @@ impl Chord {
             }
             *modifier = true;
         }
-        if !ctrl && !alt {
+        let key_name = key?;
+        if !ctrl && !alt && !is_function_key_name(key_name) {
             return None;
         }
-        Some(Self::new(ctrl, shift, alt, key?))
+        let mut chord = Self::new(ctrl, shift, alt, key_name);
+        // Function keys normalize to lowercase `fN` (like GPUI's `ev.keystroke.key`).
+        if is_function_key_name(&chord.key) {
+            chord.key = chord.key.to_ascii_lowercase();
+        }
+        Some(chord)
     }
 
     pub fn recorded(&self) -> Option<String> {
+        if !self.ctrl && !self.alt && !is_function_key_name(&self.key) {
+            return None;
+        }
         let mut text = String::new();
         if self.ctrl {
             text.push_str("Ctrl+");
@@ -269,6 +292,14 @@ impl Chord {
             ))
             || (self.alt && !self.ctrl && !self.shift && self.key == "f4")
     }
+}
+
+fn is_function_key_name(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    let Some(num) = lower.strip_prefix('f') else {
+        return false;
+    };
+    matches!(num.parse::<u8>(), Ok(n) if (1..=24).contains(&n) && !num.starts_with('0'))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -453,7 +484,7 @@ mod tests {
         let overrides = Overrides::new();
         assert_eq!(validate(&overrides), Ok(()));
         let bindings = Bindings::resolve(&overrides);
-        assert_eq!(SHORTCUTS.len(), 18);
+        assert_eq!(SHORTCUTS.len(), 20);
         assert_eq!(effective(&overrides, ActionId::CheckUpdate), "Ctrl+Shift+U");
         for def in SHORTCUTS {
             let chord = effective_chord(&overrides, def.id);

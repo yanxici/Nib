@@ -20,6 +20,12 @@ memchr.workspace = true
 # Match the byte-indexed Rope used by gpui-base, not nib-core's 1.x Rope.
 ropey = "=2.0.0-beta.1"
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 gpui-base = { workspace = true, features = ["test-support"] }

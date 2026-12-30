@@ -54,7 +54,9 @@ $appId = "{A8CBFEC6-3C41-4D68-8BB6-5F3C5A874D5D}_is1"
 $uninstallKeys = @(
     "HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
     "HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
-    "HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$appId"
+    "HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
+    "HKCU\Software\Classes\*\shell\Nib",
+    "HKCU\Software\Classes\Applications\Nib.exe"
 )
 $snapshotDir = Join-Path $targetRoot "v0.2-install-snapshot"
 if (Test-Path -LiteralPath $snapshotDir) {

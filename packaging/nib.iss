@@ -3,7 +3,7 @@
   #define MyAppVersion AppVersion
 #else
   #ifndef MyAppVersion
-    #define MyAppVersion "0.3.3"
+    #define MyAppVersion "0.3.4"
   #endif
 #endif
 #ifndef ExeSource
@@ -42,6 +42,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+Name: "contextmenu"; Description: "Add ""Open with Nib"" to Explorer right-click menu and Open with list"; GroupDescription: "Windows Explorer integration:"
 
 [Files]
 Source: "{#ExeSource}"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
@@ -53,6 +54,13 @@ Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\Nib"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\Nib"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\*\shell\Nib"; ValueType: string; ValueName: ""; ValueData: "用 Nib 打开"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\Nib"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#MyAppExeName}"",0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\Nib\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Nib"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch Nib"; Flags: nowait postinstall skipifsilent
@@ -71,6 +79,27 @@ function CloseHandle(Handle: THandle): BOOL;
 function QueryFullProcessImageNameW(ProcessHandle: THandle; Flags: DWORD;
   ExeName: String; var Size: DWORD): BOOL;
   external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+procedure SHChangeNotify(wEventId: Integer; uFlags: UINT; dwItem1, dwItem2: LongInt);
+  external 'SHChangeNotify@shell32.dll stdcall';
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    // SHCNE_ASSOCCHANGED ($08000000) + SHCNF_IDLIST ($0000)
+    SHChangeNotify($08000000, $0000, 0, 0);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    // Remove shell menu keys even when they were enabled later from Nib's
+    // in-app Settings rather than via the installer task.
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\*\shell\Nib');
+    RegDeleteKeyIncludingSubkeys(HKEY_CURRENT_USER, 'Software\Classes\Applications\Nib.exe');
+    SHChangeNotify($08000000, $0000, 0, 0);
+  end;
+end;
 
 // Find the directory of a running Nib.exe so in-app updates from older builds
 // (which invoke the installer with /SILENT and without /DIR) still update the

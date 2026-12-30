@@ -236,6 +236,22 @@ fn main() -> ExitCode {
     let open_welcome = cfg.open_welcome;
     let initial_paths = cfg.initial_paths;
 
+    // Notepad-style single-window tab reuse: if a Nib instance is already running,
+    // forward file-open requests to it instead of spawning separate windows.
+    // Directories still open in their own workspace window when CLI args are a folder.
+    let only_files = !initial_paths.is_empty() && initial_paths.iter().all(|p| p.is_file());
+    let forwardable = only_files && !open_sample && !open_welcome;
+    if forwardable
+        && std::env::var_os("NIB_DISABLE_SINGLE_INSTANCE").is_none()
+        && nib_app_core::shell_integration::forward_paths_to_running_instance(&initial_paths)
+    {
+        log::info!(
+            "Forwarded {} path(s) to running Nib instance",
+            initial_paths.len()
+        );
+        return ExitCode::SUCCESS;
+    }
+
     gpui_kit::application()
         .with_assets(NibAssets)
         .run(move |cx| {
@@ -277,8 +293,20 @@ fn main() -> ExitCode {
 
             let cli_paths = initial_paths.clone();
             let open_task = cx.open_window(options, move |window, cx| {
-                let workspace = cx
-                    .new(|cx| WorkspaceView::new(cli_paths, open_sample, open_welcome, window, cx));
+                let workspace = cx.new(|cx| {
+                    let mut view =
+                        WorkspaceView::new(cli_paths, open_sample, open_welcome, window, cx);
+                    if std::env::var_os("NIB_DISABLE_SINGLE_INSTANCE").is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel::<Vec<PathBuf>>();
+                        nib_app_core::shell_integration::start_single_instance_server(
+                            move |paths| {
+                                let _ = tx.send(paths);
+                            },
+                        );
+                        view.attach_ipc_receiver(rx, window, cx);
+                    }
+                    view
+                });
                 cx.new(|cx| Root::new(workspace, window, cx))
             });
             cx.spawn(async move |cx| {

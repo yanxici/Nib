@@ -1,4 +1,5 @@
 mod local_save;
+mod notepad_features;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ use crate::{
     sample::sample_markdown,
     shortcuts_state::{SettingsUiState, commit_override, shortcut_error_text},
     sidebar::render_sidebar,
-    status_bar::render_status_bar,
+    status_bar::{render_status_bar, render_status_picker},
     title_bar::render_title_bar,
     updater_ui::{UpdateState, update_error_text},
     welcome::render_welcome,
@@ -98,6 +99,12 @@ pub enum SettingsTab {
     General,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusPicker {
+    Encoding(Point<Pixels>),
+    LineEnding(Point<Pixels>),
+}
+
 struct FolderSearch {
     query: SharedString,
     cancel: Arc<AtomicBool>,
@@ -128,6 +135,11 @@ pub struct WorkspaceView {
     pub settings_ui: SettingsUiState,
     pub find_open: bool,
     pub find_match_case: bool,
+    pub go_to_open: bool,
+    pub go_to_error: Option<String>,
+    pub go_to_input: Entity<InputState>,
+    pub status_picker: Option<StatusPicker>,
+    pub shell_integration_on: bool,
     pub pending_close_tab_id: Option<u64>,
     pub pending_close_window: bool,
     pub closing_confirmed: bool,
@@ -173,6 +185,17 @@ impl WorkspaceView {
             cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, Key::FindPlaceholder)));
         let replace_input =
             cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, Key::ReplacePlaceholder)));
+        let go_to_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(t(lang, Key::GoToPlaceholder)));
+        let go_to_sub = cx.subscribe_in(
+            &go_to_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_go_to_line(window, cx);
+                }
+            },
+        );
 
         let mut shortcut_inputs = BTreeMap::new();
         for def in SHORTCUTS {
@@ -199,6 +222,7 @@ impl WorkspaceView {
                 }
             }),
         ));
+        subs.push((None, go_to_sub));
         subs.push((
             None,
             cx.subscribe_in(
@@ -241,6 +265,13 @@ impl WorkspaceView {
             },
             find_open: false,
             find_match_case: false,
+            go_to_open: false,
+            go_to_error: None,
+            go_to_input,
+            status_picker: None,
+            shell_integration_on: std::env::current_exe().ok().is_some_and(|exe| {
+                nib_app_core::shell_integration::is_shell_integration_installed(&exe)
+            }),
             pending_close_tab_id: None,
             pending_close_window: false,
             closing_confirmed: false,
@@ -2220,6 +2251,8 @@ impl WorkspaceView {
     }
 
     pub fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to_open = false;
+        self.go_to_error = None;
         let already_open = self.find_open;
         self.find_open = true;
         let selection = self
@@ -2724,7 +2757,8 @@ impl WorkspaceView {
                 || t.block_editor
                     .as_ref()
                     .is_some_and(|ta| ta.read(cx).is_composing())
-        }) || self.find_input.read(cx).is_composing()
+        }) || self.go_to_input.read(cx).is_composing()
+            || self.find_input.read(cx).is_composing()
             || self.replace_input.read(cx).is_composing()
             || self.file_filter_input.read(cx).is_composing()
             || self.folder_search_input.read(cx).is_composing()
@@ -2768,6 +2802,17 @@ impl WorkspaceView {
                 cx.stop_propagation();
                 return;
             }
+            if self.status_picker.is_some() {
+                self.status_picker = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if self.go_to_open {
+                self.close_go_to_bar(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.find_open {
                 self.find_open = false;
                 cx.stop_propagation();
@@ -2803,6 +2848,8 @@ impl WorkspaceView {
         if self.settings_open
             || self.file_dialog.is_some()
             || self.context_menu.is_some()
+            || self.update_confirm_open
+            || self.pending_close_tab_id.is_some()
             || ev.prefer_character_input
         {
             return;
@@ -2885,6 +2932,8 @@ impl WorkspaceView {
             ActionId::MdHeading1 => self.apply_markdown_heading(1, window, cx),
             ActionId::MdHeading2 => self.apply_markdown_heading(2, window, cx),
             ActionId::MdHeading3 => self.apply_markdown_heading(3, window, cx),
+            ActionId::GoToLine => self.open_go_to_bar(window, cx),
+            ActionId::InsertTimestamp => self.insert_timestamp_now(window, cx),
         }
         cx.stop_propagation();
     }
@@ -3352,6 +3401,9 @@ impl Render for WorkspaceView {
                     window,
                     cx,
                 ))
+            })
+            .when_some(render_status_picker(self, p, lang, cx), |d, menu| {
+                d.child(menu)
             })
             .when_some(file_dialog_for_render, |d, dialog| {
                 d.child(render_file_dialog(

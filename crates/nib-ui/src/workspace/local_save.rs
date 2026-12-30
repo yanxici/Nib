@@ -172,10 +172,21 @@ impl WorkspaceView {
             Ok(saved) => saved,
             Err(err) => {
                 self.abort_pending_window_close();
-                let msg = fill(
-                    t(self.locale(), Key::ToastSaveError),
-                    &[("err", &err.to_string())],
-                );
+                let raw = err.to_string();
+                let msg = if let Some(rest) =
+                    raw.split_once(nib_app_core::ENCODING_UNREPRESENTABLE_TAG)
+                {
+                    let tail = rest.1.trim_start_matches('|');
+                    let mut parts = tail.splitn(2, '|');
+                    let enc_label = parts.next().unwrap_or("").trim();
+                    let ch = parts.next().unwrap_or("").trim();
+                    fill(
+                        t(self.locale(), Key::EncodingUnrepresentableToast),
+                        &[("encoding", enc_label), ("char", ch)],
+                    )
+                } else {
+                    fill(t(self.locale(), Key::ToastSaveError), &[("err", &raw)])
+                };
                 self.show_toast(msg, true, cx);
                 return;
             }
