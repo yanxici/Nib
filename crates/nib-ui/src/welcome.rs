@@ -2,6 +2,7 @@ use nib_ui_kit::{
     brand_mark::{BrandVariant, brand_mark},
     i18n::{Key, Locale, t},
     icons::{Ico, glyph},
+    motion,
     primitives::{BadgeTone, badge_pill, stage_glow, surface_card},
     shortcuts::{ActionId, effective},
     theme::{
@@ -41,6 +42,7 @@ fn quick_card(
                 .bg(if p.dark { alpha(p.hover, 0.9) } else { p.hover })
                 .shadow(p.shadow_soft())
         })
+        .active(move |s| s.bg(p.selected).border_color(p.accent))
         .child(
             div()
                 .flex()
@@ -359,16 +361,16 @@ pub fn render_welcome(
                 .px(px(24.))
                 .py(px(44.))
                 .gap(px(20.))
-                .child(hero)
+                .child(motion::rise_in("welcome-hero", hero, 0))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .w_full()
                         .gap(px(10.))
-                        .child(bento_row1)
-                        .child(bento_row2),
+                        .child(motion::rise_in("welcome-actions", bento_row1, 25))
+                        .child(motion::rise_in("welcome-open", bento_row2, 50)),
                 )
-                .child(recent_section),
+                .child(motion::rise_in("welcome-recent", recent_section, 75)),
         )
 }

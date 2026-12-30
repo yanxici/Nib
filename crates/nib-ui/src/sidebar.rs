@@ -1,7 +1,11 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use nib_app_core::{FileEntry, UnsupportedKind, classify_extension, is_extractable_document_kind};
+use nib_app_core::{
+    FileEntry, SearchHit, UnsupportedKind, classify_extension, is_extractable_document_kind,
+};
+use nib_markdown::HeadingItem;
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph, icon_button},
@@ -24,6 +28,13 @@ pub(crate) struct FlatTreeRow {
     entry: FileEntry,
     depth: usize,
     expanded: bool,
+}
+
+#[derive(Default)]
+struct TreeRows {
+    revision: Option<u64>,
+    filter: String,
+    rows: Vec<FlatTreeRow>,
 }
 
 pub(crate) fn collect_tree_rows(
@@ -51,7 +62,6 @@ pub(crate) fn collect_tree_rows(
                 filter_lower.is_empty() || entry.name.to_lowercase().contains(filter_lower);
             if entry.is_dir {
                 if filter_lower.is_empty() || name_matches || is_exp {
-                    let path = entry.path.clone();
                     out.push(FlatTreeRow {
                         entry: entry.clone(),
                         depth,
@@ -59,7 +69,7 @@ pub(crate) fn collect_tree_rows(
                     });
                     if is_exp {
                         collect_tree_rows(
-                            &path,
+                            &entry.path,
                             depth + 1,
                             expanded,
                             cached_dirs,
@@ -100,22 +110,24 @@ pub fn render_sidebar(
         motion::fade_in_on_key("nib-sidebar-panel-fade", panel_key, 3.0, window, cx);
     let files_scroll = window
         .use_keyed_state("nib-file-tree-scroll-handle", cx, |_, _| {
-            ScrollHandle::new()
+            UniformListScrollHandle::new()
         })
         .read(cx)
         .clone();
     let outline_scroll = window
-        .use_keyed_state("nib-outline-scroll-handle", cx, |_, _| ScrollHandle::new())
+        .use_keyed_state("nib-outline-scroll-handle", cx, |_, _| {
+            UniformListScrollHandle::new()
+        })
         .read(cx)
         .clone();
     let search_scroll = window
         .use_keyed_state("nib-folder-search-scroll-handle", cx, |_, _| {
-            ScrollHandle::new()
+            UniformListScrollHandle::new()
         })
         .read(cx)
         .clone();
     let inner = match panel {
-        LeftPanel::Files => render_files_panel(view, p, lang, &files_scroll, cx),
+        LeftPanel::Files => render_files_panel(view, p, lang, &files_scroll, window, cx),
         LeftPanel::Outline => render_outline_panel(view, p, lang, &outline_scroll, cx),
         LeftPanel::Search => render_search_panel(view, p, lang, &search_scroll, cx),
     };
@@ -168,7 +180,8 @@ fn render_files_panel(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
-    scroll: &ScrollHandle,
+    scroll: &UniformListScrollHandle,
+    window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
     let root_opt = view.session.workspace_folder.clone();
@@ -262,170 +275,59 @@ fn render_files_panel(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.display().to_string());
     let filter_text = view.file_filter_input.read(cx).value().to_lowercase();
-    let mut rows = Vec::new();
-    let mut visited_ancestors = HashSet::new();
-    collect_tree_rows(
-        &root,
-        0,
-        &view.expanded_dirs,
-        &view.cached_dirs,
-        &mut visited_ancestors,
-        &filter_text,
-        &mut rows,
-    );
-
-    let active_path = view.active_tab().and_then(|t| t.path.clone());
-    let root_for_row_menu = root.clone();
-    let root_for_blank_menu = root.clone();
-
-    let mut list_body = div()
-        .id("nib-file-tree-scroll")
-        .track_scroll(scroll)
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .px(px(8.))
-        .py(px(6.))
-        .gap(px(FILE_TREE_GAP))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-                this.open_context_menu(
-                    ContextMenuTarget::WorkspaceRoot(root_for_blank_menu.clone()),
-                    ev.position,
-                    window,
-                    cx,
-                );
-            }),
-        );
-
-    for (i, row) in rows.into_iter().enumerate() {
-        let is_selected = active_path.as_ref() == Some(&row.entry.path);
-        let path_click = row.entry.path.clone();
-        let path_menu = row.entry.path.clone();
-        let is_dir = row.entry.is_dir;
-        let depth = row.depth;
-        let indent = (depth as f32) * FILE_TREE_INDENT;
-        let is_unsupported = row.entry.is_unsupported;
-        let kind = if is_unsupported {
-            classify_extension(&row.entry.path)
-        } else {
-            None
-        };
-        let extractable = kind.is_some_and(is_extractable_document_kind);
-
-        let item = div()
-            .id(("tree-row", i))
-            .relative()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .h(px(FILE_ROW_H))
-            .pl(px(8. + indent))
-            .pr(px(8.))
-            .rounded(px(RADIUS_MD))
-            .cursor_pointer()
-            .text_size(px(TEXT_XS))
-            .line_height(px(LINE_XS))
-            .font_weight(if is_selected {
-                WEIGHT_UI_LABEL
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if is_selected { p.text } else { p.body })
-            .when(is_selected, |d| {
-                d.bg(p.selected)
-                    .border_1()
-                    .border_color(alpha(p.accent, 0.28))
-            })
-            .when(!is_selected, |d| {
-                d.hover(move |s| s.bg(p.hover).text_color(p.text))
-            })
-            .when(depth > 0, |mut d| {
-                for level in 0..depth {
-                    let guide_x = 13.5 + (level as f32) * FILE_TREE_INDENT;
-                    d = d.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(px(guide_x))
-                            .w(px(1.))
-                            .bg(alpha(p.border, 0.42)),
-                    );
-                }
-                d
-            })
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                    let target = if is_dir {
-                        ContextMenuTarget::Folder(path_menu.clone())
-                    } else {
-                        ContextMenuTarget::File(path_menu.clone())
-                    };
-                    this.open_context_menu(target, ev.position, window, cx);
-                }),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if is_dir {
-                    this.toggle_dir_expanded(path_click.clone(), cx);
-                } else {
-                    this.open_file_path(path_click.clone(), window, cx);
-                }
-            }))
-            .when(is_dir, |d| {
-                d.child(glyph(
-                    if row.expanded {
-                        Ico::ChevronDown
-                    } else {
-                        Ico::ChevronRight
-                    },
-                    11.5,
-                    p.muted,
-                ))
-                .child(glyph(
-                    if row.expanded {
-                        Ico::FolderOpen
-                    } else {
-                        Ico::Folder
-                    },
-                    ICON_XS,
-                    p.accent,
-                ))
-            })
-            .when(!is_dir, |d| {
-                let (ico, color) = if row.entry.is_markdown {
-                    (Ico::BookOpen, p.brand)
-                } else if let Some(kind) = kind {
-                    (
-                        unsupported_icon(kind),
-                        if extractable { p.info } else { p.muted },
-                    )
-                } else {
-                    (Ico::FileText, p.muted)
-                };
-                d.child(div().w(px(11.5)).flex_none())
-                    .child(glyph(ico, ICON_XS, color))
-            })
-            .child(div().min_w_0().flex_1().truncate().child(row.entry.name))
-            .when_some(kind, |d, kind| {
-                let tone = if extractable {
-                    BadgeTone::Accent
-                } else {
-                    BadgeTone::Subtle
-                };
-                d.child(badge_pill(p, tone, kind.badge()))
-            });
-
-        list_body = list_body.child(item);
+    // Flattening follows directory links. Only repeat that work when the tree or filter changes.
+    let tree = window.use_keyed_state("nib-tree-rows", cx, |_, _| TreeRows::default());
+    if tree.read(cx).revision != Some(view.tree_revision) || tree.read(cx).filter != filter_text {
+        tree.update(cx, |cache, _| {
+            cache.rows.clear();
+            collect_tree_rows(
+                &root,
+                0,
+                &view.expanded_dirs,
+                &view.cached_dirs,
+                &mut HashSet::new(),
+                &filter_text,
+                &mut cache.rows,
+            );
+            cache.revision = Some(view.tree_revision);
+            cache.filter = filter_text;
+        });
     }
+    let root_for_row_menu = root.clone();
+    let root_for_blank_menu = root;
+
+    let list_body = uniform_list(
+        "nib-file-tree-scroll",
+        tree.read(cx).rows.len(),
+        cx.processor(move |view, range: Range<usize>, _, cx| {
+            let active_path = view.active_tab().and_then(|t| t.path.as_deref());
+            let rows = &tree.read(cx).rows;
+            range
+                .map(|i| {
+                    let row = &rows[i];
+                    let selected = active_path == Some(row.entry.path.as_path());
+                    file_row(i, row, selected, p, cx)
+                })
+                .collect()
+        }),
+    )
+    .track_scroll(scroll)
+    .size_full()
+    .px(px(8.))
+    .py(px(6.))
+    .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+            this.open_context_menu(
+                ContextMenuTarget::WorkspaceRoot(root_for_blank_menu.clone()),
+                ev.position,
+                window,
+                cx,
+            );
+        }),
+    );
 
     div()
         .flex()
@@ -474,42 +376,180 @@ fn render_files_panel(
                 .pb(px(4.))
                 .child(Input::new(&view.file_filter_input).small()),
         )
+        .child(sidebar_list(list_body, scroll, "nib-file-tree-scrollbar"))
+}
+
+fn sidebar_list(
+    body: impl IntoElement,
+    scroll: &UniformListScrollHandle,
+    scrollbar_id: &'static str,
+) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .child(body)
+        .child(
+            Scrollbar::vertical(scroll)
+                .id(scrollbar_id)
+                .mode(ScrollbarMode::Always),
+        )
+}
+
+fn file_row(
+    i: usize,
+    row: &FlatTreeRow,
+    is_selected: bool,
+    p: Palette,
+    cx: &Context<WorkspaceView>,
+) -> Div {
+    let path_click = row.entry.path.clone();
+    let path_menu = row.entry.path.clone();
+    let is_dir = row.entry.is_dir;
+    let depth = row.depth;
+    let indent = (depth as f32) * FILE_TREE_INDENT;
+    let is_unsupported = row.entry.is_unsupported;
+    let kind = if is_unsupported {
+        classify_extension(&row.entry.path)
+    } else {
+        None
+    };
+    let extractable = kind.is_some_and(is_extractable_document_kind);
+
+    let item = div()
+        .id(("tree-row", i))
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .h(px(FILE_ROW_H))
+        .pl(px(8. + indent))
+        .pr(px(8.))
+        .rounded(px(RADIUS_MD))
+        .cursor_pointer()
+        .text_size(px(TEXT_XS))
+        .line_height(px(LINE_XS))
+        .font_weight(if is_selected {
+            WEIGHT_UI_LABEL
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if is_selected { p.text } else { p.body })
+        .when(is_selected, |d| {
+            d.bg(p.selected)
+                .border_1()
+                .border_color(alpha(p.accent, 0.28))
+        })
+        .when(!is_selected, |d| {
+            d.hover(move |s| s.bg(p.hover).text_color(p.text))
+        })
+        .when(depth > 0, |mut d| {
+            for level in 0..depth {
+                let guide_x = 13.5 + (level as f32) * FILE_TREE_INDENT;
+                d = d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(guide_x))
+                        .w(px(1.))
+                        .bg(alpha(p.border, 0.42)),
+                );
+            }
+            d
+        })
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+                let target = if is_dir {
+                    ContextMenuTarget::Folder(path_menu.clone())
+                } else {
+                    ContextMenuTarget::File(path_menu.clone())
+                };
+                this.open_context_menu(target, ev.position, window, cx);
+            }),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if is_dir {
+                this.toggle_dir_expanded(path_click.clone(), cx);
+            } else {
+                this.open_file_path(path_click.clone(), window, cx);
+            }
+        }))
+        .when(is_dir, |d| {
+            d.child(glyph(
+                if row.expanded {
+                    Ico::ChevronDown
+                } else {
+                    Ico::ChevronRight
+                },
+                11.5,
+                p.muted,
+            ))
+            .child(glyph(
+                if row.expanded {
+                    Ico::FolderOpen
+                } else {
+                    Ico::Folder
+                },
+                ICON_XS,
+                p.accent,
+            ))
+        })
+        .when(!is_dir, |d| {
+            let (ico, color) = if row.entry.is_markdown {
+                (Ico::BookOpen, p.brand)
+            } else if let Some(kind) = kind {
+                (
+                    unsupported_icon(kind),
+                    if extractable { p.info } else { p.muted },
+                )
+            } else {
+                (Ico::FileText, p.muted)
+            };
+            d.child(div().w(px(11.5)).flex_none())
+                .child(glyph(ico, ICON_XS, color))
+        })
         .child(
             div()
-                .relative()
-                .flex()
-                .flex_col()
+                .min_w_0()
                 .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(list_body)
-                .child(
-                    Scrollbar::vertical(scroll)
-                        .id("nib-file-tree-scrollbar")
-                        .mode(ScrollbarMode::Always),
-                ),
+                .truncate()
+                .child(row.entry.name.clone()),
         )
+        .when_some(kind, |d, kind| {
+            let tone = if extractable {
+                BadgeTone::Accent
+            } else {
+                BadgeTone::Subtle
+            };
+            d.child(badge_pill(p, tone, kind.badge()))
+        });
+
+    div().w_full().pb(px(FILE_TREE_GAP)).child(item)
 }
 
 fn render_outline_panel(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
-    scroll: &ScrollHandle,
+    scroll: &UniformListScrollHandle,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
-    let headings = view
-        .active_tab()
-        .map(|t| t.outline.clone())
-        .unwrap_or_default();
+    let heading_count = view.active_tab().map_or(0, |tab| tab.outline.len());
     let header = drawer_header(
         p,
         Ico::ListTree,
         t(lang, Key::NavOutline),
-        Some(headings.len()),
+        Some(heading_count),
     );
 
-    if headings.is_empty() {
+    if heading_count == 0 {
         return div()
             .flex()
             .flex_col()
@@ -524,64 +564,22 @@ fn render_outline_panel(
             ));
     }
 
-    let mut body = div()
-        .id("nib-outline-scroll")
-        .track_scroll(scroll)
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
-        .px(px(8.))
-        .py(px(6.))
-        .gap(px(3.));
-
-    for (idx, h) in headings.into_iter().enumerate() {
-        let indent = (h.level.saturating_sub(1) as f32) * 12.;
-        let byte_start = h.byte_start;
-        let line_no = h.line;
-        let badge = format!("H{}", h.level);
-
-        body = body.child(
-            div()
-                .id(("outline-h", idx))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(OUTLINE_ROW_H))
-                .pl(px(8. + indent))
-                .pr(px(8.))
-                .rounded(px(RADIUS_MD))
-                .cursor_pointer()
-                .hover(move |s| s.bg(p.hover))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.jump_to_heading(byte_start, line_no, window, cx);
-                }))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(FONT_MONO)
-                        .text_size(px(TEXT_3XS))
-                        .text_color(if h.level == 1 { p.brand } else { p.faint })
-                        .child(badge),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_size(px(TEXT_XS))
-                        .line_height(px(LINE_XS))
-                        .font_weight(if h.level <= 2 {
-                            WEIGHT_UI_LABEL
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if h.level == 1 { p.text } else { p.body })
-                        .child(h.title),
-                ),
-        );
-    }
+    let body = uniform_list(
+        "nib-outline-scroll",
+        heading_count,
+        cx.processor(move |view, range: Range<usize>, _, cx| {
+            let Some(tab) = view.active_tab() else {
+                return Vec::new();
+            };
+            range
+                .map(|idx| outline_row(idx, &tab.outline[idx], p, cx))
+                .collect()
+        }),
+    )
+    .track_scroll(scroll)
+    .size_full()
+    .px(px(8.))
+    .py(px(6.));
 
     div()
         .flex()
@@ -589,36 +587,132 @@ fn render_outline_panel(
         .flex_1()
         .min_h_0()
         .child(header)
-        .child(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .child(body)
-                .child(
-                    Scrollbar::vertical(scroll)
-                        .id("nib-outline-scrollbar")
-                        .mode(ScrollbarMode::Always),
-                ),
-        )
+        .child(sidebar_list(body, scroll, "nib-outline-scrollbar"))
+}
+
+fn outline_row(idx: usize, h: &HeadingItem, p: Palette, cx: &Context<WorkspaceView>) -> Div {
+    let indent = (h.level.saturating_sub(1) as f32) * 12.;
+    let byte_start = h.byte_start;
+    let line_no = h.line;
+    let badge = format!("H{}", h.level);
+
+    div().w_full().pb(px(3.)).child(
+        div()
+            .id(("outline-h", idx))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(OUTLINE_ROW_H))
+            .pl(px(8. + indent))
+            .pr(px(8.))
+            .rounded(px(RADIUS_MD))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.jump_to_heading(byte_start, line_no, window, cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(FONT_MONO)
+                    .text_size(px(TEXT_3XS))
+                    .text_color(if h.level == 1 { p.brand } else { p.faint })
+                    .child(badge),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_size(px(TEXT_XS))
+                    .line_height(px(LINE_XS))
+                    .font_weight(if h.level <= 2 {
+                        WEIGHT_UI_LABEL
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if h.level == 1 { p.text } else { p.body })
+                    .child(h.title.clone()),
+            ),
+    )
+}
+
+fn search_row(idx: usize, hit: &SearchHit, p: Palette, cx: &Context<WorkspaceView>) -> Div {
+    let path = hit.path.clone();
+    let line = hit.line;
+    div().w_full().pb(px(6.)).child(
+        div()
+            .id(("search-hit", idx))
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .px(px(8.))
+            .py(px(7.))
+            .rounded(px(RADIUS_MD))
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.open_file_path(path.clone(), window, cx) {
+                    let byte_offset = this
+                        .active_tab()
+                        .map(|t| t.byte_offset_for_line(line, cx))
+                        .unwrap_or(0);
+                    this.jump_to_heading(byte_offset, line, window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .line_height(px(LINE_XS))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(TEXT_XS))
+                            .font_weight(WEIGHT_UI_LABEL)
+                            .text_color(p.text)
+                            .child(hit.file_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(FONT_MONO)
+                            .text_size(px(TEXT_3XS))
+                            .text_color(p.accent)
+                            .child(format!(":{}", hit.line)),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(px(TEXT_2XS))
+                    .line_height(px(LINE_2XS))
+                    .text_color(p.muted)
+                    .child(hit.preview.clone()),
+            ),
+    )
 }
 
 fn render_search_panel(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
-    scroll: &ScrollHandle,
+    scroll: &UniformListScrollHandle,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
-    let query = view.folder_search_input.read(cx).value().to_string();
+    let query = view.folder_search_input.read(cx).value();
+    let pending = view.folder_search_pending();
     let header = drawer_header(
         p,
         Ico::Search,
         t(lang, Key::NavSearch),
-        if query.trim().is_empty() {
+        if pending || query.trim().is_empty() {
             None
         } else {
             Some(view.folder_search_hits.len())
@@ -641,107 +735,54 @@ fn render_search_panel(
             t(lang, Key::SearchEmptyDesc),
         )
         .into_any_element()
+    } else if pending {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .py(px(24.))
+            .text_size(px(TEXT_XS))
+            .text_color(p.muted)
+            .when(!cx.reduce_motion(), |d| {
+                d.child(component::spinner::Spinner::new().small().color(p.accent))
+            })
+            .child(t(lang, Key::FindSearching))
+            .into_any_element()
     } else if view.folder_search_hits.is_empty() {
         empty_state(p, Ico::Search, t(lang, Key::SearchNoMatches), query).into_any_element()
     } else {
-        let mut list = div()
-            .id("nib-folder-search-scroll")
-            .track_scroll(scroll)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(8.))
-            .py(px(6.))
-            .gap(px(6.));
+        let count = div()
+            .px_2()
+            .pb_1()
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_3XS))
+            .text_color(p.muted)
+            .child(fill(
+                t(lang, Key::SearchHitsCount),
+                &[("n", &view.folder_search_hits.len().to_string())],
+            ));
+        let list = uniform_list(
+            "nib-folder-search-scroll",
+            view.folder_search_hits.len(),
+            cx.processor(move |view, range: Range<usize>, _, cx| {
+                range
+                    .map(|idx| search_row(idx, &view.folder_search_hits[idx], p, cx))
+                    .collect()
+            }),
+        )
+        .track_scroll(scroll)
+        .size_full()
+        .px(px(8.))
+        .py(px(6.));
 
-        list = list.child(
-            div()
-                .px_2()
-                .pb_1()
-                .font_family(FONT_MONO)
-                .text_size(px(TEXT_3XS))
-                .text_color(p.muted)
-                .child(fill(
-                    t(lang, Key::SearchHitsCount),
-                    &[("n", &view.folder_search_hits.len().to_string())],
-                )),
-        );
-
-        for (idx, hit) in view.folder_search_hits.iter().enumerate() {
-            let path = hit.path.clone();
-            let line = hit.line;
-            list = list.child(
-                div()
-                    .id(("search-hit", idx))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .px(px(8.))
-                    .py(px(7.))
-                    .rounded(px(RADIUS_MD))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(p.hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.open_file_path(path.clone(), window, cx) {
-                            let byte_offset = this
-                                .active_tab()
-                                .map(|t| t.byte_offset_for_line(line, cx))
-                                .unwrap_or(0);
-                            this.jump_to_heading(byte_offset, line, window, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(TEXT_XS))
-                                    .font_weight(WEIGHT_UI_LABEL)
-                                    .text_color(p.text)
-                                    .child(hit.file_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(FONT_MONO)
-                                    .text_size(px(TEXT_3XS))
-                                    .text_color(p.accent)
-                                    .child(format!(":{}", hit.line)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(FONT_MONO)
-                            .text_size(px(TEXT_2XS))
-                            .line_height(px(LINE_2XS))
-                            .text_color(p.muted)
-                            .child(hit.preview.clone()),
-                    ),
-            );
-        }
         div()
-            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_hidden()
-            .child(list)
-            .child(
-                Scrollbar::vertical(scroll)
-                    .id("nib-folder-search-scrollbar")
-                    .mode(ScrollbarMode::Always),
-            )
+            .child(count)
+            .child(sidebar_list(list, scroll, "nib-folder-search-scrollbar"))
             .into_any_element()
     };
 

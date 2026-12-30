@@ -459,6 +459,13 @@ fn p1_12_jump_to_heading_scrolls_read_split_and_live(cx: &mut TestAppContext) {
         });
     });
     draw(vcx);
+    let list = ws.read_with(vcx, |this, _| this.tabs[0].live_scroll.clone());
+    assert_eq!(list.item_count(), 83, "82 blocks and the add-block row");
+    assert!(list.bounds_for_item(0).is_some());
+    assert!(
+        list.bounds_for_item(80).is_none(),
+        "distant blocks should be unmeasured"
+    );
     vcx.update(|window, cx| {
         ws.update(cx, |this, cx| {
             this.jump_to_heading(heading_offset, heading_line, window, cx);
@@ -467,6 +474,156 @@ fn p1_12_jump_to_heading_scrolls_read_split_and_live(cx: &mut TestAppContext) {
     draw(vcx);
     ws.read_with(vcx, |this, _| {
         assert_eq!(this.tabs[0].active_block, Some(80));
+    });
+    let heading = list.bounds_for_item(80).unwrap();
+    assert!(list.viewport_bounds().contains(&heading.center()));
+
+    // Scrolling the editor out of view must preserve keyboard focus and the pending edit.
+    list.scroll_to(ListOffset::default());
+    draw(vcx);
+    vcx.simulate_input(" updated");
+    vcx.simulate_keystrokes("escape");
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            assert!(this.tabs[0].content.contains("Target Heading updated"));
+            this.set_active_view_mode(ViewMode::Read, window, cx);
+            let tab = &this.tabs[0];
+            assert_eq!(
+                tab.preview_state.read(cx).rendered_text().source(),
+                tab.content
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn drawer_closes_progressively_and_reduced_motion_snaps(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let list = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+            this.left_panel = Some(LeftPanel::Outline);
+            this.open_sample_guide(window, cx);
+            this.tabs[0].live_scroll.clone()
+        })
+    });
+    draw(vcx);
+    let open = list.viewport_bounds().left();
+    vcx.update(|_, cx| {
+        set_reduce_motion_preference(ReduceMotionPreference::Allow, cx);
+        ws.update(cx, |this, cx| {
+            this.left_panel = None;
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(48));
+    draw(vcx);
+    let closing = list.viewport_bounds().left();
+    vcx.update(|_, cx| set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx));
+    draw(vcx);
+    let closed = list.viewport_bounds().left();
+    assert!(
+        closed < closing && closing < open,
+        "{closed:?} < {closing:?} < {open:?}"
+    );
+    vcx.update(|_, cx| {
+        ws.update(cx, |this, cx| {
+            this.left_panel = Some(LeftPanel::Files);
+            cx.notify();
+        });
+    });
+    draw(vcx);
+    assert_eq!(list.viewport_bounds().left(), open);
+}
+
+#[gpui::test]
+fn live_footer_draft_preserves_last_block_and_only_commits_typed_content(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let original = "# Notes\n\n- First\n- Second\n";
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            let tab = &mut this.tabs[0];
+            tab.set_content(original.into(), false, window, cx);
+            tab.append_new_block("", window, cx);
+            assert_eq!(tab.active_block, Some(tab.blocks.len()));
+            assert!(!tab.commit_active_block(window, cx));
+            assert_eq!(tab.content, original);
+            assert!(!tab.dirty);
+            tab.append_new_block("", window, cx);
+        });
+    });
+    draw(vcx);
+    vcx.simulate_input("Next");
+    vcx.simulate_keystrokes("escape");
+    ws.read_with(vcx, |this, _| {
+        let tab = &this.tabs[0];
+        assert_eq!(tab.content, format!("{original}\nNext"));
+        assert!(tab.dirty);
+        assert_eq!(tab.live_scroll.item_count(), tab.blocks.len() + 1);
+    });
+}
+
+#[gpui::test]
+fn folder_search_coalesces_typing_and_discards_superseded_queries(cx: &mut TestAppContext) {
+    let dir = TempDir::new("folder_search");
+    fs::write(dir.path.join("notes.md"), "test\ntesting\n").unwrap();
+    let (ws, vcx) = open_workspace(cx);
+    let input = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            set_reduce_motion_preference(ReduceMotionPreference::Reduce, cx);
+            this.session.workspace_folder = Some(dir.path.clone());
+            this.refresh_dir_cache(cx);
+            this.left_panel = Some(LeftPanel::Search);
+            this.folder_search_input
+                .update(cx, |st, cx| st.focus(window, cx));
+            this.folder_search_input.clone()
+        })
+    });
+    draw(vcx);
+    vcx.simulate_input("test");
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(100));
+    vcx.simulate_input("ing");
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(60));
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, cx| {
+        assert_eq!(input.read(cx).value(), "testing");
+        assert!(this.folder_search_pending());
+        assert!(this.folder_search_hits.is_empty());
+    });
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, cx| {
+        assert_eq!(input.read(cx).value(), "testing");
+        assert!(!this.folder_search_pending());
+        assert_eq!(this.folder_search_hits.len(), 1);
+        assert_eq!(this.folder_search_hits[0].line, 2);
+    });
+    vcx.update(|window, cx| {
+        input.update(cx, |st, cx| {
+            st.set_selected_range(0..st.text().len(), cx);
+            st.replace("test", window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, _| assert_eq!(this.folder_search_hits.len(), 2));
+
+    vcx.simulate_input("x");
+    vcx.simulate_keystrokes("ctrl-a backspace");
+    vcx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    vcx.run_until_parked();
+    ws.read_with(vcx, |this, cx| {
+        assert!(input.read(cx).value().is_empty());
+        assert!(!this.folder_search_pending());
+        assert!(this.folder_search_hits.is_empty());
     });
 }
 
@@ -646,7 +803,7 @@ fn p2_7_and_followup_item4_ime_esc_dedup_subs_and_deferred_sync(cx: &mut TestApp
         assert!(this.tabs[0].blocks_synced_revision < this.tabs[0].revision);
     });
 
-    // Switching to Live flushes blocks & preview synchronously.
+    // Switching to Live flushes the block list synchronously.
     vcx.update(|window, cx| {
         ws.update(cx, |this, cx| {
             this.set_active_view_mode(ViewMode::Live, window, cx);

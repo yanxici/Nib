@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::document::{decode_bytes, is_markdown_path};
 use crate::format::{is_likely_unsupported_path, sniff_bytes};
@@ -35,11 +36,18 @@ const SKIP_DIRS: &[&str] = &[
 ];
 
 pub fn list_directory(dir: &Path) -> Vec<FileEntry> {
+    list_directory_cancellable(dir, &AtomicBool::new(false))
+}
+
+fn list_directory_cancellable(dir: &Path, cancel: &AtomicBool) -> Vec<FileEntry> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if name == ".git" {
@@ -73,17 +81,22 @@ pub fn list_directory(dir: &Path) -> Vec<FileEntry> {
             size: if is_dir { 0 } else { meta.len() },
         });
     }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    out.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
     out
 }
 
 pub fn search_folder(root: &Path, query: &str, max_hits: usize) -> Vec<SearchHit> {
+    search_folder_cancellable(root, query, max_hits, &AtomicBool::new(false))
+}
+
+pub fn search_folder_cancellable(
+    root: &Path,
+    query: &str,
+    max_hits: usize,
+    cancel: &AtomicBool,
+) -> Vec<SearchHit> {
     let needle = query.trim().to_lowercase();
-    if needle.is_empty() || max_hits == 0 {
+    if needle.is_empty() || max_hits == 0 || cancel.load(Ordering::Relaxed) {
         return Vec::new();
     }
     let mut visited = HashSet::new();
@@ -91,7 +104,7 @@ pub fn search_folder(root: &Path, query: &str, max_hits: usize) -> Vec<SearchHit
         visited.insert(canon);
     }
     let mut hits = Vec::new();
-    search_recursive(root, &needle, max_hits, 0, &mut visited, &mut hits);
+    search_recursive(root, &needle, max_hits, 0, &mut visited, &mut hits, cancel);
     hits
 }
 
@@ -102,14 +115,15 @@ fn search_recursive(
     depth: usize,
     visited: &mut HashSet<PathBuf>,
     hits: &mut Vec<SearchHit>,
+    cancel: &AtomicBool,
 ) {
-    if depth > 6 || hits.len() >= max_hits {
+    if depth > 6 || hits.len() >= max_hits || cancel.load(Ordering::Relaxed) {
         return;
     }
     let needle_is_ascii = needle.is_ascii();
     let needle_bytes = needle.as_bytes();
-    for entry in list_directory(dir) {
-        if hits.len() >= max_hits {
+    for entry in list_directory_cancellable(dir, cancel) {
+        if hits.len() >= max_hits || cancel.load(Ordering::Relaxed) {
             break;
         }
         if entry.is_dir {
@@ -119,7 +133,15 @@ fn search_recursive(
             if !visited.insert(canon) {
                 continue;
             }
-            search_recursive(&entry.path, needle, max_hits, depth + 1, visited, hits);
+            search_recursive(
+                &entry.path,
+                needle,
+                max_hits,
+                depth + 1,
+                visited,
+                hits,
+                cancel,
+            );
         } else if !entry.is_unsupported && entry.size <= 2 * 1024 * 1024 {
             let Ok(raw) = fs::read(&entry.path) else {
                 continue;
@@ -129,6 +151,9 @@ fn search_recursive(
             }
             let (text, _) = decode_bytes(&raw);
             for (idx, line) in text.lines().enumerate() {
+                if idx.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let matched = if needle_is_ascii && line.is_ascii() {
                     line.len() >= needle_bytes.len()
                         && line

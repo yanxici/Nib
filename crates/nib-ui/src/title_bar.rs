@@ -3,11 +3,12 @@ use nib_ui_kit::{
     brand_mark::{BrandVariant, brand_mark},
     i18n::{Key, Locale, t},
     icons::{Ico, glyph},
-    primitives::{seg_item, seg_track, top_highlight},
+    motion,
+    primitives::{seg_highlight, seg_label, seg_track, top_highlight},
     shortcuts::{ActionId, effective},
     theme::{
         ICON_LG, ICON_XS, LINE_XS, Palette, RADIUS_MD, TAB_H, TAB_MAX_W, TAB_MIN_W, TEXT_SM,
-        TEXT_XS, TITLE_BAR_H, TITLEBAR_BTN, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
+        TEXT_XS, TITLE_BAR_H, TITLEBAR_BTN, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha, mix_hsla,
     },
     ui_kit::*,
 };
@@ -104,6 +105,7 @@ pub fn render_title_bar(
     view: &WorkspaceView,
     p: Palette,
     lang: Locale,
+    window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> impl IntoElement {
     let active_tab_id = view.active_tab().map(|t| t.id);
@@ -169,6 +171,13 @@ pub fn render_title_bar(
         for (idx, tab) in view.tabs.iter().enumerate() {
             let is_active = Some(tab.id) == active_tab_id;
             let tab_id = tab.id;
+            let selection = motion::transition_f32(
+                ElementId::from(("nib-tab-selection", tab_id)),
+                if is_active { 1. } else { 0. },
+                motion::transition_fast(),
+                window,
+                cx,
+            );
             let is_loading = tab.is_loading();
             let is_streaming = tab.is_streaming();
             let is_extracted = tab.is_extracted_text();
@@ -238,13 +247,11 @@ pub fn render_title_bar(
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if is_active { p.text } else { p.muted })
-                .when(is_active, |d| {
-                    d.bg(p.surface)
-                        .border_1()
-                        .border_color(alpha(p.border, 0.85))
-                        .shadow(p.shadow_card())
-                })
+                .text_color(mix_hsla(p.muted, p.text, selection))
+                .border_1()
+                .border_color(alpha(p.border, 0.85 * selection))
+                .bg(alpha(p.surface, selection))
+                .when(is_active, |d| d.shadow(p.shadow_card()))
                 .when(!is_active, |d| {
                     d.hover(move |s| s.bg(alpha(p.hover, 0.72)).text_color(p.body))
                 })
@@ -283,14 +290,17 @@ pub fn render_title_bar(
                             .build(window, cx)
                     })
                 })
-                .when(is_active, |d| {
+                .when(selection > 0., |d| {
+                    let height = 14. * selection;
                     d.child(
                         div()
-                            .flex_none()
+                            .absolute()
+                            .left(px(2.))
+                            .top(px((TAB_H - 2. - height) / 2.))
                             .w(px(2.))
-                            .h(px(14.))
+                            .h(px(height))
                             .rounded_full()
-                            .bg(p.brand),
+                            .bg(alpha(p.brand, selection)),
                     )
                 })
                 .when_some(loading_frac, |d, frac| {
@@ -307,11 +317,7 @@ pub fn render_title_bar(
                     )
                 })
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
-                .child(glyph(
-                    ico,
-                    ICON_XS,
-                    if is_active { p.accent } else { p.muted },
-                ))
+                .child(glyph(ico, ICON_XS, mix_hsla(p.muted, p.accent, selection)))
                 .child(div().min_w_0().flex_1().truncate().child(tab.title.clone()))
                 .child(
                     div()
@@ -413,54 +419,47 @@ pub fn render_title_bar(
         ));
 
     let mode_switcher = active_is_md.then(|| {
-        let cur = active_mode.unwrap_or(ViewMode::Live);
-        controls().mr(px(6.)).child(
-            seg_track(p)
-                .child(
-                    seg_item(
-                        "mode-live",
-                        p,
-                        cur == ViewMode::Live,
-                        t(lang, Key::ModeLive),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_active_view_mode(ViewMode::Live, window, cx);
-                    })),
-                )
-                .child(
-                    seg_item(
-                        "mode-split",
-                        p,
-                        cur == ViewMode::Split,
-                        t(lang, Key::ModeSplit),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_active_view_mode(ViewMode::Split, window, cx);
-                    })),
-                )
-                .child(
-                    seg_item(
-                        "mode-read",
-                        p,
-                        cur == ViewMode::Read,
-                        t(lang, Key::ModeRead),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_active_view_mode(ViewMode::Read, window, cx);
-                    })),
-                )
-                .child(
-                    seg_item(
-                        "mode-source",
-                        p,
-                        cur == ViewMode::Source,
-                        t(lang, Key::ModeSource),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_active_view_mode(ViewMode::Source, window, cx);
-                    })),
-                ),
-        )
+        let choices = [
+            (ViewMode::Live, "mode-live", Key::ModeLive),
+            (ViewMode::Split, "mode-split", Key::ModeSplit),
+            (ViewMode::Read, "mode-read", Key::ModeRead),
+            (ViewMode::Source, "mode-source", Key::ModeSource),
+        ];
+        let selected = choices
+            .iter()
+            .position(|(mode, _, _)| Some(*mode) == active_mode)
+            .unwrap_or(0);
+        let width = if lang == Locale::EnUs { 58. } else { 42. };
+        let gap = 2.;
+        let x = motion::slide_px(
+            "nib-mode-indicator",
+            selected as f32 * (width + gap),
+            motion::SPRING_INDICATOR,
+            true,
+            window,
+            cx,
+        );
+        let track = div()
+            .relative()
+            .flex()
+            .gap(px(gap))
+            .child(
+                seg_highlight(div(), p)
+                    .absolute()
+                    .left(x)
+                    .top_0()
+                    .bottom_0()
+                    .w(px(width)),
+            )
+            .children(choices.into_iter().map(|(mode, id, key)| {
+                seg_label(id, p, Some(mode) == active_mode, t(lang, key))
+                    .w(px(width))
+                    .px_0()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_active_view_mode(mode, window, cx);
+                    }))
+            }));
+        controls().mr(px(6.)).child(seg_track(p).child(track))
     });
 
     let right_cluster = div()

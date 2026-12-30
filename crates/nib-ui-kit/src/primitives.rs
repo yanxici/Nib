@@ -125,6 +125,24 @@ pub fn seg_item(
     active: bool,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
+    seg_label(id, p, active, label).when(active, |d| seg_highlight(d, p))
+}
+
+pub fn seg_highlight<T: Styled>(element: T, p: Palette) -> T {
+    element
+        .rounded(px(RADIUS_SM))
+        .bg(if p.dark { p.raised } else { p.surface })
+        .border_1()
+        .border_color(alpha(p.border, if p.dark { 0.88 } else { 0.82 }))
+        .shadow(p.shadow_card())
+}
+
+pub fn seg_label(
+    id: impl Into<ElementId>,
+    p: Palette,
+    active: bool,
+    label: impl Into<SharedString>,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -143,12 +161,6 @@ pub fn seg_item(
             FontWeight::NORMAL
         })
         .text_color(if active { p.text } else { p.muted })
-        .when(active, |d| {
-            d.bg(if p.dark { p.raised } else { p.surface })
-                .border_1()
-                .border_color(alpha(p.border, if p.dark { 0.88 } else { 0.82 }))
-                .shadow(p.shadow_card())
-        })
         .when(!active, |d| {
             d.hover(move |s| s.text_color(p.body).bg(alpha(p.hover, 0.7)))
         })

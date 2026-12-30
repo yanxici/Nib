@@ -87,7 +87,7 @@ pub struct DocTab {
     pub stats: DocStats,
     pub active_block: Option<usize>,
     pub block_editor: Option<Entity<TextareaState>>,
-    pub live_scroll: ScrollHandle,
+    pub live_scroll: ListState,
     pub read_scroll: ScrollHandle,
     pub split_scroll: ScrollHandle,
     pub large_scroll: UniformListScrollHandle,
@@ -95,7 +95,9 @@ pub struct DocTab {
     pub find_current: usize,
     pub revision: u64,
     pub derived_revision: u64,
+    pub(crate) pending_sync: Option<Task<()>>,
     pub blocks_synced_revision: u64,
+    preview_synced_revision: u64,
     pub suppressing_editor_sync: bool,
 }
 
@@ -153,7 +155,7 @@ impl DocTab {
             stats: DocStats::default(),
             active_block: None,
             block_editor: None,
-            live_scroll: ScrollHandle::new(),
+            live_scroll: ListState::new(0, ListAlignment::Top, px(180.)),
             read_scroll: ScrollHandle::new(),
             split_scroll: ScrollHandle::new(),
             large_scroll: UniformListScrollHandle::new(),
@@ -162,7 +164,9 @@ impl DocTab {
             find_current: 0,
             revision: 0,
             derived_revision: u64::MAX,
+            pending_sync: None,
             blocks_synced_revision: u64::MAX,
+            preview_synced_revision: u64::MAX,
             suppressing_editor_sync: false,
         }
     }
@@ -304,6 +308,7 @@ impl DocTab {
     }
 
     fn invalidate_content(&mut self) {
+        self.pending_sync = None;
         self.revision = self.revision.wrapping_add(1);
         self.find_index = Default::default();
         self.find_matches.clear();
@@ -448,8 +453,7 @@ impl DocTab {
             .line_start_offset(line_no.saturating_sub(1))
     }
 
-    /// Recomputes derived metadata (`stats`, `outline`) and, when not in `ViewMode::Source`,
-    /// `blocks` + `preview_state` from `self.content`.
+    /// Live builds individual blocks. Only Read and Split consume the full preview.
     pub fn sync_derived_for_mode(&mut self, cx: &mut App) {
         if self.is_read_only_surface() {
             return;
@@ -471,16 +475,25 @@ impl DocTab {
             }
             self.derived_revision = self.revision;
         }
-        if self.is_markdown()
-            && self.view_mode != ViewMode::Source
-            && self.blocks_synced_revision != self.revision
-        {
-            self.blocks = split_blocks(&self.content);
-            let snapshot = self.content.clone();
-            self.preview_state.update(cx, |st, cx| {
-                st.set_text(&snapshot, cx);
-            });
-            self.blocks_synced_revision = self.revision;
+        if !self.is_markdown() {
+            return;
+        }
+        match self.view_mode {
+            ViewMode::Live if self.blocks_synced_revision != self.revision => {
+                let anchor = self.live_scroll.logical_scroll_top();
+                self.blocks = split_blocks(&self.content);
+                // Include the add-block row. Replace the height estimate as each row is laid out.
+                self.live_scroll
+                    .reset_with_uniform_height(self.blocks.len() + 1, px(48.));
+                self.live_scroll.scroll_to(anchor);
+                self.blocks_synced_revision = self.revision;
+            }
+            ViewMode::Read | ViewMode::Split if self.preview_synced_revision != self.revision => {
+                self.preview_state
+                    .update(cx, |st, cx| st.set_text(&self.content, cx));
+                self.preview_synced_revision = self.revision;
+            }
+            _ => {}
         }
     }
 
@@ -489,7 +502,7 @@ impl DocTab {
         self.sync_derived_for_mode(cx);
     }
 
-    /// Recomputes parsed blocks, outline, stats, and preview `TextViewState` from `self.content`.
+    /// Refreshes derived data for the current view.
     pub fn sync_derived_from_content(&mut self, cx: &mut App) {
         self.sync_derived_for_mode(cx);
     }
@@ -592,15 +605,43 @@ impl DocTab {
         let Some(block) = self.blocks.get(resolved_idx) else {
             return;
         };
-        let raw = block.raw.clone();
+        self.begin_block_edit(resolved_idx, block.raw.clone(), window, cx);
+    }
+
+    fn begin_block_edit(&mut self, idx: usize, raw: String, window: &mut Window, cx: &mut App) {
         let ta = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 60)
                 .default_value_at_end(raw, cx)
         });
         ta.update(cx, |st, cx| st.focus(window, cx));
-        self.active_block = Some(resolved_idx);
+        // GPUI keeps the focused textarea mounted even when it scrolls out of view.
+        self.live_scroll
+            .splice_focusable(idx..idx + 1, [Some(ta.focus_handle(cx))]);
+        self.active_block = Some(idx);
         self.block_editor = Some(ta);
+    }
+
+    fn block_separator(&self) -> &'static str {
+        if self.content.is_empty() || self.content.ends_with("\n\n") {
+            ""
+        } else if self.content.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        }
+    }
+
+    pub fn live_block_line(&self, idx: usize) -> usize {
+        self.blocks.get(idx).map_or_else(
+            || self.stats.lines + self.block_separator().len(),
+            |block| block.start_line,
+        )
+    }
+
+    fn append_block_text(&mut self, text: &str, window: &mut Window, cx: &mut App) {
+        let updated = format!("{}{}{text}", self.content, self.block_separator());
+        self.set_content(updated, true, window, cx);
     }
 
     /// Commits the currently edited Live Preview block back into `self.content`.
@@ -612,41 +653,41 @@ impl DocTab {
         let Some(ta) = self.block_editor.take() else {
             return false;
         };
-        let Some(block) = self.blocks.get(idx).cloned() else {
+        self.live_scroll.splice(idx..idx + 1, 1);
+        let edited = ta.read(cx).value();
+        let trimmed_end = edited.trim_end_matches('\r');
+        if idx == self.blocks.len() {
+            if trimmed_end.is_empty() {
+                return false;
+            }
+            self.append_block_text(trimmed_end, window, cx);
+            return true;
+        }
+        let Some(block) = self.blocks.get(idx) else {
             return false;
         };
-        let edited = ta.read(cx).value().to_string();
-        let trimmed_end = edited.trim_end_matches('\r');
         if trimmed_end == block.raw {
             return false;
         }
-        let updated = replace_block(&self.content, block.byte_range, trimmed_end);
+        let updated = replace_block(&self.content, block.byte_range.clone(), trimmed_end);
         self.set_content(updated, true, window, cx);
         true
     }
 
-    /// Appends a new blank editable block at the bottom of the document and focuses it.
+    /// An empty draft uses the footer row until committed. Markdown discards blank blocks,
+    /// so parsing a whitespace placeholder would target the previous block instead.
     pub fn append_new_block(&mut self, initial: &str, window: &mut Window, cx: &mut App) {
         self.commit_active_block(window, cx);
         self.ensure_derived_synced(cx);
-        let mut updated = self.content.clone();
-        if !updated.is_empty() {
-            if !updated.ends_with('\n') {
-                updated.push('\n');
-            }
-            updated.push('\n');
-        }
-        let seed = if initial.is_empty() { " " } else { initial };
-        updated.push_str(seed);
-        self.set_content(updated, true, window, cx);
-        if let Some(last) = self.blocks.len().checked_sub(1) {
-            self.activate_block(last, window, cx);
-            if initial.is_empty()
-                && let Some(ta) = &self.block_editor
-            {
-                ta.update(cx, |st, cx| st.set_value("", window, cx));
+        if initial.is_empty() {
+            self.begin_block_edit(self.blocks.len(), String::new(), window, cx);
+        } else {
+            self.append_block_text(initial, window, cx);
+            if let Some(last) = self.blocks.len().checked_sub(1) {
+                self.activate_block(last, window, cx);
             }
         }
+        self.live_scroll.scroll_to_end();
     }
 
     /// Deletes the currently active block in Live Preview mode.
@@ -655,10 +696,11 @@ impl DocTab {
             return;
         };
         self.block_editor = None;
-        let Some(block) = self.blocks.get(idx).cloned() else {
+        self.live_scroll.splice(idx..idx + 1, 1);
+        let Some(block) = self.blocks.get(idx) else {
             return;
         };
-        let mut range = block.byte_range;
+        let mut range = block.byte_range.clone();
         let bytes = self.content.as_bytes();
         while range.end < bytes.len() && matches!(bytes[range.end], b'\r' | b'\n') {
             range.end += 1;

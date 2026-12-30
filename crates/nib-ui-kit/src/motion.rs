@@ -49,6 +49,19 @@ pub fn transition_exit() -> Transition {
     Transition::new(Duration::from_millis(EXIT_MS)).easing(exit_ease())
 }
 
+/// One-shot entrance, with the final layout reserved from the first frame.
+pub fn rise_in(id: impl Into<ElementId>, element: Div, delay_ms: u64) -> impl IntoElement {
+    let duration = NORMAL_MS + delay_ms;
+    let animation = Animation::new(Duration::from_millis(duration));
+    element.with_animation(id, animation, move |el, progress| {
+        let elapsed = progress * duration as f32 - delay_ms as f32;
+        let t = enter_ease().sample((elapsed / NORMAL_MS as f32).clamp(0., 1.));
+        el.relative()
+            .top(px(7. * (1. - t)))
+            .opacity(0.25 + 0.75 * t)
+    })
+}
+
 pub fn presence_fade(
     id: impl Into<TransitionId>,
     present: bool,

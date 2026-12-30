@@ -3,6 +3,7 @@ mod local_save;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(not(test))]
@@ -14,7 +15,7 @@ use nib_app_core::{
     UnsupportedFileInfo, UpdateError, ViewMode, check_latest_release, create_dir_in,
     create_file_in, delete_entry_to_trash, download_and_verify, inspect_file,
     is_extractable_document_kind, launch_prepared_update, list_directory, load_file,
-    open_with_default_app, record_recent, rename_entry, reveal_in_explorer, search_folder,
+    open_with_default_app, record_recent, rename_entry, reveal_in_explorer,
     spawn_file_stream_with_limit, validate_entry_name,
 };
 use nib_markdown::{
@@ -97,6 +98,19 @@ pub enum SettingsTab {
     General,
 }
 
+struct FolderSearch {
+    query: SharedString,
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for FolderSearch {
+    fn drop(&mut self) {
+        // Dropping the UI task cancels the debounce. A running disk scan also needs a signal.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct WorkspaceView {
     pub focus_handle: FocusHandle,
     pub settings: NibSettings,
@@ -123,6 +137,7 @@ pub struct WorkspaceView {
     pub file_filter_input: Entity<InputState>,
     pub folder_search_input: Entity<InputState>,
     pub folder_search_hits: Vec<SearchHit>,
+    folder_search: Option<FolderSearch>,
     pub find_input: Entity<InputState>,
     pub replace_input: Entity<InputState>,
     pub tab_scroll: ScrollHandle,
@@ -177,15 +192,9 @@ impl WorkspaceView {
         ));
         subs.push((
             None,
-            cx.subscribe(&folder_search_input, |this, input, ev: &InputEvent, cx| {
+            cx.subscribe(&folder_search_input, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    let q = input.read(cx).value().to_string();
-                    this.folder_search_hits = this
-                        .session
-                        .workspace_folder
-                        .as_deref()
-                        .map(|root| search_folder(root, &q, 120))
-                        .unwrap_or_default();
+                    this.start_folder_search(matches!(ev, InputEvent::Change), cx);
                     cx.notify();
                 }
             }),
@@ -241,6 +250,7 @@ impl WorkspaceView {
             file_filter_input,
             folder_search_input,
             folder_search_hits: Vec::new(),
+            folder_search: None,
             find_input,
             replace_input,
             tab_scroll: ScrollHandle::default(),
@@ -316,7 +326,7 @@ impl WorkspaceView {
             }
         }
 
-        view.refresh_dir_cache_silent();
+        view.refresh_dir_cache_silent(cx);
 
         #[cfg(not(test))]
         if view.settings.auto_check_updates && !auto_check_disabled_by_env() {
@@ -372,7 +382,7 @@ impl WorkspaceView {
             {
                 crate::wrap_job::on_edit(tab, cx);
                 let target_rev = tab.revision;
-                cx.spawn(async move |weak, cx| {
+                tab.pending_sync = Some(cx.spawn(async move |weak, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(150))
                         .await;
@@ -387,15 +397,75 @@ impl WorkspaceView {
                             cx.notify();
                         }
                     });
-                })
-                .detach();
+                }));
                 cx.notify();
             }
         });
         self._subscriptions.push((Some(tab_id), sub));
     }
 
-    fn refresh_dir_cache_silent(&mut self) {
+    pub(crate) fn folder_search_pending(&self) -> bool {
+        self.folder_search.is_some()
+    }
+
+    fn start_folder_search(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        let query = self.folder_search_input.read(cx).value();
+        // A single-line Enter can emit Change again with the same text after PressEnter.
+        if debounce
+            && self
+                .folder_search
+                .as_ref()
+                .is_some_and(|job| job.query == query)
+        {
+            return;
+        }
+        self.folder_search = None;
+        self.folder_search_hits.clear();
+        if query.trim().is_empty() {
+            return;
+        }
+        let Some(root) = self.session.workspace_folder.clone() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        let needle = query.clone();
+        let task = cx.spawn(async move |weak, cx| {
+            if debounce {
+                cx.background_executor()
+                    .timer(Duration::from_millis(140))
+                    .await;
+            }
+            let scan_cancel = token.clone();
+            let hits = cx
+                .background_spawn(async move {
+                    nib_app_core::file_tree::search_folder_cancellable(
+                        &root,
+                        &needle,
+                        120,
+                        &scan_cancel,
+                    )
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if token.load(Ordering::Relaxed) {
+                    return;
+                }
+                this.folder_search = None;
+                this.folder_search_hits = hits;
+                cx.notify();
+            });
+        });
+        self.folder_search = Some(FolderSearch {
+            query,
+            cancel,
+            _task: task,
+        });
+    }
+
+    fn refresh_dir_cache_silent(&mut self, cx: &mut Context<Self>) {
+        self.tree_revision = self.tree_revision.wrapping_add(1);
+        self.start_folder_search(false, cx);
         self.cached_dirs.clear();
         let Some(root) = self.session.workspace_folder.clone() else {
             return;
@@ -409,8 +479,7 @@ impl WorkspaceView {
     }
 
     pub fn refresh_dir_cache(&mut self, cx: &mut Context<Self>) {
-        self.refresh_dir_cache_silent();
-        self.tree_revision = self.tree_revision.wrapping_add(1);
+        self.refresh_dir_cache_silent(cx);
         cx.notify();
     }
 
@@ -421,15 +490,16 @@ impl WorkspaceView {
                 .entry(dir.clone())
                 .or_insert_with(|| list_directory(&dir));
         }
+        self.tree_revision = self.tree_revision.wrapping_add(1);
         cx.notify();
     }
 
     fn invalidate_dir_for_path(&mut self, path: &Path) {
-        if let Some(parent) = path.parent() {
-            let parent_buf = parent.to_path_buf();
-            if self.cached_dirs.contains_key(&parent_buf) {
-                self.cached_dirs.insert(parent_buf, list_directory(parent));
-            }
+        if let Some(parent) = path.parent()
+            && let Some(entries) = self.cached_dirs.get_mut(parent)
+        {
+            *entries = list_directory(parent);
+            self.tree_revision = self.tree_revision.wrapping_add(1);
         }
     }
 
@@ -1249,7 +1319,7 @@ impl WorkspaceView {
                 && let Some(parent) = path.parent()
             {
                 self.session.workspace_folder = Some(parent.to_path_buf());
-                self.refresh_dir_cache_silent();
+                self.refresh_dir_cache_silent(cx);
             }
             self.persist_session();
             self.spawn_stream_load(id, path, progress, window, cx);
@@ -1297,7 +1367,7 @@ impl WorkspaceView {
             && let Some(parent) = path.parent()
         {
             self.session.workspace_folder = Some(parent.to_path_buf());
-            self.refresh_dir_cache_silent();
+            self.refresh_dir_cache_silent(cx);
         }
         self.persist_session();
         cx.notify();
@@ -1323,14 +1393,14 @@ impl WorkspaceView {
             // event (e.g. mmap indexing or large WPS/Office text extraction).
             let tick_progress = progress.clone();
             let weak_tick = weak.clone();
-            let first_arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let first_arrived = Arc::new(AtomicBool::new(false));
             let first_arrived_tick = first_arrived.clone();
             let ticker = cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(33))
                         .await;
-                    if first_arrived_tick.load(std::sync::atomic::Ordering::Relaxed)
+                    if first_arrived_tick.load(Ordering::Relaxed)
                         || tick_progress.is_cancelled()
                         || tick_progress.phase() == LoadPhase::Done
                     {
@@ -1360,7 +1430,7 @@ impl WorkspaceView {
                         (rx, batch)
                     })
                     .await;
-                first_arrived.store(true, std::sync::atomic::Ordering::Relaxed);
+                first_arrived.store(true, Ordering::Relaxed);
                 rx = rx_back;
                 let batch = if batch.is_empty() {
                     vec![StreamEvent::Error(
@@ -1884,7 +1954,7 @@ impl WorkspaceView {
             let _ = weak.update(cx, |this, cx| {
                 this.session.workspace_folder = Some(dir);
                 this.expanded_dirs.clear();
-                this.refresh_dir_cache_silent();
+                this.refresh_dir_cache_silent(cx);
                 this.left_panel = Some(LeftPanel::Files);
                 this.settings.sidebar_open = true;
                 this.persist_session();
@@ -1998,7 +2068,10 @@ impl WorkspaceView {
             ViewMode::Live => {
                 if let Some(blk_idx) = block_index_for_offset(&tab.blocks, byte_offset) {
                     tab.activate_block(blk_idx, window, cx);
-                    tab.live_scroll.scroll_to_top_of_item(blk_idx);
+                    tab.live_scroll.scroll_to(ListOffset {
+                        item_ix: tab.active_block.unwrap_or(blk_idx),
+                        offset_in_item: px(0.),
+                    });
                 }
             }
             ViewMode::Read => {
@@ -2984,11 +3057,8 @@ impl Render for WorkspaceView {
         let p = Palette::current(cx);
         let lang = self.locale();
 
-        let drawer_target = if !self.focus_mode && self.left_panel.is_some() {
-            self.settings.sidebar_width
-        } else {
-            0.
-        };
+        let open_panel = self.left_panel.filter(|_| !self.focus_mode);
+        let drawer_target = open_panel.map_or(0., |_| self.settings.sidebar_width);
         let drawer_w: Pixels = motion::slide_px(
             "nib-drawer-w",
             drawer_target,
@@ -2997,8 +3067,15 @@ impl Render for WorkspaceView {
             window,
             cx,
         );
+        // Keep the outgoing panel mounted until the spring settles, including on a quick reversal.
+        let last_panel = window.use_keyed_state("nib-drawer-panel", cx, |_, _| LeftPanel::Files);
+        if let Some(panel) = open_panel
+            && *last_panel.read(cx) != panel
+        {
+            last_panel.update(cx, |last, _| *last = panel);
+        }
         let drawer_px = f32::from(drawer_w);
-        let show_drawer = drawer_px > 4.0 && self.left_panel.is_some() && !self.focus_mode;
+        let drawer_progress = (drawer_px / self.settings.sidebar_width).clamp(0., 1.);
 
         let main_stage: AnyElement = if let Some(idx) = self.active_tab {
             render_editor_stage(self, idx, p, lang, window, cx).into_any_element()
@@ -3113,10 +3190,11 @@ impl Render for WorkspaceView {
             .when(!self.focus_mode, |d| {
                 d.child(render_activity_bar(self, p, lang, window, cx))
             })
-            .when(show_drawer, |d| {
-                let panel = self.left_panel.unwrap_or(LeftPanel::Files);
+            .when(drawer_px > 0., |d| {
+                let panel = *last_panel.read(cx);
                 d.child(
                     div()
+                        .relative()
                         .flex()
                         .flex_none()
                         .w(drawer_w)
@@ -3125,11 +3203,17 @@ impl Render for WorkspaceView {
                         .when(p.glass, |w| w.py(px(6.)).pl(px(6.)).pr(px(2.)))
                         .child(
                             div()
+                                .relative()
+                                .left(px(-18. * (1. - drawer_progress)))
+                                .opacity(drawer_progress)
                                 .w(px(self.settings.sidebar_width))
                                 .h_full()
                                 .flex_none()
                                 .child(render_sidebar(self, panel, p, lang, window, cx)),
-                        ),
+                        )
+                        .when(open_panel.is_none(), |d| {
+                            d.child(div().absolute().inset_0().occlude())
+                        }),
                 )
                 .child(
                     div()
@@ -3138,14 +3222,18 @@ impl Render for WorkspaceView {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .w(px(5.))
+                        .w(px(5. * drawer_progress))
                         .h_full()
                         .cursor(CursorStyle::ResizeLeftRight)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                                this.resize_drag_start =
-                                    Some((f32::from(ev.position.x), this.settings.sidebar_width));
+                            cx.listener(move |this, ev: &MouseDownEvent, _, _| {
+                                if open_panel.is_some() {
+                                    this.resize_drag_start = Some((
+                                        f32::from(ev.position.x),
+                                        this.settings.sidebar_width,
+                                    ));
+                                }
                             }),
                         )
                         .child(div().w(px(1.)).h_full().bg(transparent_black())),
@@ -3204,7 +3292,7 @@ impl Render for WorkspaceView {
                     .flex_col()
                     .size_full()
                     .when(!self.focus_mode, |d| {
-                        d.child(render_title_bar(self, p, lang, cx))
+                        d.child(render_title_bar(self, p, lang, window, cx))
                     })
                     .child(center_row)
                     .when(!self.focus_mode, |d| {

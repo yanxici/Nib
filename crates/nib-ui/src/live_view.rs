@@ -107,8 +107,8 @@ pub fn render_editor_stage(
     };
     let fade_key = tab
         .id
-        .wrapping_mul(16)
-        .wrapping_add(mode_key * 4 + state_key);
+        .wrapping_mul(32)
+        .wrapping_add(mode_key * 8 + state_key);
     let (stage_opacity, stage_dy) =
         motion::fade_in_on_key("nib-stage-fade", fade_key, 3.0, window, cx);
     let find_presence = motion::reveal_presence(
@@ -162,7 +162,7 @@ pub fn render_editor_stage(
                 .flex_1()
                 .min_h_0()
                 .top(stage_dy)
-                .opacity(stage_opacity)
+                .opacity(0.45 + 0.55 * stage_opacity)
                 .child(body),
         )
 }
@@ -379,12 +379,10 @@ fn render_markdown_toolbar(
     lang: Locale,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
-    let hint = if let Some(idx) = tab.active_block
-        && let Some(blk) = tab.blocks.get(idx)
-    {
+    let hint = if let Some(idx) = tab.active_block {
         fill(
             t(lang, Key::LiveEditingBlock),
-            &[("line", &blk.start_line.to_string())],
+            &[("line", &tab.live_block_line(idx).to_string())],
         )
     } else {
         t(lang, Key::LiveHintClickEdit).to_owned()
@@ -700,23 +698,15 @@ fn render_live_markdown(
     let base_dir = tab.base_dir();
     let entity_handle = cx.entity().downgrade();
 
-    let mut scroll_container = div()
-        .id(("nib-live-scroll", tab.id))
-        .track_scroll(&tab.live_scroll)
-        .flex()
-        .flex_col()
-        .items_center()
-        .flex_1()
-        .w_full()
-        .min_h_0()
-        .overflow_y_scroll();
-
-    for block in &tab.blocks {
-        let block_idx = block.index;
+    let render_row = cx.processor(move |view, block_idx: usize, _, cx| {
+        let tab = &view.tabs[tab_idx];
+        let row = div().flex().flex_col().w_full().items_center();
+        let block = tab.blocks.get(block_idx);
         let is_active = tab.active_block == Some(block_idx);
 
         let block_el: AnyElement = if is_active && let Some(ta) = tab.block_editor.clone() {
-            let (font_size, is_mono, is_bold) = match &block.kind {
+            let kind = block.map_or(&BlockKind::Paragraph, |block| &block.kind);
+            let (font_size, is_mono, is_bold) = match kind {
                 BlockKind::Heading(1) => (base_fs * 1.45, false, true),
                 BlockKind::Heading(2) => (base_fs * 1.25, false, true),
                 BlockKind::Heading(_) => (base_fs * 1.10, false, true),
@@ -726,7 +716,7 @@ fn render_live_markdown(
                 _ => (base_fs, false, false),
             };
 
-            surface_card(p, RADIUS_LG)
+            let editor = surface_card(p, RADIUS_LG)
                 .flex()
                 .flex_col()
                 .w_full()
@@ -744,17 +734,13 @@ fn render_live_markdown(
                                 .flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(badge_pill(
-                                    p,
-                                    BadgeTone::Accent,
-                                    block_kind_tag(&block.kind),
-                                ))
+                                .child(badge_pill(p, BadgeTone::Accent, block_kind_tag(kind)))
                                 .child(
                                     div()
                                         .font_family(FONT_MONO)
                                         .text_size(px(TEXT_3XS))
                                         .text_color(p.muted)
-                                        .child(format!("L{}", block.start_line)),
+                                        .child(format!("L{}", tab.live_block_line(block_idx))),
                                 ),
                         )
                         .child(
@@ -831,9 +817,11 @@ fn render_live_markdown(
                         .when(is_mono, |d| d.font_family(FONT_MONO))
                         .when(is_bold, |d| d.font_weight(WEIGHT_SEMIBOLD))
                         .child(Textarea::new(&ta).appearance(false).w_full()),
-                )
-                .into_any_element()
-        } else if matches!(block.kind, BlockKind::Frontmatter) {
+                );
+            motion::rise_in(("nib-live-edit", block_idx), editor, 0).into_any_element()
+        } else if let Some(block) = block
+            && matches!(block.kind, BlockKind::Frontmatter)
+        {
             let meta_lines: Vec<String> = block
                 .raw
                 .lines()
@@ -897,7 +885,7 @@ fn render_live_markdown(
             }
 
             card.into_any_element()
-        } else {
+        } else if let Some(block) = block {
             let block_start = block.byte_range.start;
             let weak = entity_handle.clone();
             let dir_for_img = base_dir.clone();
@@ -957,11 +945,13 @@ fn render_live_markdown(
                 }))
                 .child(tv)
                 .into_any_element()
+        } else {
+            return row
+                .child(render_add_block(max_w, p, lang, cx))
+                .into_any_element();
         };
 
-        // Direct child index `block_idx` inside `nib-live-scroll` so
-        // `live_scroll.scroll_to_top_of_item(blk_idx)` targets the exact block.
-        scroll_container = scroll_container.child(
+        row.child(
             div()
                 .w_full()
                 .max_w(px(max_w))
@@ -969,44 +959,55 @@ fn render_live_markdown(
                 .when(block_idx == 0, |d| d.pt(px(26.)))
                 .pb(px(10.))
                 .child(block_el),
-        );
-    }
+        )
+        .into_any_element()
+    });
 
-    scroll_container.child(
-        div()
-            .w_full()
-            .max_w(px(max_w))
-            .px(px(36.))
-            .pt(px(12.))
-            .pb(px(64.))
-            .child(
-                div()
-                    .id("nib-live-add-block")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w_full()
-                    .h(px(34.))
-                    .rounded(px(RADIUS_MD))
-                    .border_1()
-                    .border_color(alpha(p.border, 0.55))
-                    .cursor_pointer()
-                    .text_size(px(TEXT_XS))
-                    .text_color(p.muted)
-                    .hover(move |s| {
-                        s.border_color(alpha(p.accent, 0.5))
-                            .bg(alpha(p.hover, 0.5))
-                            .text_color(p.accent)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some(tab) = this.active_tab_mut() {
-                            tab.append_new_block("", window, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child(t(lang, Key::LiveAddBlock)),
-            ),
-    )
+    div()
+        .id(("nib-live-scroll", tab.id))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .overflow_hidden()
+        .child(list(tab.live_scroll.clone(), render_row).size_full())
+}
+
+fn render_add_block(max_w: f32, p: Palette, lang: Locale, cx: &Context<WorkspaceView>) -> Div {
+    div()
+        .w_full()
+        .max_w(px(max_w))
+        .px(px(36.))
+        .pt(px(12.))
+        .pb(px(64.))
+        .child(
+            div()
+                .id("nib-live-add-block")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_full()
+                .h(px(34.))
+                .rounded(px(RADIUS_MD))
+                .border_1()
+                .border_color(alpha(p.border, 0.55))
+                .cursor_pointer()
+                .text_size(px(TEXT_XS))
+                .text_color(p.muted)
+                .hover(move |s| {
+                    s.border_color(alpha(p.accent, 0.5))
+                        .bg(alpha(p.hover, 0.5))
+                        .text_color(p.accent)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(tab) = this.active_tab_mut() {
+                        tab.append_new_block("", window, cx);
+                    }
+                    cx.notify();
+                }))
+                .child(t(lang, Key::LiveAddBlock)),
+        )
 }
 
 fn render_read_markdown(

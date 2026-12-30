@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::i18n::Key;
 
@@ -373,19 +375,11 @@ fn resolve_all(overrides: &Overrides) -> Vec<(ActionId, Chord, String)> {
 }
 
 pub fn effective(overrides: &Overrides, id: ActionId) -> String {
-    resolve_all(overrides)
-        .into_iter()
-        .find(|(slot_id, _, _)| *slot_id == id)
-        .expect("missing shortcut definition")
-        .2
+    Bindings::resolve(overrides).entry(id).2.clone()
 }
 
 pub fn effective_chord(overrides: &Overrides, id: ActionId) -> Chord {
-    resolve_all(overrides)
-        .into_iter()
-        .find(|(slot_id, _, _)| *slot_id == id)
-        .expect("missing shortcut definition")
-        .1
+    Bindings::resolve(overrides).entry(id).1.clone()
 }
 
 pub fn validate(overrides: &Overrides) -> Result<(), ShortcutError> {
@@ -414,22 +408,39 @@ pub fn validate(overrides: &Overrides) -> Result<(), ShortcutError> {
     Ok(())
 }
 
-pub struct Bindings(Vec<(ActionId, Chord)>);
+#[derive(Clone)]
+pub struct Bindings(Arc<[(ActionId, Chord, String)]>);
 
 impl Bindings {
     pub fn resolve(overrides: &Overrides) -> Self {
-        Self(
-            resolve_all(overrides)
-                .into_iter()
-                .map(|(id, chord, _)| (id, chord))
-                .collect(),
-        )
+        // Tooltips and key dispatch share the same table. Keep only the last configuration
+        // per UI thread and compare by value so in-place edits are immediately visible.
+        thread_local! {
+            static LAST: RefCell<Option<(Overrides, Bindings)>> = const { RefCell::new(None) };
+        }
+        LAST.with_borrow_mut(|cache| {
+            if let Some((previous, bindings)) = cache
+                && previous == overrides
+            {
+                return bindings.clone();
+            }
+            let bindings = Self(resolve_all(overrides).into());
+            *cache = Some((overrides.clone(), bindings.clone()));
+            bindings
+        })
+    }
+
+    fn entry(&self, id: ActionId) -> &(ActionId, Chord, String) {
+        self.0
+            .iter()
+            .find(|(slot_id, _, _)| *slot_id == id)
+            .expect("missing shortcut definition")
     }
 
     pub fn lookup(&self, chord: &Chord) -> Option<ActionId> {
         self.0
             .iter()
-            .find_map(|(id, bound)| (bound == chord).then_some(*id))
+            .find_map(|(id, bound, _)| (bound == chord).then_some(*id))
     }
 }
 
