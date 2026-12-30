@@ -1615,3 +1615,174 @@ fn track_b_extracted_text_notepad_saves_as_txt_and_pdf_stays_unsupported(cx: &mu
         "WPS 标题\n正文内容\n新增一行"
     );
 }
+
+#[gpui::test]
+fn updater_check_download_and_confirm_flow_with_locale_switch(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let release = nib_app_core::ReleaseInfo {
+        tag: "v0.2.4".into(),
+        version: "0.2.4".into(),
+        html_url: "https://github.com/yanxici/Nib/releases/tag/v0.2.4".into(),
+        assets: Vec::new(),
+        synthesized_from_redirect: true,
+    };
+    let prepared = nib_app_core::PreparedUpdate {
+        version: "0.2.4".into(),
+        asset_path: PathBuf::from(r"C:\Temp\Nib-Setup-0.2.4.exe"),
+        portable: false,
+        sha256_verified: true,
+    };
+
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            assert_eq!(this.update_state, crate::updater_ui::UpdateState::Idle);
+            assert!(!this.update_confirm_open);
+
+            // Simulate silent check finding an update.
+            this.apply_check_outcome(
+                Ok(nib_app_core::CheckOutcome::Available(release.clone())),
+                true,
+                cx,
+            );
+            assert_eq!(
+                this.update_state,
+                crate::updater_ui::UpdateState::Available(release.clone())
+            );
+            assert!(this.toast.is_none(), "silent check must not pop a toast");
+
+            // Simulate download progress; busy state ignores re-check triggers.
+            this.update_state = crate::updater_ui::UpdateState::Downloading {
+                release: release.clone(),
+                percent: 10,
+            };
+            this.start_update_check(false, cx);
+            assert!(matches!(
+                this.update_state,
+                crate::updater_ui::UpdateState::Downloading { percent: 10, .. }
+            ));
+
+            this.apply_download_progress(64, cx);
+            assert!(matches!(
+                this.update_state,
+                crate::updater_ui::UpdateState::Downloading { percent: 64, .. }
+            ));
+
+            // Download completes -> opens in-app install confirmation modal.
+            this.apply_download_result(Ok(prepared.clone()), cx);
+            assert_eq!(
+                this.update_state,
+                crate::updater_ui::UpdateState::ReadyToInstall(prepared.clone())
+            );
+            assert!(this.update_confirm_open);
+
+            // Locale switch updates localized presentation dynamically.
+            this.settings.locale = "en-US".into();
+            this.apply_and_save_settings(window, cx);
+            let en =
+                crate::updater_ui::update_settings_presentation(this.locale(), &this.update_state);
+            assert!(en.status.contains("0.2.4") && en.status.contains("ready"));
+
+            this.settings.locale = "zh-CN".into();
+            this.apply_and_save_settings(window, cx);
+            let zh =
+                crate::updater_ui::update_settings_presentation(this.locale(), &this.update_state);
+            assert!(zh.status.contains("0.2.4") && zh.status.contains("就绪"));
+
+            this.dismiss_update_confirm(cx);
+            assert!(!this.update_confirm_open);
+        });
+    });
+    draw(vcx);
+}
+
+#[gpui::test]
+fn updater_install_prompts_unsaved_tabs_and_clears_pending_on_cancel(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let prepared = nib_app_core::PreparedUpdate {
+        version: "0.2.4".into(),
+        asset_path: PathBuf::from(r"C:\Temp\Nib-Setup-0.2.4.exe"),
+        portable: false,
+        sha256_verified: true,
+    };
+
+    let dirty_id = vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            let id = this.tabs[0].id;
+            this.tabs[0].set_content("# Unsaved draft".into(), true, window, cx);
+            this.apply_download_result(Ok(prepared.clone()), cx);
+            assert!(this.update_confirm_open);
+
+            // Confirming install with a dirty tab must prompt unsaved changes first.
+            this.confirm_install_update(window, cx);
+            assert!(!this.update_confirm_open);
+            assert!(this.pending_close_window);
+            assert_eq!(this.pending_close_tab_id, Some(id));
+            assert_eq!(this.pending_install_update.as_ref(), Some(&prepared));
+            id
+        })
+    });
+    draw(vcx);
+
+    // Cancelling the unsaved prompt must also clear pending_install_update so
+    // a later normal close does not launch an installer.
+    vcx.update(|_, cx| {
+        ws.update(cx, |this, cx| {
+            assert_eq!(this.pending_close_tab_id, Some(dirty_id));
+            this.cancel_pending_close(cx);
+            assert!(!this.pending_close_window);
+            assert_eq!(this.pending_close_tab_id, None);
+            assert_eq!(this.pending_install_update, None);
+        });
+    });
+}
+
+#[gpui::test]
+fn updater_settings_toggle_and_render_smoke(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let release = nib_app_core::ReleaseInfo {
+        tag: "v0.2.4".into(),
+        version: "0.2.4".into(),
+        html_url: "https://github.com/yanxici/Nib/releases/tag/v0.2.4".into(),
+        assets: Vec::new(),
+        synthesized_from_redirect: true,
+    };
+
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.settings_open = true;
+            this.settings_tab = crate::workspace::SettingsTab::General;
+            assert!(this.settings.auto_check_updates);
+            this.toggle_auto_check_updates(false, window, cx);
+            assert!(!this.settings.auto_check_updates);
+            this.toggle_auto_check_updates(true, window, cx);
+            assert!(this.settings.auto_check_updates);
+        });
+    });
+    draw(vcx);
+
+    for state in [
+        crate::updater_ui::UpdateState::Available(release.clone()),
+        crate::updater_ui::UpdateState::Downloading {
+            release,
+            percent: 55,
+        },
+        crate::updater_ui::UpdateState::ReadyToInstall(nib_app_core::PreparedUpdate {
+            version: "0.2.4".into(),
+            asset_path: PathBuf::from(r"C:\Temp\Nib-0.2.4-portable.zip"),
+            portable: true,
+            sha256_verified: false,
+        }),
+        crate::updater_ui::UpdateState::Error(nib_app_core::UpdateError::RateLimited),
+    ] {
+        vcx.update(|_, cx| {
+            ws.update(cx, |this, cx| {
+                this.update_confirm_open =
+                    matches!(state, crate::updater_ui::UpdateState::ReadyToInstall(_));
+                this.update_state = state;
+                cx.notify();
+            });
+        });
+        draw(vcx);
+    }
+}

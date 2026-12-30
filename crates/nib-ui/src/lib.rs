@@ -10,6 +10,7 @@ mod shortcuts_state;
 mod sidebar;
 mod status_bar;
 mod title_bar;
+mod updater_ui;
 mod welcome;
 mod workspace;
 

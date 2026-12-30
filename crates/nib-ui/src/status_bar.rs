@@ -9,10 +9,54 @@ use nib_ui_kit::{
     ui_kit::*,
 };
 
-use crate::{doc_tab::TabSpecialState, workspace::WorkspaceView};
+use crate::{
+    doc_tab::TabSpecialState,
+    updater_ui::{UpdateState, update_badge_text},
+    workspace::WorkspaceView,
+};
 
-pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div {
+pub fn render_status_bar(
+    view: &WorkspaceView,
+    p: Palette,
+    lang: Locale,
+    cx: &mut Context<WorkspaceView>,
+) -> Div {
     let tab = view.active_tab();
+    let update_pill = update_badge_text(lang, &view.update_state).map(|label| {
+        let downloading = matches!(view.update_state, UpdateState::Downloading { .. });
+        let ico = if downloading {
+            Ico::LoaderCircle
+        } else {
+            Ico::Download
+        };
+        div()
+            .id("nib-status-update-pill")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .px(px(7.))
+            .py(px(1.))
+            .rounded(px(RADIUS_SM))
+            .bg(alpha(p.accent, if p.dark { 0.18 } else { 0.12 }))
+            .border_1()
+            .border_color(alpha(p.accent, 0.35))
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_3XS))
+            .line_height(px(LINE_2XS))
+            .font_weight(WEIGHT_UI_LABEL)
+            .text_color(p.accent)
+            .whitespace_nowrap()
+            .when(!downloading, |d| {
+                d.cursor_pointer()
+                    .hover(move |st| st.bg(alpha(p.accent, if p.dark { 0.28 } else { 0.18 })))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.trigger_update_action(window, cx);
+                    }))
+            })
+            .child(glyph(ico, ICON_2XS, p.accent))
+            .child(label)
+    });
 
     let left = if let Some(tab) = tab {
         let (dot_color, status_label) = if tab.is_loading() || tab.is_streaming() {
@@ -205,15 +249,20 @@ pub fn render_status_bar(view: &WorkspaceView, p: Palette, lang: Locale) -> Div 
             .when_some(special_badge, |d, (label, accent)| {
                 d.child(badge(label, accent))
             })
+            .when_some(update_pill, |d, pill| d.child(pill))
     } else {
         div()
+            .flex()
             .flex_none()
+            .items_center()
+            .gap(px(8.))
             .font_family(FONT_MONO)
             .text_size(px(TEXT_3XS))
             .line_height(px(LINE_2XS))
             .text_color(p.faint)
             .whitespace_nowrap()
             .child(concat!("Nib v", env!("CARGO_PKG_VERSION"), " · GPUI"))
+            .when_some(update_pill, |d, pill| d.child(pill))
     };
 
     div()

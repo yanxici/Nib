@@ -1,4 +1,4 @@
-use nib_app_core::{MotionMode, TextRendering, ViewMode};
+use nib_app_core::{CURRENT_VERSION, MotionMode, PreparedUpdate, TextRendering, ViewMode};
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph, icon_button},
@@ -12,7 +12,10 @@ use nib_ui_kit::{
     ui_kit::*,
 };
 
-use crate::workspace::{SettingsTab, WorkspaceView};
+use crate::{
+    updater_ui::update_settings_presentation,
+    workspace::{SettingsTab, WorkspaceView},
+};
 
 fn settings_scrollbar(scroll: &ScrollHandle, p: Palette) -> Scrollbar {
     let thumb_idle = alpha(p.muted, if p.dark { 0.42 } else { 0.36 });
@@ -712,31 +715,142 @@ pub fn render_settings_modal(
             )
     };
 
-    let general_page = card_with_rows(
-        p,
-        vec![setting_row(
+    let general_page = {
+        let lang_card = card_with_rows(
             p,
-            t(lang, Key::SettingsLanguage),
-            None,
+            vec![setting_row(
+                p,
+                t(lang, Key::SettingsLanguage),
+                None,
+                seg_track(p)
+                    .child(
+                        seg_item("st-lang-zh", p, lang == Locale::ZhCn, "简体中文").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.locale = "zh-CN".into();
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        seg_item("st-lang-en", p, lang == Locale::EnUs, "English").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.locale = "en-US".into();
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                        ),
+                    ),
+            )],
+        );
+
+        let upd = update_settings_presentation(lang, &view.update_state);
+        let status_color = if upd.is_error {
+            p.danger
+        } else if upd.action_primary {
+            p.accent
+        } else {
+            p.muted
+        };
+        let action_btn = {
+            let btn = Button::new("st-update-action")
+                .small()
+                .disabled(upd.busy)
+                .label(upd.action_label)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.trigger_update_action(window, cx);
+                }));
+            if upd.action_primary {
+                btn.primary()
+            } else {
+                btn.ghost()
+            }
+        };
+
+        let update_status_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_XS))
+                                    .line_height(px(LINE_XS))
+                                    .font_weight(WEIGHT_UI_LABEL)
+                                    .text_color(p.text)
+                                    .child(t(lang, Key::SettingsUpdateSection)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(TEXT_2XS))
+                                    .line_height(px(LINE_2XS))
+                                    .text_color(p.muted)
+                                    .child(format!(
+                                        "{} v{CURRENT_VERSION}",
+                                        t(lang, Key::SettingsUpdateCurrentVersion)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_2XS))
+                            .line_height(px(LINE_2XS))
+                            .text_color(status_color)
+                            .child(upd.status),
+                    ),
+            )
+            .child(div().flex_none().child(action_btn));
+
+        let auto_check_row = setting_row(
+            p,
+            t(lang, Key::SettingsUpdateAutoCheck),
+            Some(t(lang, Key::SettingsUpdateAutoCheckDesc)),
             seg_track(p)
                 .child(
-                    seg_item("st-lang-zh", p, lang == Locale::ZhCn, "简体中文").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.settings.locale = "zh-CN".into();
-                            this.apply_and_save_settings(window, cx);
-                        }),
-                    ),
+                    seg_item(
+                        "st-auto-update-off",
+                        p,
+                        !s.auto_check_updates,
+                        t(lang, Key::SettingsOff),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_auto_check_updates(false, window, cx);
+                    })),
                 )
                 .child(
-                    seg_item("st-lang-en", p, lang == Locale::EnUs, "English").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.settings.locale = "en-US".into();
-                            this.apply_and_save_settings(window, cx);
-                        }),
-                    ),
+                    seg_item(
+                        "st-auto-update-on",
+                        p,
+                        s.auto_check_updates,
+                        t(lang, Key::SettingsOn),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_auto_check_updates(true, window, cx);
+                    })),
                 ),
-        )],
-    );
+        );
+
+        let update_card = card_with_rows(p, vec![update_status_row, auto_check_row]);
+
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(14.))
+            .child(lang_card)
+            .child(update_card)
+    };
 
     let (tab_label, tab_desc, page) = match tab {
         SettingsTab::Appearance => (
@@ -945,6 +1059,177 @@ pub fn render_settings_modal(
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings_open = false;
                                     cx.notify();
+                                })),
+                        ),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_update_confirm_dialog(
+    prepared: &PreparedUpdate,
+    p: Palette,
+    lang: Locale,
+    progress: f32,
+    interactive: bool,
+    _window: &mut Window,
+    cx: &mut Context<WorkspaceView>,
+) -> Stateful<Div> {
+    let ready_line = fill(
+        t(lang, Key::UpdateDialogReady),
+        &[("version", &prepared.version)],
+    );
+    let verify_key = if prepared.sha256_verified {
+        Key::UpdateDialogShaVerified
+    } else {
+        Key::UpdateDialogShaUnverified
+    };
+    let mode_key = if prepared.portable {
+        Key::UpdateDialogModePortable
+    } else {
+        Key::UpdateDialogModeInstaller
+    };
+    let opacity = progress;
+    let lift = px((1.0 - progress) * 8.0);
+
+    div()
+        .id("nib-update-confirm-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(p.overlay)
+        .opacity(opacity)
+        .when(interactive, |d| {
+            d.occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.dismiss_update_confirm(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+        })
+        .child(
+            surface_card(p, RADIUS_XL)
+                .flex()
+                .flex_col()
+                .w(px(430.))
+                .p(px(18.))
+                .gap(px(14.))
+                .relative()
+                .top(lift)
+                .shadow(p.shadow_elevated())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(glyph(Ico::Download, ICON_MD, p.accent))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .line_height(px(LINE_SM))
+                                .font_weight(WEIGHT_SEMIBOLD)
+                                .text_color(p.text)
+                                .child(t(lang, Key::UpdateDialogTitle)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_XS))
+                                .line_height(px(LINE_XS + 2.))
+                                .font_weight(WEIGHT_UI_LABEL)
+                                .text_color(p.text)
+                                .child(ready_line),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .px(px(9.))
+                                .py(px(6.))
+                                .rounded(px(RADIUS_MD))
+                                .bg(alpha(
+                                    if prepared.sha256_verified {
+                                        p.success
+                                    } else {
+                                        p.warning
+                                    },
+                                    if p.dark { 0.14 } else { 0.10 },
+                                ))
+                                .child(glyph(
+                                    if prepared.sha256_verified {
+                                        Ico::CircleCheck
+                                    } else {
+                                        Ico::TriangleAlert
+                                    },
+                                    ICON_SM,
+                                    if prepared.sha256_verified {
+                                        p.success
+                                    } else {
+                                        p.warning
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(px(TEXT_2XS))
+                                        .line_height(px(LINE_2XS + 2.))
+                                        .text_color(p.body)
+                                        .child(t(lang, verify_key)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_XS))
+                                .line_height(px(LINE_XS + 2.))
+                                .text_color(p.body)
+                                .child(t(lang, mode_key)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_XS))
+                                .line_height(px(LINE_XS + 2.))
+                                .text_color(p.muted)
+                                .child(t(lang, Key::UpdateDialogPrompt)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("update-confirm-later")
+                                .ghost()
+                                .small()
+                                .disabled(!interactive)
+                                .label(t(lang, Key::UpdateDialogLater))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_update_confirm(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("update-confirm-install")
+                                .primary()
+                                .small()
+                                .disabled(!interactive)
+                                .label(t(lang, Key::UpdateDialogConfirm))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_install_update(window, cx);
                                 })),
                         ),
                 ),

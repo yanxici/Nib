@@ -3,13 +3,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(not(test))]
+use nib_app_core::auto_check_disabled_by_env;
 use nib_app_core::{
-    ASYNC_LOAD_THRESHOLD_BYTES, DISABLE_SYNTAX_HIGHLIGHT_BYTES, FileEntry, HexInspector,
-    LargeMmapFile, LoadPhase, LoadProgress, LoadedFile, NameError, NibSettings, SearchHit,
-    SessionState, StreamEvent, UnsupportedFileInfo, ViewMode, create_dir_in, create_file_in,
-    delete_entry_to_trash, inspect_file, is_extractable_document_kind, list_directory, load_file,
-    load_file_with_progress, open_with_default_app, record_recent, rename_entry,
-    reveal_in_explorer, save_file_atomic, search_folder, spawn_file_stream, validate_entry_name,
+    ASYNC_LOAD_THRESHOLD_BYTES, CheckOutcome, DISABLE_SYNTAX_HIGHLIGHT_BYTES, FileEntry,
+    HexInspector, LargeMmapFile, LoadPhase, LoadProgress, LoadedFile, NameError, NibSettings,
+    PreparedUpdate, ReleaseInfo, SearchHit, SessionState, StreamEvent, UnsupportedFileInfo,
+    UpdateError, ViewMode, check_latest_release, create_dir_in, create_file_in,
+    delete_entry_to_trash, download_and_verify, inspect_file, is_extractable_document_kind,
+    launch_prepared_update, list_directory, load_file, load_file_with_progress,
+    open_with_default_app, record_recent, rename_entry, reveal_in_explorer, save_file_atomic,
+    search_folder, spawn_file_stream, validate_entry_name,
 };
 use nib_markdown::{
     block_index_for_offset, compute_stats, export_standalone_html, toggle_heading_line,
@@ -33,12 +37,15 @@ use crate::{
     },
     doc_tab::{DocTab, TabSpecialState, TabStreamState},
     live_view::render_editor_stage,
-    overlays::{render_settings_modal, render_toast, render_unsaved_dialog},
+    overlays::{
+        render_settings_modal, render_toast, render_unsaved_dialog, render_update_confirm_dialog,
+    },
     sample::sample_markdown,
     shortcuts_state::{SettingsUiState, commit_override, shortcut_error_text},
     sidebar::render_sidebar,
     status_bar::render_status_bar,
     title_bar::render_title_bar,
+    updater_ui::{UpdateState, update_error_text},
     welcome::render_welcome,
 };
 
@@ -92,6 +99,9 @@ pub struct WorkspaceView {
     pub resize_drag_start: Option<(f32, f32)>,
     pub context_menu: Option<ContextMenuState>,
     pub file_dialog: Option<FileDialogState>,
+    pub update_state: UpdateState,
+    pub update_confirm_open: bool,
+    pub pending_install_update: Option<PreparedUpdate>,
     _subscriptions: Vec<(Option<u64>, Subscription)>,
 }
 
@@ -207,6 +217,9 @@ impl WorkspaceView {
             resize_drag_start: None,
             context_menu: None,
             file_dialog: None,
+            update_state: UpdateState::Idle,
+            update_confirm_open: false,
+            pending_install_update: None,
             _subscriptions: subs,
         };
 
@@ -274,6 +287,22 @@ impl WorkspaceView {
         }
 
         view.refresh_dir_cache_silent();
+
+        #[cfg(not(test))]
+        if view.settings.auto_check_updates && !auto_check_disabled_by_env() {
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.settings.auto_check_updates
+                        && matches!(this.update_state, UpdateState::Idle)
+                    {
+                        this.start_update_check(true, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+
         view
     }
 
@@ -495,7 +524,7 @@ impl WorkspaceView {
         if let Some(dirty_id) = first_dirty
             && let Some(idx) = self.tabs.iter().position(|t| t.id == dirty_id)
         {
-            self.pending_close_window = false;
+            self.abort_pending_window_close();
             self.pending_close_tab_id = Some(dirty_id);
             self.active_tab = Some(idx);
             cx.notify();
@@ -1670,8 +1699,9 @@ impl WorkspaceView {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.commit_active_block(window, cx);
             if tab.dirty {
-                self.pending_close_window = false;
-                self.pending_close_tab_id = Some(tab.id);
+                let tab_id = tab.id;
+                self.abort_pending_window_close();
+                self.pending_close_tab_id = Some(tab_id);
                 cx.notify();
                 return;
             }
@@ -1742,6 +1772,11 @@ impl WorkspaceView {
         }
     }
 
+    fn abort_pending_window_close(&mut self) {
+        self.pending_close_window = false;
+        self.pending_install_update = None;
+    }
+
     fn continue_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.pending_close_window {
             return;
@@ -1759,14 +1794,18 @@ impl WorkspaceView {
         } else {
             self.pending_close_window = false;
             self.pending_close_tab_id = None;
-            self.closing_confirmed = true;
-            window.remove_window();
+            if let Some(prepared) = self.pending_install_update.take() {
+                self.launch_update_and_close(prepared, window, cx);
+            } else {
+                self.closing_confirmed = true;
+                window.remove_window();
+            }
         }
     }
 
     pub fn cancel_pending_close(&mut self, cx: &mut Context<Self>) {
         self.pending_close_tab_id = None;
-        self.pending_close_window = false;
+        self.abort_pending_window_close();
         cx.notify();
     }
 
@@ -2004,7 +2043,7 @@ impl WorkspaceView {
             if self.tabs[idx].decode_lossy {
                 let name = self.tabs[idx].title.clone();
                 let msg = fill(t(self.locale(), Key::LossySaveBlocked), &[("name", &name)]);
-                self.pending_close_window = false;
+                self.abort_pending_window_close();
                 self.show_toast(msg, true, cx);
                 return;
             }
@@ -2029,7 +2068,7 @@ impl WorkspaceView {
                     }
                 }
                 Err(err) => {
-                    self.pending_close_window = false;
+                    self.abort_pending_window_close();
                     let msg = fill(
                         t(self.locale(), Key::ToastSaveError),
                         &[("err", &err.to_string())],
@@ -2056,7 +2095,7 @@ impl WorkspaceView {
             let Ok(Ok(Some(path))) = picker.await else {
                 if continue_window {
                     let _ = weak.update(cx, |this, cx| {
-                        this.pending_close_window = false;
+                        this.abort_pending_window_close();
                         cx.notify();
                     });
                 }
@@ -2102,7 +2141,7 @@ impl WorkspaceView {
                         }
                     }
                     Err(err) => {
-                        this.pending_close_window = false;
+                        this.abort_pending_window_close();
                         let msg = fill(
                             t(this.locale(), Key::ToastSaveError),
                             &[("err", &err.to_string())],
@@ -2419,6 +2458,307 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub fn toggle_auto_check_updates(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.auto_check_updates = enabled;
+        self.apply_and_save_settings(window, cx);
+    }
+
+    pub fn trigger_update_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        match self.update_state.clone() {
+            UpdateState::Checking { .. } | UpdateState::Downloading { .. } => {}
+            UpdateState::Available(release) => self.start_update_download(release, cx),
+            UpdateState::ReadyToInstall(_) => self.open_update_confirm(cx),
+            UpdateState::Idle
+            | UpdateState::NoRelease
+            | UpdateState::UpToDate { .. }
+            | UpdateState::Error(_) => self.start_update_check(false, cx),
+        }
+    }
+
+    pub fn start_update_check(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        self.update_state = UpdateState::Checking { silent };
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Result<CheckOutcome, UpdateError>>();
+        let spawned = std::thread::Builder::new()
+            .name("nib-updater".into())
+            .spawn(move || {
+                let _ = tx.send(check_latest_release());
+            });
+        if let Err(err) = spawned {
+            self.apply_check_outcome(Err(UpdateError::Io(err.to_string())), silent, cx);
+            return;
+        }
+
+        cx.spawn(async move |weak, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(outcome) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_check_outcome(outcome, silent, cx);
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if weak.upgrade().is_none() {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.apply_check_outcome(
+                                Err(UpdateError::Network("updater thread exited".into())),
+                                silent,
+                                cx,
+                            );
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn apply_check_outcome(
+        &mut self,
+        result: Result<CheckOutcome, UpdateError>,
+        silent: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.locale();
+        match result {
+            Ok(CheckOutcome::Available(release)) => {
+                let ver = release.version.clone();
+                self.update_state = UpdateState::Available(release);
+                if !silent && !self.settings_open {
+                    let msg = fill(t(lang, Key::UpdateToastAvailable), &[("version", &ver)]);
+                    self.show_toast(msg, false, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Ok(CheckOutcome::UpToDate { latest }) => {
+                self.update_state = UpdateState::UpToDate {
+                    latest: latest.clone(),
+                };
+                if !silent && !self.settings_open {
+                    let msg = fill(t(lang, Key::UpdateToastUpToDate), &[("version", &latest)]);
+                    self.show_toast(msg, false, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Ok(CheckOutcome::NoRelease) => {
+                self.update_state = if silent {
+                    UpdateState::Idle
+                } else {
+                    UpdateState::NoRelease
+                };
+                if !silent && !self.settings_open {
+                    self.show_toast(t(lang, Key::UpdateToastNoRelease).to_owned(), false, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                if silent {
+                    self.update_state = UpdateState::Idle;
+                    cx.notify();
+                } else {
+                    let msg = update_error_text(lang, &err);
+                    self.update_state = UpdateState::Error(err);
+                    if !self.settings_open {
+                        self.show_toast(msg, true, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn start_update_download(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        self.update_state = UpdateState::Downloading {
+            release: release.clone(),
+            percent: 0,
+        };
+        cx.notify();
+
+        enum DlMsg {
+            Progress(u8),
+            Done(Result<PreparedUpdate, UpdateError>),
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<DlMsg>();
+        let spawned = std::thread::Builder::new()
+            .name("nib-updater-dl".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let res = download_and_verify(&release, move |pct| {
+                    let _ = tx_prog.send(DlMsg::Progress(pct));
+                });
+                let _ = tx.send(DlMsg::Done(res));
+            });
+        if let Err(err) = spawned {
+            self.apply_download_result(Err(UpdateError::Io(err.to_string())), cx);
+            return;
+        }
+
+        cx.spawn(async move |weak, cx| {
+            loop {
+                let mut latest_pct = None;
+                let mut finished = None;
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(DlMsg::Progress(pct)) => latest_pct = Some(pct),
+                        Ok(DlMsg::Done(res)) => {
+                            finished = Some(res);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(pct) = latest_pct {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.apply_download_progress(pct, cx);
+                    });
+                }
+                if let Some(res) = finished {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.apply_download_result(res, cx);
+                    });
+                    break;
+                }
+                if disconnected {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.apply_download_result(
+                            Err(UpdateError::Network("download thread exited".into())),
+                            cx,
+                        );
+                    });
+                    break;
+                }
+                if weak.upgrade().is_none() {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn apply_download_progress(&mut self, percent: u8, cx: &mut Context<Self>) {
+        if let UpdateState::Downloading { percent: cur, .. } = &mut self.update_state {
+            let clamped = percent.min(100);
+            if *cur != clamped {
+                *cur = clamped;
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn apply_download_result(
+        &mut self,
+        result: Result<PreparedUpdate, UpdateError>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(prepared) => {
+                self.update_state = UpdateState::ReadyToInstall(prepared);
+                self.update_confirm_open = true;
+                cx.notify();
+            }
+            Err(err) => {
+                let msg = update_error_text(self.locale(), &err);
+                self.update_state = UpdateState::Error(err);
+                if !self.settings_open {
+                    self.show_toast(msg, true, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn open_update_confirm(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update_state, UpdateState::ReadyToInstall(_)) {
+            self.update_confirm_open = true;
+            cx.notify();
+        }
+    }
+
+    pub fn dismiss_update_confirm(&mut self, cx: &mut Context<Self>) {
+        self.update_confirm_open = false;
+        cx.notify();
+    }
+
+    pub fn confirm_install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_confirm_open = false;
+        let UpdateState::ReadyToInstall(prepared) = self.update_state.clone() else {
+            cx.notify();
+            return;
+        };
+        for tab in &mut self.tabs {
+            tab.commit_active_block(window, cx);
+        }
+        if let Some((idx, tab_id)) = self
+            .tabs
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.dirty)
+            .map(|(idx, t)| (idx, t.id))
+        {
+            self.pending_install_update = Some(prepared);
+            self.pending_close_window = true;
+            self.pending_close_tab_id = Some(tab_id);
+            self.active_tab = Some(idx);
+            cx.notify();
+        } else {
+            self.launch_update_and_close(prepared, window, cx);
+        }
+    }
+
+    fn launch_update_and_close(
+        &mut self,
+        prepared: PreparedUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_session();
+        match launch_prepared_update(&prepared) {
+            Ok(()) => {
+                self.closing_confirmed = true;
+                window.remove_window();
+            }
+            Err(err) => {
+                let msg = update_error_text(self.locale(), &err);
+                self.update_state = UpdateState::Error(err);
+                self.show_toast(msg, true, cx);
+            }
+        }
+    }
+
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         if self.settings_open {
@@ -2565,15 +2905,20 @@ impl WorkspaceView {
                 cx.stop_propagation();
                 return;
             }
+            if self.pending_close_tab_id.is_some() {
+                self.cancel_pending_close(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.update_confirm_open {
+                self.dismiss_update_confirm(cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.settings_open {
                 self.settings_open = false;
                 cx.stop_propagation();
                 cx.notify();
-                return;
-            }
-            if self.pending_close_tab_id.is_some() {
-                self.cancel_pending_close(cx);
-                cx.stop_propagation();
                 return;
             }
             if self.find_open {
@@ -2598,9 +2943,10 @@ impl WorkspaceView {
             }
         }
 
-        // Never steal shortcuts while a modal (settings, unsaved dialog) is open,
-        // or when Windows AltGr / character input should win.
+        // Never steal shortcuts while a modal (settings, unsaved dialog, update confirm)
+        // is open, or when Windows AltGr / character input should win.
         if self.settings_open
+            || self.update_confirm_open
             || self.pending_close_tab_id.is_some()
             || self.file_dialog.is_some()
             || self.context_menu.is_some()
@@ -2635,6 +2981,7 @@ impl WorkspaceView {
                 self.toggle_left_panel(target, window, cx);
             }
             ActionId::OpenSettings => self.toggle_settings(window, cx),
+            ActionId::CheckUpdate => self.trigger_update_action(window, cx),
             ActionId::ExportHtml => self.export_active_html(window, cx),
             ActionId::MdBold => {
                 if self
@@ -2879,6 +3226,10 @@ impl Render for WorkspaceView {
             window,
             cx,
         );
+        let update_confirm_active =
+            self.update_confirm_open && matches!(self.update_state, UpdateState::ReadyToInstall(_));
+        let update_confirm_presence =
+            motion::presence_fade("nib-update-confirm-fade", update_confirm_active, window, cx);
         let unsaved_presence = motion::presence_fade(
             "nib-unsaved-fade",
             self.pending_close_tab_id.is_some(),
@@ -2898,6 +3249,30 @@ impl Render for WorkspaceView {
             self.file_dialog
                 .clone()
                 .or_else(|| last_file_dialog.read(cx).clone())
+        } else {
+            None
+        };
+
+        let last_update_prepared =
+            window.use_keyed_state("nib-update-confirm-last", cx, |_, _| None::<PreparedUpdate>);
+        if let UpdateState::ReadyToInstall(ref prepared) = self.update_state
+            && self.update_confirm_open
+        {
+            if last_update_prepared.read(cx).as_ref() != Some(prepared) {
+                last_update_prepared.update(cx, |slot, _| *slot = Some(prepared.clone()));
+            }
+        } else if !update_confirm_presence.should_render()
+            && last_update_prepared.read(cx).is_some()
+        {
+            last_update_prepared.update(cx, |slot, _| *slot = None);
+        }
+        let update_confirm_for_render = if update_confirm_presence.should_render() {
+            match &self.update_state {
+                UpdateState::ReadyToInstall(prepared) if self.update_confirm_open => {
+                    Some(prepared.clone())
+                }
+                _ => last_update_prepared.read(cx).clone(),
+            }
         } else {
             None
         };
@@ -3023,7 +3398,7 @@ impl Render for WorkspaceView {
                     })
                     .child(center_row)
                     .when(!self.focus_mode, |d| {
-                        d.child(render_status_bar(self, p, lang))
+                        d.child(render_status_bar(self, p, lang, cx))
                     }),
             )
             .when(self.focus_mode, |d| {
@@ -3099,6 +3474,17 @@ impl Render for WorkspaceView {
                     lang,
                     settings_presence.progress,
                     self.settings_open,
+                    window,
+                    cx,
+                ))
+            })
+            .when_some(update_confirm_for_render, |d, prepared| {
+                d.child(render_update_confirm_dialog(
+                    &prepared,
+                    p,
+                    lang,
+                    update_confirm_presence.progress,
+                    update_confirm_active,
                     window,
                     cx,
                 ))
