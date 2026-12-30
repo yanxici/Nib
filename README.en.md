@@ -26,7 +26,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | **Workspace** | Multi-tab editing (status dots, horizontal tab scrolling, middle-click close, and full tab-bar context menu: close left/right/others/saved/all); left activity bar and draggable sidebar; spacious file tree with indent guides and full context menu (create, rename, move to Recycle Bin, reveal, open with default app); live document outline navigation; folder-wide full-text search |
 | **Large files & formats** | 512 KB–32 MB 256 KB streaming editor with viewport-scoped dual-axis scrollbars; >32 MB zero-copy mmap (`CreateFileMappingW` + sparse line index + dual-axis `uniform_list`); pure-Rust WPS / Office / ODF / OFD / RTF plain-text reader; PDF/binary guard card & virtualized Hex viewer; UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030; CRLF/LF preserved |
 | **Appearance and themes** | 4×2 light/dark palettes (Emerald, Mono, Solarized, Dracula); optional Liquid Glass shell; live `zh-CN` / `en-US` switching |
-| **Editing and tools** | In-document find and replace, focus mode, standalone HTML export, customizable shortcuts, drag-and-drop file opening, built-in writing guide (`--sample`) |
+| **Editing and tools** | In-document find and replace, focus mode, standalone HTML export, customizable shortcuts, drag-and-drop file opening, built-in writing guide (`--sample`), in-app auto-updater (native WinHTTP + SHA-256 verification for installer & portable builds) |
 | **Rendering and performance** | GPUI + Direct3D 11; Tree-sitter syntax highlighting; DirectWrite 2D symmetric antialiasing and CJK font fallback; DXGI GPU memory trim on minimize |
 
 ## Markdown view modes
@@ -44,7 +44,8 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 - **Liquid Glass Shell**: toggle it in Settings → Appearance. When enabled, the title bar and sidebar use translucent glass with dual-corner ambient glow while the content canvas stays opaque and crisp.
 - **Text rendering and motion**: soft grayscale or sharp subpixel text rendering; motion follows the system, uses fluid springs, or reduces motion.
 - **Typography and editing parameters**: reading font size, source font size, reading max width, default Markdown mode, word wrap, and line numbers in Source mode.
-- **Custom shortcuts**: in Settings → Shortcuts, click a shortcut field and press a new key combination to record and rebind any of the 17 core shortcuts. Conflicts and reserved system editing keys are validated in real time, with per-item reset and one-click Restore Defaults; valid changes are saved automatically to `settings.json`.
+- **Custom shortcuts**: in Settings → Shortcuts, click a shortcut field and press a new key combination to record and rebind any of the 18 core shortcuts. Conflicts and reserved system editing keys are validated in real time, with per-item reset and one-click Restore Defaults; valid changes are saved automatically to `settings.json`.
+- **In-app auto-update**: checks GitHub Releases silently 3s after launch by default (notifying via a status-bar pill only when a newer version is available), toggleable in Settings → General or triggered manually with `Ctrl+Shift+U`. Built on delay-loaded native WinHTTP with zero third-party HTTP crates, SHA-256 verification against `SHA256SUMS.txt`, and unsaved-document protection before exit; installer editions run the updated setup silently while portable editions replace binaries in place and preserve `NibData/`. Set `NIB_NO_UPDATE_CHECK=1` to skip startup checks.
 - **Language and persistence**: live switching between Simplified Chinese (`zh-CN`) and English (`en-US`); settings and session state are written atomically as JSON. Portable mode stores them in `NibData/` next to the executable; otherwise they live in `%APPDATA%\Nib-v2`, falling back to `~/.config/nib-v2` when `APPDATA` is unavailable.
 
 ## Workspace and large files
@@ -76,12 +77,13 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | Toggle light / dark theme | `Ctrl+Shift+D` |
 | Expand / collapse left sidebar | `Ctrl+Shift+B` |
 | Open settings | `Ctrl+,` |
+| Check for updates | `Ctrl+Shift+U` |
 | Export standalone HTML | `Ctrl+Shift+E` |
 | Markdown bold / italic | `Ctrl+B` / `Ctrl+I` |
 | Toggle heading level 1 / 2 / 3 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
 | Close modal / close find / commit current editing block / exit focus mode | `Esc` |
 
-> All 17 key combinations above can be customized in Settings → Shortcuts; `Esc` is a fixed behavior key.
+> All 18 key combinations above can be customized in Settings → Shortcuts; `Esc` is a fixed behavior key.
 
 ## Build from source
 
@@ -129,7 +131,7 @@ cargo test --workspace
 | Path | Contents |
 | --- | --- |
 | `crates/nib-core/` | Core text buffer, positions, line index, and other low-level structures |
-| `crates/nib-app-core/` | Document loading and encoding detection, >50 MB mmap read-only engine, atomic saving, directory tree and folder search, settings and session persistence |
+| `crates/nib-app-core/` | Document loading and encoding detection, >32 MB mmap read-only engine, atomic saving, directory tree and folder search, settings and session persistence, native WinHTTP in-app updater |
 | `crates/nib-markdown/` | Markdown block splitting, outline extraction, word count / reading-time stats, task-checkbox write-back, standalone HTML export |
 | `crates/nib-ui-kit/` | Design tokens, 4×2 themes and Liquid Glass palette, brand mark, icons, motion, Chinese/English i18n |
 | `crates/nib-ui/` | GPUI main workbench (title bar, activity bar, sidebar, welcome screen, Live/Split/Read/Source and large-file views, settings modal, status bar) |
