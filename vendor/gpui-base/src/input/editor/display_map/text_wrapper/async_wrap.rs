@@ -863,6 +863,14 @@ impl AsyncWrapSnapshot {
     }
 
     /// True when the active font passed monospace verification and can wrap off the UI thread.
+    /// Merge host-prewarmed character advances (measured once per font/size via
+    /// the platform text system) into the snapshot's known-character table. This
+    /// lets `build_checked` wrap lines containing common smart quotes, dashes and
+    /// symbols on background threads instead of queueing UI-thread fallback rows.
+    pub fn extend_known_chars(&mut self, advances: &HashMap<char, f64>) {
+        self.known_chars.extend(advances.iter().map(|(&k, &v)| (k, v)));
+    }
+
     pub fn is_fast_monospace(&self) -> bool {
         self.monospace.is_some()
     }

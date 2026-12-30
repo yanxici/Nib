@@ -12,7 +12,9 @@
 
 ## Nib 增量改动
 
-- `src/input/base/state.rs` 新增 `EditorState::set_plain_rope(Rope, &mut Window, &mut Context<Self>)`：直接安装已在后台构建好的 `ropey::Rope`（用于异步全部替换结果），避免先把整棵 Rope 拍平成 `String`/`SharedString` 再复制一遍。安装时先在后台释放旧折行树、关闭大文件折叠与语法高亮并走原有 `set_value("")` 清理 IME/诊断/历史状态，随后替换 `self.text`、递增 `document_revision` 并同步 `display_map`。
+- `src/input/editor/display_map/text_wrapper/async_wrap.rs` 新增 `AsyncWrapSnapshot::extend_known_chars(&HashMap<char, f64>)`：底层 `known_chars` 初始仅来自 `char_widths` 已缓存字符，首次换行时中文弯引号 `“”`、破折号 `—`、省略号 `…` 等不在 `is_cjk_fullwidth_punct` 窄表内的字符会被大量放入 UI 线程慢速回退队列。Nib 在构建快照后用一次测量（按字体/字号缓存）注入常用字符字宽，使这些行直接在后台快速通道完成折行。
+
+- `src/input/base/state.rs` 新增 `EditorState::wrap_font_and_size`（公开当前 `display_map` 的字体与字号，用于换行字宽预热）与 `EditorState::set_plain_rope(Rope, &mut Window, &mut Context<Self>)`：直接安装已在后台构建好的 `ropey::Rope`（用于异步全部替换结果），避免先把整棵 Rope 拍平成 `String`/`SharedString` 再复制一遍。安装时先在后台释放旧折行树、关闭大文件折叠与语法高亮并走原有 `set_value("")` 清理 IME/诊断/历史状态，随后替换 `self.text`、递增 `document_revision` 并同步 `display_map`。
 | 隐私门禁配套 | `xtask/src/privacy/rules.rs` 仅豁免精确的 `xmlns="http://www.w3.org/2000/svg"` / `xmlns='http://www.w3.org/2000/svg'` 命名空间属性（`www.w3.org` 未加入 `ALLOWED_HOSTS`） |
 
 > 禁止继续往 `vendor/gpui-base/` 中添加与编辑器大文件/性能/撤回上限无关的业务逻辑。

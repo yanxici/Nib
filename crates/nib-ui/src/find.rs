@@ -20,10 +20,6 @@ use crate::{doc_tab::DocTab, workspace::WorkspaceView};
 
 const BACKGROUND_BYTES: usize = 1024 * 1024;
 
-fn target_is_step(target: &SearchTarget) -> bool {
-    matches!(target, SearchTarget::Step { .. })
-}
-
 fn range_start_for_selection(op: &Operation, end: usize) -> usize {
     if let Operation::ReplaceCurrent { replacement, .. } = op {
         return end.saturating_sub(replacement.len());
@@ -50,6 +46,8 @@ pub struct FindIndex {
     /// Cursor/selection end captured when the find bar opened, consumed by the
     /// first search so the initial jump starts downward from the cursor.
     open_anchor: Option<usize>,
+    count_job: Option<Arc<Job>>,
+    counting: bool,
 }
 
 impl FindIndex {
@@ -60,6 +58,9 @@ impl FindIndex {
 
     fn cancel(&mut self) {
         if let Some(job) = self.pending.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(job) = self.count_job.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -101,6 +102,10 @@ impl DocTab {
             .map_or(0, |index| index.total)
     }
 
+    pub fn find_count_ready(&self) -> bool {
+        !self.find_index.counting
+    }
+
     /// Synchronous entry point for small documents with a contiguous mirror.
     pub fn recompute_find(&mut self, query: &str, match_case: bool) {
         self.clear_find();
@@ -126,16 +131,10 @@ impl DocTab {
     }
 }
 
-enum SearchTarget {
-    Index(isize),
-    From { byte: usize },
-    Step { byte: usize, forward: bool },
-}
-
 enum Operation {
     Search {
         cached: Option<Arc<scan::Catalog>>,
-        target: SearchTarget,
+        target: isize,
     },
     ReplaceCurrent {
         range: Option<Range<usize>>,
@@ -158,6 +157,9 @@ struct Job {
     operation: Operation,
     /// Select the found match in the document when a query refresh completes.
     reveal_search: bool,
+    /// Background-only hit counting: updates catalog/counts without moving the
+    /// caret, replacing find_matches cursor position, or being cancelled by steps.
+    count_only: bool,
     cancel: AtomicBool,
 }
 
@@ -167,23 +169,14 @@ impl Job {
         let case = self.query.match_case;
         let cancel = &self.cancel;
         match &self.operation {
-            Operation::Search { cached, target } => Outcome::Search(match target {
-                SearchTarget::Index(target) => {
-                    scan::search(text.into(), query, case, cached.clone(), *target, cancel)
-                }
-                SearchTarget::From { byte } => {
-                    scan::search_from(text.into(), query, case, cached.clone(), *byte, cancel)
-                }
-                SearchTarget::Step { byte, forward } => scan::search_anchored(
-                    text.into(),
-                    query,
-                    case,
-                    cached.clone(),
-                    *byte,
-                    *forward,
-                    cancel,
-                ),
-            }),
+            Operation::Search { cached, target } => Outcome::Search(scan::search(
+                text.into(),
+                query,
+                case,
+                cached.clone(),
+                *target,
+                cancel,
+            )),
             Operation::ReplaceAll { replacement } => Outcome::Replace(
                 scan::replace_all(
                     text.into(),
@@ -240,11 +233,8 @@ impl WorkspaceView {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        // Commit a live block edit without re-borrowing window inside find_query.
         let query = self.find_query(window.as_deref_mut(), cx);
         let Some(query) = query else { return };
-        // Fresh query: start from the cursor (or from the current match when
-        // refining it in place), never from byte zero / match #0 unconditionally.
         let anchor = self
             .active_tab()
             .map(|tab| {
@@ -255,72 +245,246 @@ impl WorkspaceView {
                 }
             })
             .unwrap_or(0);
-        let cached = self.active_tab().and_then(|tab| {
-            tab.find_index
-                .query
-                .as_ref()
-                .filter(|q| q.text == query.text && q.match_case == query.match_case)
-                .and_then(|_| tab.find_index.catalog.clone())
-        });
-        self.start_search(
-            query,
-            cached,
-            SearchTarget::From { byte: anchor },
-            window,
-            true,
-            cx,
-        );
+        let text = self
+            .active_tab()
+            .map(|tab| tab.editor_state.read(cx).text().clone());
+        let Some(text) = text else { return };
+
+        // Small non-Rope documents finish synchronously in one scan with full window.
+        if !self.active_tab().is_some_and(|t| t.rope_only()) && text.len() < BACKGROUND_BYTES {
+            let no_cancel = AtomicBool::new(false);
+            if let Some(hits) = scan::search_from(
+                (&text).into(),
+                &query.text,
+                query.match_case,
+                None,
+                anchor,
+                &no_cancel,
+            ) {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.find_index.cancel();
+                    tab.install_hits(query.clone(), hits);
+                }
+                if let Some(window) = window {
+                    self.reveal_find_hit(window, cx);
+                }
+            } else if let Some(tab) = self.active_tab_mut() {
+                tab.clear_find();
+            }
+            cx.notify();
+            return;
+        }
+
+        // Large documents: jump immediately to the match at/after the cursor on the
+        // current thread, then count total hits in the background without moving it again.
+        self.apply_step_range(&query, text.clone(), anchor, true, window, cx);
+        if self
+            .active_tab()
+            .is_some_and(|t| !t.find_matches.is_empty())
+        {
+            self.start_count_job(query, text, cx);
+        }
     }
 
     pub fn step_find_match(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if delta == 0 {
             return;
         }
-        let query = self.find_query(Some(window), cx);
-        let Some(query) = query else { return };
+        // Programmatic multi-index jumps are not used by buttons/keys; keep index path for them.
+        if delta.abs() != 1 {
+            let query = self.find_query(Some(window), cx);
+            let Some(query) = query else { return };
+            let current = self.active_tab().map_or(0, |tab| {
+                if tab.find_index.query.as_ref() == Some(&query) {
+                    tab.find_current as isize
+                } else {
+                    0
+                }
+            });
+            let target = (current + delta)
+                .rem_euclid(self.active_tab().map_or(1, |t| t.find_total().max(1)) as isize);
+            self.start_find_job(
+                query,
+                Operation::Search {
+                    cached: None,
+                    target,
+                },
+                0,
+                Some(window),
+                false,
+                cx,
+            );
+            return;
+        }
+
+        let query_text = self.find_input.read(cx).value().to_string();
+        let match_case = self.find_match_case;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let mut window = Some(window);
+        if let Some(w) = window.as_deref_mut() {
+            tab.commit_active_block(w, cx);
+        }
+        tab.pull_from_editor(cx);
+        if query_text.is_empty() || tab.is_read_only_surface() {
+            tab.clear_find();
+            cx.notify();
+            return;
+        }
+        let key = Query {
+            tab_id: tab.id,
+            revision: tab.revision,
+            text: query_text,
+            match_case,
+        };
+        // Cancel any in-flight reveal search (so it cannot move our cursor later), never a count job.
+        if let Some(pending) = tab.find_index.pending.take() {
+            pending.cancel.store(true, Ordering::Relaxed);
+        }
+        if tab.find_index.query.as_ref() != Some(&key) {
+            tab.find_index.catalog = None;
+            tab.find_index.counting = false;
+            tab.find_index.query = Some(key.clone());
+        }
+        let sel = tab.editor_state.read(cx).selected_range();
+        // THE single rule for 下一个 / 上一个: always search from the current cursor/selection end.
+        let from = if delta > 0 { sel.end } else { sel.start };
+        let text_snapshot = tab.editor_state.read(cx).text().clone();
+        let _ = tab;
+        self.apply_step_range(&key, text_snapshot, from, delta > 0, window, cx);
+    }
+
+    fn apply_step_range(
+        &mut self,
+        query: &Query,
+        text: Rope,
+        from: usize,
+        forward: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let no_cancel = AtomicBool::new(false);
+        let found = if forward {
+            scan::next_from(
+                (&text).into(),
+                &query.text,
+                query.match_case,
+                from,
+                &no_cancel,
+            )
+        } else {
+            scan::prev_from(
+                (&text).into(),
+                &query.text,
+                query.match_case,
+                from,
+                &no_cancel,
+            )
+        };
+        let Some(range) = found else {
+            tab.clear_find();
+            cx.notify();
+            return;
+        };
+
+        let mut placed_with_catalog = false;
+        if let Some(catalog) = tab.find_index.catalog.clone()
+            && let Some(ord) = scan::ordinal_for_hit(
+                (&text).into(),
+                &query.text,
+                query.match_case,
+                &catalog,
+                &range,
+                &no_cancel,
+            )
+            && let Some(hits) = scan::search(
+                (&text).into(),
+                &query.text,
+                query.match_case,
+                Some(catalog.clone()),
+                ord as isize,
+                &no_cancel,
+            )
+        {
+            tab.install_hits(query.clone(), hits);
+            placed_with_catalog = true;
+        }
+        if !placed_with_catalog {
+            tab.find_index.query = Some(query.clone());
+            tab.find_index.nav_range = Some(range.clone());
+            tab.find_index.start = 0;
+            tab.find_current = 0;
+            tab.find_matches = vec![range.clone()];
+            tab.find_index.open_anchor = None;
+        }
+
+        if let Some(window) = window {
+            self.reveal_range_in_editor(range, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn reveal_range_in_editor(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = self
+            .active_tab()
+            .map(|t| t.view_mode)
+            .unwrap_or(ViewMode::Source);
+        if mode == ViewMode::Source || mode == ViewMode::Split {
+            let Some(tab) = self.active_tab() else { return };
+            let editor = tab.editor_state.clone();
+            let focus = self.find_input.focus_handle(cx);
+            let restore = focus.is_focused(window);
+            editor.update(cx, |ed, cx| ed.set_selected_range(range, cx));
+            if restore {
+                focus.focus(window, cx);
+            }
+            cx.notify();
+        } else {
+            self.reveal_find_hit(window, cx);
+        }
+    }
+
+    fn start_count_job(&mut self, query: Query, text: Rope, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else { return };
-        let editor = tab.editor_state.read(cx);
-        let sel = editor.selected_range();
-        let from = if tab.view_mode == ViewMode::Source || tab.view_mode == ViewMode::Split {
-            // If the user clicked elsewhere since the last jump, respect the new
-            // cursor; otherwise move strictly past/before the current match.
-            if let Some(nav) = &tab.find_index.nav_range
-                && *nav == sel
-            {
-                if delta > 0 { nav.end } else { nav.start }
-            } else if delta > 0 {
-                sel.end
-            } else {
-                sel.start
+        let editor_revision = tab.editor_state.read(cx).document_revision();
+        if let Some(tab_mut) = self.active_tab_mut() {
+            if let Some(old) = tab_mut.find_index.count_job.take() {
+                old.cancel.store(true, Ordering::Relaxed);
             }
-        } else if let Some(nav) = &tab.find_index.nav_range {
-            if delta > 0 { nav.end } else { nav.start }
-        } else if delta > 0 {
-            sel.end
-        } else {
-            sel.start
-        };
-        let target = if delta.abs() == 1 {
-            SearchTarget::Step {
-                byte: from,
-                forward: delta > 0,
-            }
-        } else {
-            let current = tab
-                .find_index
-                .query
-                .as_ref()
-                .filter(|q| q.text == query.text && q.match_case == query.match_case)
-                .map_or(0, |_| tab.find_current as isize);
-            SearchTarget::Index((current + delta).rem_euclid(tab.find_total().max(1) as isize))
-        };
-        let cached = tab
-            .find_index
-            .query
-            .as_ref()
-            .filter(|q| q.text == query.text && q.match_case == query.match_case)
-            .and_then(|_| tab.find_index.catalog.clone());
-        self.start_search(query, cached, target, Some(window), false, cx);
+            let job = Arc::new(Job {
+                query,
+                editor_revision,
+                operation: Operation::Search {
+                    cached: None,
+                    target: 0,
+                },
+                reveal_search: false,
+                count_only: true,
+                cancel: AtomicBool::new(false),
+            });
+            tab_mut.find_index.count_job = Some(job.clone());
+            tab_mut.find_index.counting = true;
+            let worker = job.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { worker.run(&text) });
+            cx.spawn(async move |weak, cx| {
+                let outcome = task.await;
+                let _ = weak.update(cx, |this, cx| this.finish_find_job(&job, outcome, None, cx));
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn find_query(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> Option<Query> {
@@ -350,33 +514,6 @@ impl WorkspaceView {
             tab.find_index.open_anchor = open_anchor;
         }
         Some(query)
-    }
-
-    fn start_search(
-        &mut self,
-        query: Query,
-        cached: Option<Arc<scan::Catalog>>,
-        target: SearchTarget,
-        window: Option<&mut Window>,
-        is_refresh: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .active_tab()
-            .and_then(|tab| tab.find_index.catalog.as_ref())
-            .is_some_and(|cat| cat.total == 0)
-            && target_is_step(&target)
-        {
-            return;
-        }
-        self.start_find_job(
-            query,
-            Operation::Search { cached, target },
-            0,
-            window,
-            is_refresh,
-            cx,
-        );
     }
 
     fn reveal_find_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -482,6 +619,7 @@ impl WorkspaceView {
             editor_revision: editor.document_revision(),
             operation,
             reveal_search,
+            count_only: false,
             cancel: AtomicBool::new(false),
         });
         tab.find_index.pending = Some(job.clone());
@@ -528,6 +666,57 @@ impl WorkspaceView {
             &job.operation
             && self.replace_input.read(cx).value().as_ref() != replacement
         {
+            return;
+        }
+        if job.count_only {
+            let tab_idx = self.tabs.iter().position(|t| t.id == job.query.tab_id);
+            let Some(idx) = tab_idx else { return };
+            let same_job = self.tabs[idx]
+                .find_index
+                .count_job
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, job));
+            if !same_job
+                || self.tabs[idx].revision != job.query.revision
+                || self.tabs[idx].editor_state.read(cx).document_revision() != job.editor_revision
+                || self.tabs[idx].is_read_only_surface()
+            {
+                return;
+            }
+            let tab = &mut self.tabs[idx];
+            tab.find_index.count_job = None;
+            tab.find_index.counting = false;
+            if tab.find_index.query.as_ref() == Some(&job.query)
+                && let Outcome::Search(Some(hits)) = outcome
+            {
+                let no_cancel = AtomicBool::new(false);
+                let keep = tab.find_index.nav_range.clone();
+                let text = tab.editor_state.read(cx).text().clone();
+                let catalog = hits.catalog;
+                if let Some(keep) = keep
+                    && let Some(ord) = scan::ordinal_for_hit(
+                        (&text).into(),
+                        &job.query.text,
+                        job.query.match_case,
+                        &catalog,
+                        &keep,
+                        &no_cancel,
+                    )
+                    && let Some(page) = scan::search(
+                        (&text).into(),
+                        &job.query.text,
+                        job.query.match_case,
+                        Some(catalog.clone()),
+                        ord as isize,
+                        &no_cancel,
+                    )
+                {
+                    tab.install_hits(job.query.clone(), page);
+                } else {
+                    tab.find_index.catalog = Some(catalog);
+                }
+            }
+            cx.notify();
             return;
         }
         let Some(tab) = self.active_tab_mut() else {
@@ -694,9 +883,9 @@ mod tests {
                 this.tabs[0].set_rope_content(text, window, cx);
                 assert!(this.tabs[0].rope_only());
                 this.find_input
-                    .update(cx, |st, cx| st.set_value("old", window, cx));
+                    .update(cx, |st, cx| st.set_value("it", window, cx));
                 this.refresh_find_matches(cx);
-                let old = this.tabs[0].find_index.pending.clone().unwrap();
+                let old = this.tabs[0].find_index.count_job.clone().unwrap();
                 this.find_input
                     .update(cx, |st, cx| st.set_value("hit", window, cx));
                 this.replace_input
@@ -1005,6 +1194,71 @@ mod wps_cursor_tests {
                 assert_eq!(
                     ws.tabs[0].content, "foo bar foo bar foo",
                     "replacement did not re-match its own output"
+                );
+            })
+        });
+    }
+    #[gpui::test]
+    fn next_button_steps_immediately_on_large_rope_without_cancellation(cx: &mut TestAppContext) {
+        let (ws, vcx) = open_workspace(cx);
+        let line = "needle line 0123456789\n";
+        let text = Rope::from(line.repeat(150_000).as_str()); // ~2.8 MiB -> rope_only
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                prepare_source(ws, "", window, cx);
+                ws.tabs[0].set_rope_content(text, window, cx);
+                assert!(ws.tabs[0].rope_only());
+                ws.tabs[0].view_mode = ViewMode::Source;
+                ws.find_input
+                    .update(cx, |st, cx| st.set_value("needle", window, cx));
+                let line_len = line.len();
+                // Caret collapsed at start of match #10.
+                let start10 = 10 * line_len;
+                ws.tabs[0]
+                    .editor_state
+                    .update(cx, |ed, cx| ed.set_selected_range(start10..start10, cx));
+                // Three rapid clicks on "下一个" with NO event loop pumping in between.
+                ws.step_find_match(1, window, cx);
+                assert_eq!(
+                    ws.tabs[0].editor_state.read(cx).selected_range(),
+                    start10..start10 + 6,
+                    "click 1 must move immediately"
+                );
+                ws.step_find_match(1, window, cx);
+                let start11 = 11 * line_len;
+                assert_eq!(
+                    ws.tabs[0].editor_state.read(cx).selected_range(),
+                    start11..start11 + 6,
+                    "click 2 must advance from cursor, not cancel"
+                );
+                ws.step_find_match(1, window, cx);
+                let start12 = 12 * line_len;
+                assert_eq!(
+                    ws.tabs[0].editor_state.read(cx).selected_range(),
+                    start12..start12 + 6,
+                    "click 3 must advance again"
+                );
+
+                // Manual cursor placement then Next must search down from that cursor only.
+                let mid = 50 * line_len + 3;
+                ws.tabs[0]
+                    .editor_state
+                    .update(cx, |ed, cx| ed.set_selected_range(mid..mid, cx));
+                ws.step_find_match(1, window, cx);
+                // Cursor at 1153 is inside match #50 (1150..1156); searching from the cursor
+                // finds the next match strictly starting at/after 1153, i.e. match #51.
+                let start51 = 51 * line_len;
+                assert_eq!(
+                    ws.tabs[0].editor_state.read(cx).selected_range(),
+                    start51..start51 + 6
+                );
+
+                // Previous from match #51 goes to match #50 (cursor is selection start of 51).
+                ws.step_find_match(-1, window, cx);
+                let start50b = 50 * line_len;
+                assert_eq!(
+                    ws.tabs[0].editor_state.read(cx).selected_range(),
+                    start50b..start50b + 6
                 );
             })
         });

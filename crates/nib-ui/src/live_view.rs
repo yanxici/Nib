@@ -518,6 +518,29 @@ fn render_markdown_toolbar(
                             .child(hint),
                     )
                 })
+                .when(tab.view_mode != ViewMode::Live, |d| {
+                    let wrap_on = crate::wrap_job::wrap_button_on(tab);
+                    let btn = Button::new("tb-word-wrap")
+                        .small()
+                        .label(t(
+                            lang,
+                            if wrap_on {
+                                Key::WordWrapOn
+                            } else {
+                                Key::WordWrapOff
+                            },
+                        ))
+                        .tooltip(t(lang, Key::WordWrapTip));
+                    let btn = if wrap_on { btn.primary() } else { btn.ghost() };
+                    d.child(btn.on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(tab) = this.active_tab()
+                            && !tab.is_read_only_surface()
+                        {
+                            crate::wrap_job::toggle(tab, window, cx);
+                            cx.notify();
+                        }
+                    })))
+                })
                 .child(
                     toolbar_btn(
                         "tb-find-inline",
@@ -541,6 +564,8 @@ fn render_find_bar(
 ) -> Div {
     let count_label = if tab.find_matches.is_empty() {
         t(lang, Key::FindNoResult).to_owned()
+    } else if !tab.find_count_ready() {
+        t(lang, Key::FindSearching).to_owned()
     } else {
         fill(
             t(lang, Key::FindMatchesCount),

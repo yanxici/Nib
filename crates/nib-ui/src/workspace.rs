@@ -2735,6 +2735,18 @@ impl WorkspaceView {
             return;
         }
 
+        if key == "z" && mods.alt && !ctrl && !mods.shift {
+            cx.stop_propagation();
+            if let Some(tab) = self.active_tab()
+                && !tab.is_read_only_surface()
+                && !tab.is_streaming()
+            {
+                crate::wrap_job::toggle(tab, window, cx);
+                cx.notify();
+            }
+            return;
+        }
+
         if key == "f3" && !ctrl && !mods.alt {
             cx.stop_propagation();
             if !self.find_open {

@@ -1278,13 +1278,19 @@ fn track_b_context_menu_real_right_click_visible_and_dismiss(cx: &mut TestAppCon
             this.session.workspace_folder = Some(dir.path.clone());
             this.refresh_dir_cache(cx);
             this.left_panel = Some(LeftPanel::Files);
+            this.settings.sidebar_open = true;
             this.focus_mode = false;
             assert!(this.open_file_path(file.clone(), window, cx));
         });
     });
+    // Let the sidebar slide-in spring settle regardless of initial sidebar_open setting.
+    for _ in 0..40 {
+        vcx.background_executor
+            .advance_clock(Duration::from_millis(30));
+        draw(vcx);
+        vcx.run_until_parked();
+    }
     let vp = vcx.update(|window, _| window.viewport_size());
-    draw(vcx);
-    draw(vcx);
 
     // Real right mouse-down on the first file tree row in the sidebar.
     let mut opened = false;
@@ -2217,4 +2223,106 @@ fn updater_manual_trigger_promotes_silent_check_and_download_error_retains_retry
             );
         });
     });
+}
+
+#[gpui::test]
+fn alt_z_toggles_word_wrap_button_state(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.settings.word_wrap = true;
+            ws.new_document(window, cx);
+            ws.tabs[0].view_mode = ViewMode::Source;
+            crate::wrap_job::apply(&ws.tabs[0], &ws.settings, window, cx);
+            assert!(ws.tabs[0].soft_wrap_flag.get());
+            ws.focus_handle.focus(window, cx);
+        })
+    });
+    draw(vcx);
+    vcx.simulate_keystrokes("alt-z");
+    ws.read_with(vcx, |ws, _| {
+        assert!(!ws.tabs[0].soft_wrap_flag.get(), "Alt+Z must turn wrap off");
+    });
+    vcx.simulate_keystrokes("alt-z");
+    ws.read_with(vcx, |ws, _| {
+        assert!(
+            ws.tabs[0].soft_wrap_flag.get(),
+            "second Alt+Z must turn wrap back on"
+        );
+    });
+}
+
+#[gpui::test]
+fn editor_focused_ctrl_f_opens_nib_find_bar_not_engine_panel(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    let line = "motor line padding padding padding\n";
+    let text = line.repeat(70_000);
+    let cursor_line = 60_000usize;
+    let cursor_byte = line.len() * cursor_line;
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.settings.word_wrap = false;
+            ws.new_document(window, cx);
+            ws.tabs[0].view_mode = ViewMode::Source;
+            ws.tabs[0].set_rope_content(Rope::from(text.as_str()), window, cx);
+            ws.tabs[0].editor_state.update(cx, |ed, cx| {
+                ed.focus(window, cx);
+                ed.set_selected_range(cursor_byte..cursor_byte, cx);
+            });
+        });
+    });
+    draw(vcx);
+    // Editor itself has focus -> Ctrl+F must open Nib's find bar, never engine's built-in panel.
+    vcx.simulate_keystrokes("ctrl-f");
+    vcx.run_until_parked();
+    draw(vcx);
+    ws.read_with(vcx, |ws, cx| {
+        let ed = ws.tabs[0].editor_state.read(cx);
+        assert!(
+            ws.find_open,
+            "Ctrl+F with editor focused must open Nib find bar"
+        );
+        assert!(
+            !ed.search_session().open && !ed.search_session().is_active(),
+            "engine built-in search panel must stay closed"
+        );
+    });
+
+    // Type query into the focused Nib find input via real key events, then step down with Enter.
+    vcx.simulate_keystrokes("m o t o r");
+    vcx.run_until_parked();
+    // Move caret manually to line 60,000 and click 下一个 via step_find_match to test button semantics too.
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            ws.tabs[0].editor_state.update(cx, |ed, cx| {
+                ed.set_selected_range(cursor_byte..cursor_byte, cx);
+            });
+            ws.step_find_match(1, window, cx);
+        });
+    });
+    draw(vcx);
+    let first = ws.read_with(vcx, |ws, cx| {
+        ws.tabs[0].editor_state.read(cx).selected_range()
+    });
+    assert!(
+        first.start >= cursor_byte - line.len() && first.start < cursor_byte + 3 * line.len(),
+        "first Next from line 60,000 must land near line 60,000 (match near {cursor_byte}), got {first:?}"
+    );
+
+    // Rapid repeated Next clicks must keep walking forward near line 60k, never jump to match #25.
+    vcx.update(|window, cx| {
+        ws.update(cx, |ws, cx| {
+            for _ in 0..10 {
+                ws.step_find_match(1, window, cx);
+            }
+        });
+    });
+    let after = ws.read_with(vcx, |ws, cx| {
+        ws.tabs[0].editor_state.read(cx).selected_range()
+    });
+    assert!(
+        after.start > first.end && after.start < cursor_byte + 20 * line.len(),
+        "11 Next steps from line 60,000 should advance ~11 matches, got {after:?}"
+    );
+    draw(vcx);
 }

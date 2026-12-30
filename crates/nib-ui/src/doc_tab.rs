@@ -113,7 +113,11 @@ impl DocTab {
                 .unwrap_or_else(|| p.display().to_string())
         });
         // Never build a temporary wrap tree before the editor knows its viewport.
-        let editor_state = cx.new(|cx| EditorState::new(window, cx).soft_wrap(false));
+        let editor_state = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .soft_wrap(false)
+                .searchable(false)
+        });
         let soft_wrap_flag = hscroll::new_soft_wrap_flag();
         hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);
         let preview_state = cx.new(|cx| {

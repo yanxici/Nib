@@ -209,6 +209,7 @@ pub(super) fn search(
 /// backward finds the last match ending at or before it. Both wrap at file end /
 /// start. Reuses the catalog checkpoints to scan at most one checkpoint stride
 /// plus the page window, so multi-million-hit logs never rescan from byte zero.
+#[cfg(test)]
 pub(super) fn search_anchored(
     text: RopeSlice<'_>,
     query: &str,
@@ -269,6 +270,113 @@ pub(super) fn search_from(
     search(text, query, match_case, Some(catalog), target, cancel)
 }
 
+/// Pure cursor-anchored forward step: first match starting at or after
+/// `from_byte`, wrapping to the very first match in the document if none exists
+/// below. Stops scanning at the first hit — never scans the whole file up front.
+pub(super) fn next_from(
+    text: RopeSlice<'_>,
+    query: &str,
+    match_case: bool,
+    from_byte: usize,
+    cancel: &AtomicBool,
+) -> Option<Range<usize>> {
+    if query.is_empty() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let start = boundary(text, from_byte);
+    let mut found = None;
+    scan(text, start, query, match_case, cancel, |_, hit| {
+        if let Some(hit) = hit {
+            found = Some(hit);
+            return false;
+        }
+        true
+    });
+    if found.is_none() && start > 0 && !cancel.load(Ordering::Relaxed) {
+        scan(text, 0, query, match_case, cancel, |_, hit| {
+            if let Some(hit) = hit {
+                found = Some(hit);
+                return false;
+            }
+            true
+        });
+    }
+    found
+}
+
+/// Pure cursor-anchored backward step: last match ending at or before
+/// `from_byte`, wrapping to the last match in the document if none qualifies.
+pub(super) fn prev_from(
+    text: RopeSlice<'_>,
+    query: &str,
+    match_case: bool,
+    from_byte: usize,
+    cancel: &AtomicBool,
+) -> Option<Range<usize>> {
+    if query.is_empty() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let from_byte = boundary(text, from_byte);
+    let mut last = None;
+    scan(text, 0, query, match_case, cancel, |_, hit| {
+        if let Some(hit) = hit {
+            // Hits are non-overlapping and ordered: once start >= from_byte,
+            // no later hit can end <= from_byte.
+            if hit.start >= from_byte {
+                return false;
+            }
+            if hit.end <= from_byte {
+                last = Some(hit);
+            }
+        }
+        true
+    });
+    if last.is_none() && !cancel.load(Ordering::Relaxed) {
+        scan(text, 0, query, match_case, cancel, |_, hit| {
+            if let Some(hit) = hit {
+                last = Some(hit);
+            }
+            true
+        });
+    }
+    last
+}
+
+/// Ordinal of a known match using catalog checkpoints; scans at most one
+/// checkpoint stride (2,500 hits) rather than the whole document.
+pub(super) fn ordinal_for_hit(
+    text: RopeSlice<'_>,
+    query: &str,
+    match_case: bool,
+    catalog: &Catalog,
+    target: &Range<usize>,
+    cancel: &AtomicBool,
+) -> Option<usize> {
+    if catalog.total == 0 || catalog.checkpoints.is_empty() {
+        return None;
+    }
+    let k = catalog
+        .checkpoints
+        .partition_point(|&c| c <= target.start)
+        .saturating_sub(1);
+    let base_off = catalog.checkpoints.get(k).copied().unwrap_or(0);
+    let mut ord = k * STRIDE;
+    let mut found = None;
+    scan(text, base_off, query, match_case, cancel, |_, hit| {
+        if let Some(hit) = hit {
+            if hit.start >= target.start {
+                if hit.start == target.start && hit.end == target.end {
+                    found = Some(ord);
+                }
+                return false;
+            }
+            ord += 1;
+        }
+        true
+    });
+    found
+}
+
 fn bracket_checkpoint(catalog: &Catalog, from_byte: usize) -> (usize, usize) {
     let k = match catalog.checkpoints.binary_search(&from_byte) {
         Ok(i) => i,
@@ -303,6 +411,7 @@ fn ordinal_from(
     Some(found.unwrap_or(0))
 }
 
+#[cfg(test)]
 fn ordinal_near(
     text: RopeSlice<'_>,
     query: &str,
@@ -424,5 +533,24 @@ mod anchor_tests {
         // Fresh query typing from inside a cursor position does not skip a match starting at cursor.
         let fresh = search_from((&rope).into(), "hit", true, None, 2, &cancel).unwrap();
         assert_eq!(fresh.current, 0);
+    }
+}
+
+#[cfg(test)]
+mod cursor_step_tests {
+    use super::*;
+    #[test]
+    fn cursor_steps_forward_backward_and_wrap_exactly() {
+        let text = "foo bar foo baz foo\n".repeat(20);
+        let cancel = AtomicBool::new(false);
+        let n = next_from(text.as_str().into(), "foo", true, 4, &cancel).unwrap();
+        assert_eq!(n, 8..11);
+        let p = prev_from(text.as_str().into(), "foo", true, n.start, &cancel).unwrap();
+        assert_eq!(p, 0..3);
+        let last = text.rfind("foo").unwrap();
+        let w = next_from(text.as_str().into(), "foo", true, last + 3, &cancel).unwrap();
+        assert_eq!(w, 0..3);
+        let wb = prev_from(text.as_str().into(), "foo", true, 0, &cancel).unwrap();
+        assert_eq!(wb.start, last);
     }
 }

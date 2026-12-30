@@ -16727,6 +16727,13 @@ impl InputBaseState<crate::input::EditorMode> {
         state
     }
 
+    /// Return the font and font size used by the display map so callers can
+    /// measure and prewarm character advances for off-thread soft wrapping.
+    pub fn wrap_font_and_size(&self) -> (gpui::Font, gpui::Pixels) {
+        let (font, size) = self.display_map.font();
+        (font.clone(), size)
+    }
+
     /// Install a plain-text snapshot built off-thread, without first flattening it into
     /// a SharedString. Like set_value, this resets selections and history. The host
     /// owns re-enabling soft wrap once the new document is installed.

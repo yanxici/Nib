@@ -223,6 +223,53 @@ pub fn render_status_bar(
                 .child(text)
         };
 
+        let wrap_available = !tab.is_large_read_only()
+            && !tab.is_streaming()
+            && (tab.view_mode != ViewMode::Live && tab.view_mode != ViewMode::Read
+                || !tab.is_markdown());
+        let wrap_on = crate::wrap_job::wrap_button_on(tab);
+        let wrap_tab_id = tab.id;
+        let wrap_pill = div()
+            .id(("status-word-wrap", wrap_tab_id))
+            .flex_none()
+            .px(px(7.))
+            .py(px(1.))
+            .rounded(px(RADIUS_SM - 1.))
+            .bg(if wrap_on {
+                alpha(p.accent, if p.dark { 0.20 } else { 0.13 })
+            } else {
+                alpha(p.chrome, 0.9)
+            })
+            .border_1()
+            .border_color(if wrap_on {
+                alpha(p.accent, 0.45)
+            } else {
+                p.hairline()
+            })
+            .font_family(FONT_MONO)
+            .text_size(px(TEXT_3XS))
+            .line_height(px(LINE_2XS))
+            .text_color(if wrap_on { p.accent } else { p.muted })
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .child(t(
+                lang,
+                if wrap_on {
+                    Key::WordWrapOn
+                } else {
+                    Key::WordWrapOff
+                },
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(tab) = this.tabs.iter().find(|t| t.id == wrap_tab_id)
+                    && !tab.is_read_only_surface()
+                    && !tab.is_streaming()
+                {
+                    crate::wrap_job::toggle(tab, window, cx);
+                    cx.notify();
+                }
+            }));
+
         div()
             .flex()
             .flex_none()
@@ -239,6 +286,7 @@ pub fn render_status_bar(
                         .when(tab.stats.reading_minutes > 0, |d| d.child(read_min))
                 })
                 .child(lines)
+                .when(wrap_available, |d| d.child(wrap_pill))
                 .child(badge(tab.encoding.label().into(), false))
                 .child(badge(tab.line_ending.label().into(), false))
                 .when(!tab.is_large_read_only(), |d| {

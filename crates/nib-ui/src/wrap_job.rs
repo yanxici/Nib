@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     sync::{
         Arc,
@@ -12,10 +13,11 @@ use std::{
 };
 
 use gpui::{AsyncApp, BackgroundExecutor};
-use gpui_base::input::{PrecomputedWrap, WrapBuildError};
+use gpui_base::input::{AsyncWrapSnapshot, PrecomputedWrap, WrapBuildError};
+use gpui_component::spinner::Spinner;
 use nib_app_core::NibSettings;
 use nib_ui_kit::{
-    i18n::{Key, Locale},
+    i18n::{Key, Locale, t},
     theme::Palette,
     ui_kit::*,
 };
@@ -23,12 +25,80 @@ use nib_ui_kit::{
 use crate::{WorkspaceView, doc_tab::DocTab};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
-const UI_SLICE: Duration = Duration::from_millis(5);
-const YIELD: Duration = Duration::from_millis(4);
+// Larger slices with short yields: UI fallback slices run at ~90% CPU efficiency
+// instead of spending half their time sleeping between tiny 5 ms slices.
+const UI_SLICE: Duration = Duration::from_millis(12);
+const YIELD: Duration = Duration::from_millis(1);
 
-// Match gpui-base's prepaint and incremental edit cutoffs.
+/// Match gpui-base's synchronous wrap cutoffs; larger documents build off-thread
+/// with prewarmed character widths and visible progress UI.
 fn small(bytes: usize, lines: usize) -> bool {
     bytes <= 32 * 1024 && lines <= 500
+}
+
+thread_local! {
+    static PREWARM_CACHE: RefCell<HashMap<(SharedString, u32), HashMap<char, f64>>> = RefCell::new(HashMap::new());
+}
+
+/// Common characters outside gpui-base's narrow ASCII/fullwidth CJK fast ranges
+/// (curly quotes, em/en dashes, ellipsis, middle dot, bullets, arrows, symbols,
+/// Greek and Latin accents). Without prewarming these land on the UI-thread
+/// DirectWrite fallback path on the first wrap of any Chinese document.
+const PREWARM_CHARS: &str = "“”‘’—–‒―…‥·•‧′″℃℉№§¶†‡※©®™°±×÷≠≈≤≥∞∑∏∫√π→←↑↓↔↗↘↙↖★☆✓✔✕✖✗■□▪▫●○◆◇€£¥₹₽₩₫₴฿αβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩéèêëàáâäåãçìíîïòóôöõúùûüñýÿÉÈÊËÀÁÂÄÅÃÇÌÍÎÏÒÓÔÖÕÚÙÛÜÑß";
+
+fn prewarm_snapshot(
+    snapshot: &mut AsyncWrapSnapshot,
+    font: Font,
+    font_size: Pixels,
+    ts: std::sync::Arc<gpui::TextSystem>,
+) {
+    let map = prewarm_char_map(font, font_size, ts);
+    snapshot.extend_known_chars(&map);
+}
+
+fn prewarm_char_map(
+    font: Font,
+    font_size: Pixels,
+    ts: std::sync::Arc<gpui::TextSystem>,
+) -> HashMap<char, f64> {
+    let ts = gpui::WindowTextSystem::new(ts);
+    let key = (font.family.clone(), f32::from(font_size).to_bits());
+    if let Some(cached) = PREWARM_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let mut map = HashMap::with_capacity(PREWARM_CHARS.chars().count());
+    for ch in PREWARM_CHARS.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let mut buf = [0u8; 4];
+        let slice = ch.encode_utf8(&mut buf);
+        let run = TextRun {
+            len: slice.len(),
+            font: font.clone(),
+            color: black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout = ts.layout_line(slice, font_size, &[run], None);
+        let w = f64::from(f32::from(layout.width));
+        let has_glyph = layout
+            .runs
+            .iter()
+            .any(|r| r.glyphs.iter().any(|g| g.id.0 != 0));
+        if w.is_finite() && w > 0. && has_glyph {
+            map.insert(ch, w);
+        }
+    }
+    PREWARM_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key, map.clone());
+    });
+    map
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,7 +108,6 @@ enum Mode {
     Auto,
     Prompt,
     Manual,
-    Cancelled,
     Budget,
 }
 
@@ -48,7 +117,7 @@ impl Mode {
             return Self::Off;
         }
         match self {
-            Self::Manual | Self::Cancelled | Self::Budget => self,
+            Self::Manual | Self::Budget => self,
             _ if bytes > 16 * 1024 * 1024 => Self::Prompt,
             _ => Self::Auto,
         }
@@ -80,7 +149,7 @@ impl Request {
     }
 
     fn shaping(&self, start: usize, done: usize, total: usize) {
-        let pct = start + done.min(total) * (95 - start) / total.max(1);
+        let pct = start + done.min(total) * (97 - start) / total.max(1);
         self.shaped.store(pct, Ordering::Relaxed);
     }
 }
@@ -90,6 +159,8 @@ pub struct WrapJob {
     revision: Cell<Option<u64>>,
     mode: Cell<Mode>,
     running: RefCell<Option<Running>>,
+    sticky_off: Cell<bool>,
+    last_global: Cell<Option<bool>>,
 }
 
 struct Running {
@@ -168,6 +239,9 @@ pub(crate) fn apply(
             .detach();
         }
     });
+    if tab.wrap_job.last_global.replace(Some(settings.word_wrap)) != Some(settings.word_wrap) {
+        tab.wrap_job.sticky_off.set(false);
+    }
     reconcile(tab, settings.word_wrap, Some(window), cx);
 }
 
@@ -184,6 +258,32 @@ fn disable(tab: &DocTab, mode: Mode, cx: &mut Context<WorkspaceView>) {
     });
 }
 
+/// State shown on the 自动换行 toggle button — matches exactly what toggle()
+/// treats as "currently on" (installed or building).
+pub(crate) fn wrap_button_on(tab: &DocTab) -> bool {
+    let job = &tab.wrap_job;
+    tab.soft_wrap_flag.get()
+        || (matches!(job.mode.get(), Mode::Auto | Mode::Manual) && job.running.borrow().is_some())
+}
+
+/// Toggle word wrap for one tab (used by the status-bar and toolbar buttons).
+/// Turning off is sticky per tab until toggled on again or global word_wrap is
+/// explicitly changed; turning on overrides the >16 MiB default prompt.
+pub(crate) fn toggle(tab: &DocTab, window: &mut Window, cx: &mut Context<WorkspaceView>) {
+    let job = &tab.wrap_job;
+    let active_or_running = tab.soft_wrap_flag.get()
+        || (matches!(job.mode.get(), Mode::Auto | Mode::Manual) && job.running.borrow().is_some());
+    if active_or_running {
+        job.sticky_off.set(true);
+        disable(tab, Mode::Off, cx);
+    } else {
+        job.sticky_off.set(false);
+        job.mode.set(Mode::Manual);
+        reconcile(tab, true, Some(window), cx);
+    }
+    cx.notify();
+}
+
 pub(crate) fn on_edit(tab: &DocTab, cx: &mut Context<WorkspaceView>) {
     if tab.wrap_job.mode.get() != Mode::Off {
         reconcile(tab, true, None, cx);
@@ -197,7 +297,8 @@ fn reconcile(
     cx: &mut Context<WorkspaceView>,
 ) {
     let job = &tab.wrap_job;
-    let enabled = enabled && !tab.is_read_only_surface() && !tab.is_streaming();
+    let enabled =
+        enabled && !job.sticky_off.get() && !tab.is_read_only_surface() && !tab.is_streaming();
     let (mode, tiny) = tab.editor_state.update(cx, |ed, cx| {
         job.revision.set(Some(ed.document_revision()));
         let dropped = ed.take_pending_dropped_wrap_trees();
@@ -258,7 +359,7 @@ fn queue(tab: &DocTab, cx: &mut Context<WorkspaceView>) {
     let id = tab.editor_state.entity_id();
     let text = tab.editor_state.read(cx).text();
     let request = Arc::new(Request::new(text.lines_len()));
-    let percent = Cell::new((text.len() >= 4 * 1024 * 1024).then_some(0));
+    let percent = Cell::new(Some(0));
     let token = request.clone();
     let timer = cx.background_executor().timer(DEBOUNCE);
     let task = cx.spawn(async move |ws, cx| {
@@ -270,11 +371,12 @@ fn queue(tab: &DocTab, cx: &mut Context<WorkspaceView>) {
         let Some(width) = width else {
             // An inactive tab may never have been laid out. Its first visible
             // banner render will re-arm this job; do not spin or guess a width.
-            let _ = ws.update(cx, |ws, _| {
+            let _ = ws.update(cx, |ws, cx| {
                 if let Some(tab) = find_tab(ws, id)
                     && !token.cancel.load(Ordering::Relaxed)
                 {
                     tab.wrap_job.running.borrow_mut().take();
+                    cx.notify();
                 }
             });
             return;
@@ -330,7 +432,14 @@ async fn build(
     use WrapBuildError::Canceled;
     let bg = cx.background_executor().clone();
     let snapshot = editor
-        .update(cx, |ed, cx| ed.prepare_async_wrap(width, cx))
+        .update(cx, |ed, cx| {
+            let mut snap = ed.prepare_async_wrap(width, cx);
+            if snap.is_fast_monospace() {
+                let (font, font_size) = ed.wrap_font_and_size();
+                prewarm_snapshot(&mut snap, font, font_size, cx.text_system().clone());
+            }
+            snap
+        })
         .map_err(|_| Canceled)?;
     let worker = bg.clone();
     if !snapshot.is_fast_monospace() {
@@ -449,41 +558,82 @@ pub(crate) fn banner(
         return None;
     }
     let job = &tab.wrap_job;
-    // Programmatic replacements can bypass the InputEvent::Change subscriber.
     if job.revision.get() != Some(tab.editor_state.read(cx).document_revision()) {
         on_edit(tab, cx);
     }
     let mode = job.mode.get();
-    let active = matches!(mode, Mode::Auto | Mode::Manual);
-    if active && !tab.soft_wrap_flag.get() && job.running.borrow().is_none() {
-        queue(tab, cx);
+
+    // Active build: always show an animated spinner + real progress bar + percentage.
+    if matches!(mode, Mode::Auto | Mode::Manual)
+        && let Some(run) = job.running.borrow().as_ref()
+    {
+        let pct = run.percent.get().unwrap_or(0);
+        let label = format!("{} {pct}%", t(lang, Key::WordWrapBuilding));
+        let id = tab.editor_state.entity_id();
+        return Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1p5()
+                .min_h(px(34.))
+                .bg(p.panel)
+                .border_b_1()
+                .border_color(p.hairline())
+                .text_size(px(12.))
+                .text_color(p.text)
+                .child(
+                    div()
+                        .flex_none()
+                        .child(Spinner::new().small().color(p.accent)),
+                )
+                .child(div().flex_none().child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .max_w(px(360.))
+                        .child(Progress::new(("nib-wrap-progress", tab.id)).value(pct as f32)),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new(("nib-wrap-cancel", tab.id))
+                        .ghost()
+                        .small()
+                        .label(t(lang, Key::UnsavedCancel))
+                        .on_click(cx.listener(move |ws, _, _, cx| {
+                            if let Some(tab) = find_tab(ws, id)
+                                && tab.wrap_job.running.borrow().is_some()
+                            {
+                                tab.wrap_job.sticky_off.set(true);
+                                disable(tab, Mode::Off, cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .into_any_element(),
+        );
     }
+
     let (label, action) = match mode {
-        Mode::Off => return None,
-        Mode::Auto | Mode::Manual => {
-            let pct = job.running.borrow().as_ref()?.percent.get()?;
-            (
-                format!("{} · {pct}%", lang.text(Key::SettingsWordWrap)),
-                lang.text(Key::UnsavedCancel),
-            )
-        }
-        Mode::Prompt | Mode::Cancelled | Mode::Budget => {
-            let label = match (mode, lang) {
-                (Mode::Prompt, Locale::ZhCn) => "文件超过 16 MiB，默认不自动换行。",
-                (Mode::Prompt, Locale::EnUs) => {
-                    "Word wrap is off by default for files over 16 MiB."
+        Mode::Prompt => (
+            match lang {
+                Locale::ZhCn => "文件超过 16 MiB，默认不自动换行。".to_owned(),
+                Locale::EnUs => "Word wrap is off by default for files over 16 MiB.".to_owned(),
+            },
+            t(lang, Key::WordWrapEnable).to_owned(),
+        ),
+        Mode::Budget => (
+            match lang {
+                Locale::ZhCn => "换行内存超出预算，已恢复横向滚动。".to_owned(),
+                Locale::EnUs => {
+                    "Wrap memory budget exceeded. Horizontal scrolling restored.".to_owned()
                 }
-                (Mode::Cancelled, Locale::ZhCn) => "已取消自动换行。",
-                (Mode::Cancelled, Locale::EnUs) => "Word wrap cancelled.",
-                (_, Locale::ZhCn) => "换行所需内存不足，已恢复横向滚动。",
-                (_, Locale::EnUs) => "Not enough memory to wrap. Horizontal scrolling restored.",
-            };
-            let action = match lang {
-                Locale::ZhCn => "仅此标签开启",
-                Locale::EnUs => "Wrap this tab",
-            };
-            (label.to_owned(), action)
-        }
+            },
+            t(lang, Key::WordWrapLabel).to_owned(),
+        ),
+        _ => return None,
     };
     let id = tab.editor_state.entity_id();
     Some(
@@ -493,7 +643,7 @@ pub(crate) fn banner(
             .items_center()
             .gap_2()
             .px_3()
-            .h(px(30.))
+            .h(px(32.))
             .bg(p.panel)
             .border_b_1()
             .border_color(p.hairline())
@@ -505,22 +655,10 @@ pub(crate) fn banner(
                     .ghost()
                     .small()
                     .label(action)
-                    .on_click(cx.listener(move |ws, _, _, cx| {
-                        let Some(tab) = find_tab(ws, id) else {
-                            return;
-                        };
-                        if tab.wrap_job.mode.get() != mode || tab.is_streaming() {
-                            return;
+                    .on_click(cx.listener(move |ws, _, window, cx| {
+                        if let Some(tab) = find_tab(ws, id) {
+                            toggle(tab, window, cx);
                         }
-                        if active {
-                            if tab.wrap_job.running.borrow().is_some() {
-                                disable(tab, Mode::Cancelled, cx);
-                            }
-                        } else {
-                            tab.wrap_job.mode.set(Mode::Manual);
-                            queue(tab, cx);
-                        }
-                        cx.notify();
                     })),
             )
             .into_any_element(),
@@ -547,10 +685,9 @@ mod tests {
         assert_eq!(Mode::Prompt.request(true, LIMIT), Mode::Auto);
         assert_eq!(Mode::Manual.request(true, LIMIT + 1), Mode::Manual);
         assert_eq!(Mode::Off.request(true, LIMIT + 1), Mode::Prompt);
-        for paused in [Mode::Cancelled, Mode::Budget] {
-            assert_eq!(paused.request(true, LIMIT), paused);
-            assert_eq!(paused.request(false, LIMIT), Mode::Off);
-        }
+        let paused = Mode::Budget;
+        assert_eq!(paused.request(true, LIMIT), paused);
+        assert_eq!(paused.request(false, LIMIT), Mode::Off);
         assert_eq!(Mode::Manual.request(false, LIMIT + 1), Mode::Off);
     }
 
@@ -617,7 +754,7 @@ mod tests {
                     .unwrap()
                     .request
                     .clone();
-                disable(tab, Mode::Cancelled, cx);
+                disable(tab, Mode::Off, cx);
                 assert!(!tab.editor_state.read(cx).is_soft_wrap());
                 assert!(!tab.soft_wrap_flag.get());
                 token
@@ -736,5 +873,259 @@ mod tests {
         let proportional = Request::new(500);
         proportional.shaping(0, 250, 500);
         assert!((40..50).contains(&proportional.percent()));
+    }
+    #[gpui::test]
+    fn prewarmed_common_punctuation_stays_on_background_fast_pass(cx: &mut gpui::TestAppContext) {
+        let (ws, vcx) = crate::tests::open_workspace(cx);
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.new_document(window, cx);
+                let ed = ws.tabs[0].editor_state.clone();
+                ed.update(cx, |ed, cx| {
+                    let (font, font_size) = ed.wrap_font_and_size();
+                    let map = prewarm_char_map(font.clone(), font_size, cx.text_system().clone());
+                    for ch in ['“', '”', '—', '…', '·'] {
+                        assert!(
+                            map.get(&ch).is_some_and(|w| *w > 0.),
+                            "prewarm must measure {ch}"
+                        );
+                    }
+                    let text =
+                        "段落包含“中文引号”——破折号……省略号与间隔号·测试换行效果\n".repeat(300);
+                    ed.set_value(text, window, cx);
+                    let mut snap = ed.prepare_async_wrap(px(320.), cx);
+                    prewarm_snapshot(&mut snap, font, font_size, cx.text_system().clone());
+                    let progress = AtomicUsize::new(0);
+                    let cancel = AtomicBool::new(false);
+                    let built = snap.build_checked(&progress, &cancel).ok().unwrap();
+                    assert_eq!(
+                        built.fallback_remaining(),
+                        0,
+                        "prewarmed quotes/dashes must not go to UI fallback"
+                    );
+                });
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn wrap_toggle_button_and_progress_banner_for_small_files(cx: &mut gpui::TestAppContext) {
+        let (ws, vcx) = crate::tests::open_workspace(cx);
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.settings.word_wrap = true;
+                ws.new_document(window, cx);
+                ws.set_active_view_mode(nib_app_core::ViewMode::Source, window, cx);
+                let text = "中文换行测试内容 padding padding padding\n".repeat(12_000); // ~450 KB -> async queue
+                ws.tabs[0].set_content(text, true, window, cx);
+                let tab = &ws.tabs[0];
+                wrap_job_set_for_test(tab, false, window, cx);
+                assert!(!tab.editor_state.read(cx).is_soft_wrap());
+                // Toggle ON via the same entry point as the 自动换行 button.
+                toggle(tab, &mut *window, cx);
+                assert!(
+                    tab.wrap_job.running.borrow().is_some(),
+                    "async wrap should be running for >sync-threshold doc"
+                );
+                let p = nib_ui_kit::theme::Palette::current(cx);
+                let lang = nib_ui_kit::i18n::Locale::ZhCn;
+                assert!(
+                    banner(tab, p, lang, cx).is_some(),
+                    "progress banner (spinner + progress bar) must be visible for <4 MiB jobs too"
+                );
+                // Toggling OFF cancels the job and disables wrap; subsequent edits must not re-enable.
+                toggle(tab, &mut *window, cx);
+                assert!(tab.wrap_job.running.borrow().is_none());
+                assert!(!tab.soft_wrap_flag.get());
+                assert!(!tab.editor_state.read(cx).is_soft_wrap());
+                on_edit(tab, cx);
+                assert!(
+                    !tab.soft_wrap_flag.get(),
+                    "per-tab off choice must survive edits"
+                );
+            })
+        });
+    }
+
+    fn wrap_job_set_for_test(
+        tab: &DocTab,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceView>,
+    ) {
+        let settings = NibSettings {
+            word_wrap: enabled,
+            ..Default::default()
+        };
+        apply(tab, &settings, window, cx);
+    }
+
+    #[gpui::test]
+    fn bench_prewarmed_chinese_wrap_realistic_prose(cx: &mut gpui::TestAppContext) {
+        if std::env::var_os("NIB_BENCH_WRAP").is_none() {
+            return;
+        }
+        let (ws, vcx) = crate::tests::open_workspace(cx);
+        let line = "2026-12-30T18:00:00 INFO 用户“张三”登录系统——会话建立成功……本次请求耗时 42 ms，状态码 200 · 正常\n";
+        let mut text = String::new();
+        while text.len() < 8 * 1024 * 1024 {
+            text.push_str(line);
+        }
+        let (old_fallback, pre_fallback, build_ms) = vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.new_document(window, cx);
+                let ed = ws.tabs[0].editor_state.clone();
+                ed.update(cx, |ed, cx| {
+                    ed.set_value(text.clone(), window, cx);
+                    let (font, font_size) = ed.wrap_font_and_size();
+                    let ts = cx.text_system().clone();
+                    let p1 = AtomicUsize::new(0);
+                    let c1 = AtomicBool::new(false);
+                    let old_built = ed
+                        .prepare_async_wrap(px(700.), cx)
+                        .build_checked(&p1, &c1)
+                        .ok()
+                        .unwrap();
+                    let old_fb = old_built.fallback_remaining();
+                    drop(old_built);
+                    let mut snap = ed.prepare_async_wrap(px(700.), cx);
+                    prewarm_snapshot(&mut snap, font, font_size, ts);
+                    let t0 = std::time::Instant::now();
+                    let built = snap
+                        .build_checked(&AtomicUsize::new(0), &AtomicBool::new(false))
+                        .ok()
+                        .unwrap();
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let new_fb = built.fallback_remaining();
+                    (old_fb, new_fb, ms)
+                })
+            })
+        });
+        eprintln!(
+            "8 MiB CJK prose ({} lines): old fallback rows = {}, prewarmed fallback rows = {}, prewarmed bg build = {:.1} ms",
+            text.lines().count(),
+            old_fallback,
+            pre_fallback,
+            build_ms
+        );
+
+        // End-to-end through toggle -> queue -> background build + slices -> install
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.settings.word_wrap = false;
+                ws.tabs[0].set_rope_content(Rope::from(text.as_str()), window, cx);
+                ws.tabs[0].view_mode = nib_app_core::ViewMode::Source;
+                ws.left_panel = None;
+                apply(&ws.tabs[0], &ws.settings, window, cx);
+                assert!(!ws.tabs[0].soft_wrap_flag.get());
+            });
+            window.draw(cx).clear(cx);
+        });
+        let t1 = std::time::Instant::now();
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                crate::wrap_job::toggle(&ws.tabs[0], window, cx)
+            });
+        });
+        for _ in 0..500 {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            if ws.read_with(vcx, |ws, _| ws.tabs[0].soft_wrap_flag.get()) {
+                break;
+            }
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(5));
+        }
+        let e2e = t1.elapsed().as_secs_f64() * 1000.0;
+        let installed = ws.read_with(vcx, |ws, _| ws.tabs[0].soft_wrap_flag.get());
+        eprintln!(
+            "8 MiB end-to-end toggle->installed wrap = {:.1} ms (installed={installed})",
+            e2e
+        );
+    }
+}
+
+#[cfg(test)]
+mod wrap_visual_model_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn toggle_wrap_visually_expands_display_rows_on_long_lines(cx: &mut gpui::TestAppContext) {
+        let (ws, vcx) = crate::tests::open_workspace(cx);
+        let line = "0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ “中文引号测试内容” —— breakable words for wrapping\n";
+        let mut text = String::new();
+        for _ in 0..400 {
+            text.push_str(line);
+        } // ~52 KB -> async wrap path
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                ws.settings.word_wrap = false;
+                ws.new_document(window, cx);
+                ws.tabs[0].view_mode = nib_app_core::ViewMode::Source;
+                ws.tabs[0].set_rope_content(Rope::from(text.as_str()), window, cx);
+                apply(&ws.tabs[0], &ws.settings, window, cx);
+                assert!(!ws.tabs[0].editor_state.read(cx).is_soft_wrap());
+            });
+            window.draw(cx).clear(cx);
+        });
+        // Make viewport narrow so 119-char lines must wrap.
+        vcx.simulate_resize(size(px(560.), px(600.)));
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let before_rows = vcx.update(|_window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                let ed = ws.tabs[0].editor_state.read(cx);
+                (
+                    ed.display_map().display_row_count(),
+                    ed.text().lines_len(),
+                    ed.desired_wrap_width(),
+                    ed.active_wrap_width(),
+                )
+            })
+        });
+        eprintln!(
+            "BEFORE wrap: display_rows={} lines={} desired_w={:?} active_w={:?}",
+            before_rows.0, before_rows.1, before_rows.2, before_rows.3
+        );
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| toggle(&ws.tabs[0], window, cx));
+        });
+        for _ in 0..300 {
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            if ws.read_with(vcx, |ws, _| ws.tabs[0].soft_wrap_flag.get()) {
+                break;
+            }
+            vcx.background_executor
+                .advance_clock(Duration::from_millis(10));
+        }
+        vcx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let after = vcx.update(|_window, cx| {
+            ws.read_with(cx, |ws, cx| {
+                let ed = ws.tabs[0].editor_state.read(cx);
+                (
+                    ed.is_soft_wrap(),
+                    ed.display_map().display_row_count(),
+                    ed.text().lines_len(),
+                    ed.desired_wrap_width(),
+                    ed.active_wrap_width(),
+                )
+            })
+        });
+        eprintln!(
+            "AFTER wrap: soft_wrap={} display_rows={} lines={} desired_w={:?} active_w={:?}",
+            after.0, after.1, after.2, after.3, after.4
+        );
+        assert!(
+            after.0 && after.1 > after.2 * 2,
+            "wrap must produce multiple visual rows per line, got {after:?}"
+        );
     }
 }
