@@ -2,7 +2,7 @@
 
 **极简、克制的 Markdown 与大文本工作台**
 
-`v0.3.5` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.3.6` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 简体中文 · [English](README.en.md)
 
@@ -13,7 +13,7 @@ v0.2.0 围绕「安静的写作体验」重构：Markdown 提供即时、分栏�
 ## 为什么是 Nib
 
 - **原生 GPU 渲染，不是套壳。** 纯 Rust + GPUI（`gpui 0.3` / `gpui-component 1.0`），基于 Direct3D 11 直接绘制，无 Electron、无 WebView。
-- **Markdown 优先，克制安静。** Typora 风格块级即时渲染、分栏对照、居中阅读纸面与 Tree-sitter 语法高亮源码编辑器，写作用一种视图，校对换另一种视图。
+- **Markdown 优先，克制安静。** Typora 风格块级即时渲染、分栏对照、居中阅读纸面与 syntect 语法高亮源码编辑器，写作用一种视图，校对换另一种视图。
 - **大文件不虚。** 512 KB–256 MiB 采用 256 KB 分块流式编辑器：2 MiB 以上直接写入 Rope（后台追加不进撤销栈、不重置选区，边加载边编辑也不丢尾部内容）；多个可编辑标签合计超过 512 MiB 软预算时新文件自动回退只读 mmap。
 - **WPS / Office 顺滑可读。** 除 PDF 外，自动以纯 Rust 提取 `.wps/.et/.dps/.ofd/.doc/.docx/.xls/.xlsx/.ppt/.pptx/.odt/.rtf` 纯文本按记事本模式阅读（保存自动另存为 `.txt`，不覆盖原文件）；PDF 与其他二进制自动走安全决策卡片与虚拟化十六进制查看器，绝不卡死出乱码。
 - **Windows 中文排版打磨。** 通过 `vendor/` 最小补丁实现 DirectWrite 2D 对称抗锯齿、ClearType 对比度钳制、现代中文字体回退链与 500/600 字重保留。
@@ -27,7 +27,7 @@ v0.2.0 围绕「安静的写作体验」重构：Markdown 提供即时、分栏�
 | **大文件与格式** | 512 KB–256 MiB 256 KB 流式编辑（2 MiB 以上 Rope 直存、多标签 512 MiB 编辑软预算、超限或 >256 MiB 回退只读）；零拷贝 mmap（Windows `CreateFileMappingW` + 稀疏行索引 + `uniform_list` 双轴虚拟滚动）；分块原子保存与外部改动检测；WPS / Office / ODF / OFD / RTF 纯文本直读；PDF/二进制安全卡片与虚拟化十六进制查看；UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030；保留 CRLF/LF |
 | **外观与主题** | 4×2 明暗配色（翡翠绿 Emerald、极简黑白 Mono、护眼纸感 Solarized、暗夜紫粉 Dracula）；可选液态玻璃外壳；中/英双语实时切换 |
 | **编辑器与工具** | 光标向下查找替换（`F3` / `Shift+F3`、跨 5,000 条窗口导航、替换不自我匹配）、可取消异步自动换行、长行窗口化渲染、专注模式、导出独立 HTML、可自定义快捷键、拖放文件打开、内置写作指南（`--sample`）、应用内自动更新（原生 WinHTTP + SHA-256 校验，支持安装版与便携版升级） |
-| **渲染与性能** | GPUI + Direct3D 11；Tree-sitter 语法高亮；DirectWrite 2D 对称抗锯齿与中文字体回退；最小化时 DXGI 显存回收 |
+| **渲染与性能** | GPUI + Direct3D 11；syntect 语法高亮；DirectWrite 2D 对称抗锯齿与中文字体回退；最小化时 DXGI 显存回收 |
 
 ## Markdown 视图模式
 
@@ -36,7 +36,7 @@ v0.2.0 围绕「安静的写作体验」重构：Markdown 提供即时、分栏�
 | **即时（Live）** | Typora 风格块级即时渲染。点击任意段落、标题、表格或代码块即可原地编辑，按 `Esc` 返回渲染态；支持 YAML Frontmatter 卡片、本地相对路径图片与可点击任务列表复选框（写回源文件）。 |
 | **分栏（Split）** | 左侧语法高亮源码，右侧实时渲染预览。 |
 | **阅读（Read）** | 居中阅读纸面，支持划词复制与任务复选框交互。 |
-| **源码（Source）** | 纯文本 / 代码编辑器，Tree-sitter 语法高亮。 |
+| **源码（Source）** | 纯文本 / 代码编辑器，syntect 语法高亮。 |
 
 ## 外观、主题与设置
 
@@ -65,7 +65,7 @@ v0.2.0 围绕「安静的写作体验」重构：Markdown 提供即时、分栏�
 ## 技术架构
 
 - **语言与运行时**：Rust（Edition 2024）+ GPUI（`gpui 0.3` / `gpui-component 1.0`），Direct3D 11 原生 GPU 渲染，无 Electron、无 WebView。
-- **语法高亮**：Tree-sitter 覆盖 Markdown、Rust、JavaScript、TypeScript、TSX、Python、TOML、YAML、C、C++、Bash、HTML、CSS、SQL、Go、Diff。
+- **语法高亮**：`syntect` + `two-face` 覆盖约 200 种语言（含 Markdown、Rust、JavaScript、TypeScript、TSX、Python、TOML、YAML、C、C++、Bash、HTML、CSS、SQL、Go、Diff 等）。
 - **本地大文件编辑器补丁**（`vendor/gpui-base`）：基于 `gpui-base 1.0.0`（Apache-2.0），合入 Portix 4.0.0–4.0.2 的 5 组编辑器补丁（MIT，`vendor/gpui-base/LICENSE-PORTIX-MIT`）及 Nib 专用的 Rope 快照安装接口。
 - **Windows 底层补丁**：
   - `vendor/gpui_platform_windows`：DirectWrite 2D 对称抗锯齿、ClearType 对比度钳制、现代中文字体回退链、保留 500/600 字重。

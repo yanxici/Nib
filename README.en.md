@@ -2,7 +2,7 @@
 
 **A minimal, restrained Markdown and large-text workbench**
 
-`v0.3.5` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.3.6` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 [简体中文](README.md) · English
 
@@ -13,7 +13,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 ## Why Nib
 
 - **Native GPU rendering, not a wrapper.** Pure Rust + GPUI (`gpui 0.3` / `gpui-component 1.0`) on Direct3D 11. No Electron, no WebView.
-- **Markdown-first and quiet.** Typora-inspired block-level live preview, split preview, centered reading paper, and a Tree-sitter-highlighted source editor. Write in one view, proofread in another.
+- **Markdown-first and quiet.** Typora-inspired block-level live preview, split preview, centered reading paper, and a syntect-highlighted source editor. Write in one view, proofread in another.
 - **Serious about large files.** Files between 512 KB and 256 MiB stream in 256 KB chunks straight into the editable editor. Above 2 MiB, text lives in a single Rope (silent appends never touch undo or the caret, and editing mid-load never loses the tail). A 512 MiB multi-tab soft budget falls back to read-only mmap when exceeded.
 - **WPS & Office plain-text reading.** Pure-Rust extraction opens `.wps/.et/.dps/.ofd/.doc/.docx/.xls/.xlsx/.ppt/.pptx/.odt/.rtf` directly as clean Notepad-style plain text (Save exports as `.txt` without touching the original binary), while PDF and binary files open cleanly on a guard card with system-app launch and virtualized Hex inspection.
 - **Polished Windows CJK typography.** Minimal `vendor/` patches add DirectWrite 2D symmetric antialiasing, ClearType contrast clamping, a modern CJK fallback chain, and preserved 500/600 font weights.
@@ -27,7 +27,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | **Large files & formats** | 512 KB–256 MiB 256 KB streaming editor (single-Rope storage above 2 MiB, 512 MiB multi-tab soft budget, read-only fallback for over-budget or >256 MiB files); zero-copy mmap (`CreateFileMappingW` + sparse line index + dual-axis `uniform_list`); chunked atomic saves with external-change checks; pure-Rust WPS / Office / ODF / OFD / RTF plain-text reader; PDF/binary guard card & virtualized Hex viewer; UTF-8 / UTF-8 BOM / UTF-16 LE/BE / GB18030; CRLF/LF preserved |
 | **Appearance and themes** | 4×2 light/dark palettes (Emerald, Mono, Solarized, Dracula); optional Liquid Glass shell; live `zh-CN` / `en-US` switching |
 | **Editing and tools** | In-document find and replace, focus mode, standalone HTML export, customizable shortcuts, drag-and-drop file opening, built-in writing guide (`--sample`), in-app auto-updater (native WinHTTP + SHA-256 verification for installer & portable builds) |
-| **Rendering and performance** | GPUI + Direct3D 11; Tree-sitter syntax highlighting; DirectWrite 2D symmetric antialiasing and CJK font fallback; DXGI GPU memory trim on minimize |
+| **Rendering and performance** | GPUI + Direct3D 11; syntect syntax highlighting; DirectWrite 2D symmetric antialiasing and CJK font fallback; DXGI GPU memory trim on minimize |
 
 ## Markdown view modes
 
@@ -36,7 +36,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 | **Live** | Typora-style block-level live preview. Click any paragraph, heading, table, or code block to edit in place and press `Esc` to return to rendered mode; supports YAML Frontmatter cards, local relative-path images, and clickable task-list checkboxes that write back to the source file. |
 | **Split** | Syntax-highlighted Markdown source on the left and synchronized live preview on the right. |
 | **Read** | Centered reading paper with selection copy and interactive task checkboxes. |
-| **Source** | Plain text / code editor with Tree-sitter syntax highlighting. |
+| **Source** | Plain text / code editor with syntect syntax highlighting. |
 
 ## Appearance, themes, and settings
 
@@ -65,7 +65,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 ## Architecture and tech stack
 
 - **Language and runtime**: Rust (Edition 2024) + GPUI (`gpui 0.3` / `gpui-component 1.0`), native Direct3D 11 GPU rendering, no Electron, no WebView.
-- **Syntax highlighting**: Tree-sitter for Markdown, Rust, JavaScript, TypeScript, TSX, Python, TOML, YAML, C, C++, Bash, HTML, CSS, SQL, Go, and Diff.
+- **Syntax highlighting**: `syntect` + `two-face` (~200 languages including Markdown, Rust, JavaScript, TypeScript, TSX, Python, TOML, YAML, C, C++, Bash, HTML, CSS, SQL, Go, and Diff).
 - **Windows low-level patches**:
   - `vendor/gpui_platform_windows`: DirectWrite 2D symmetric antialiasing, ClearType contrast clamping, modern CJK font fallback chain, and preserved 500/600 font weights.
   - `vendor/gpui_renderer_d3d11`: DXGI GPU memory trim on minimize.

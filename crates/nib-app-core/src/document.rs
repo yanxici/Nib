@@ -20,7 +20,7 @@ pub const ASYNC_LOAD_THRESHOLD_BYTES: usize = 512 * 1024;
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 /// Markdown files above 512 KB default to Source view to keep opening instantaneous.
 pub const LARGE_MARKDOWN_SOURCE_BYTES: usize = 512 * 1024;
-/// Editable files above 2 MB disable Tree-sitter syntax parsing for fast editor opening.
+/// Editable files above 2 MB disable syntax highlighting for fast editor opening.
 pub const DISABLE_SYNTAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
 /// Text files above 256 MiB open in the read-only mmap viewer.
 pub const LARGE_FILE_READ_ONLY_BYTES: usize = 256 * 1024 * 1024;

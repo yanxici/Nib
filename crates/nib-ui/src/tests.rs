@@ -2662,3 +2662,63 @@ fn opening_forwarded_files_reuses_existing_window_tabs_and_skips_duplicates(
         });
     });
 }
+
+#[gpui::test]
+fn syntect_highlights_supported_languages_and_folds_braces(cx: &mut TestAppContext) {
+    let dir = TempDir::new("syntect-langs");
+    let cases = [
+        ("a.md", "# Title\n```rust\nfn main() {}\n```\n"),
+        ("a.rs", "fn main() {\n    let x = 42;\n}\n"),
+        ("a.js", "function f() {\n  return 1;\n}\n"),
+        ("a.ts", "export const n: number = 1;\n"),
+        ("a.tsx", "export const C = () => <div>hi</div>;\n"),
+        ("a.py", "def f():\n    return 1\n"),
+        ("a.json", "{\n  \"k\": 1\n}\n"),
+        ("a.toml", "[pkg]\nname = \"nib\"\n"),
+        ("a.yaml", "key: value\n"),
+        ("a.c", "int main() {\n    return 0;\n}\n"),
+        ("a.cpp", "int main() {\n    return 0;\n}\n"),
+        ("a.sh", "echo hello\n"),
+        ("a.html", "<div>hello</div>\n"),
+        ("a.css", "body {\n  color: red;\n}\n"),
+        ("a.sql", "SELECT id FROM users WHERE id = 1;\n"),
+        ("a.go", "package main\nfunc main() {\n}\n"),
+        ("a.diff", "--- a\n+++ b\n+added\n"),
+        ("a.txt", "plain {\n  text\n}\n"),
+    ];
+
+    let (ws, vcx) = open_workspace(cx);
+    for (name, body) in cases {
+        let path = dir.path.join(name);
+        fs::write(&path, body).unwrap();
+        vcx.update(|window, cx| {
+            ws.update(cx, |this, cx| {
+                assert!(this.open_file_path(path.clone(), window, cx), "open {name}");
+            });
+        });
+        vcx.run_until_parked();
+        draw(vcx);
+
+        vcx.update(|_, cx| {
+            ws.read_with(cx, |this, cx| {
+                let tab = &this.tabs[this.active_tab.unwrap()];
+                let ed = tab.editor_state.read(cx);
+                let folds = ed.fold_candidates();
+                if name == "a.rs"
+                    || name == "a.c"
+                    || name == "a.cpp"
+                    || name == "a.js"
+                    || name == "a.css"
+                {
+                    assert!(
+                        !folds.is_empty(),
+                        "expected brace fold candidates for {name}"
+                    );
+                }
+                if name == "a.txt" {
+                    assert!(folds.is_empty(), "plain text must not attach a highlighter");
+                }
+            });
+        });
+    }
+}
