@@ -3,7 +3,7 @@
   #define MyAppVersion AppVersion
 #else
   #ifndef MyAppVersion
-    #define MyAppVersion "0.3.6"
+    #define MyAppVersion "0.3.7"
   #endif
 #endif
 #ifndef ExeSource

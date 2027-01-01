@@ -2709,10 +2709,13 @@ fn syntect_highlights_supported_languages_and_folds_braces(cx: &mut TestAppConte
                     || name == "a.cpp"
                     || name == "a.js"
                     || name == "a.css"
+                    || name == "a.md"
+                    || name == "a.py"
+                    || name == "a.json"
                 {
                     assert!(
                         !folds.is_empty(),
-                        "expected brace fold candidates for {name}"
+                        "expected structural fold candidates for {name}"
                     );
                 }
                 if name == "a.txt" {

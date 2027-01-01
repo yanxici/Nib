@@ -10,6 +10,7 @@ mod sample;
 mod shortcuts_state;
 mod sidebar;
 mod status_bar;
+mod syntax;
 mod title_bar;
 mod updater_ui;
 mod welcome;

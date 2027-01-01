@@ -187,9 +187,11 @@ impl DocTab {
         });
         // Never build a temporary wrap tree before the editor knows its viewport.
         let editor_state = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut ed = EditorState::new(window, cx)
                 .soft_wrap(false)
-                .searchable(false)
+                .searchable(false);
+            ed.set_highlighter_factory(crate::syntax::highlighter_factory(), cx);
+            ed
         });
         let soft_wrap_flag = hscroll::new_soft_wrap_flag();
         hscroll::install_editor_scrollbar(&editor_state, soft_wrap_flag.clone(), cx);

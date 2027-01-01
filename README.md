@@ -2,7 +2,7 @@
 
 **极简、克制的 Markdown 与大文本工作台**
 
-`v0.3.6` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.3.7` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 简体中文 · [English](README.en.md)
 
@@ -65,7 +65,7 @@ v0.2.0 围绕「安静的写作体验」重构：Markdown 提供即时、分栏�
 ## 技术架构
 
 - **语言与运行时**：Rust（Edition 2024）+ GPUI（`gpui 0.3` / `gpui-component 1.0`），Direct3D 11 原生 GPU 渲染，无 Electron、无 WebView。
-- **语法高亮**：`syntect` + `two-face` 覆盖约 200 种语言（含 Markdown、Rust、JavaScript、TypeScript、TSX、Python、TOML、YAML、C、C++、Bash、HTML、CSS、SQL、Go、Diff 等）。
+- **语法高亮与折叠**：`syntect` + `two-face` 覆盖约 200 种语言（含 Markdown、Rust、JavaScript、TypeScript、TSX、Python、TOML、YAML、C、C++、Bash、HTML、CSS、SQL、Go、Diff 等）；Nib 内置每 64 行检查点增量解析、结构化折叠（Markdown frontmatter / 标题 / 代码围栏、Python / YAML 缩进、注释与 Rust 生命周期感知大括号折叠）及轻量字符串/注释上下文判定。
 - **本地大文件编辑器补丁**（`vendor/gpui-base`）：基于 `gpui-base 1.0.0`（Apache-2.0），合入 Portix 4.0.0–4.0.2 的 5 组编辑器补丁（MIT，`vendor/gpui-base/LICENSE-PORTIX-MIT`）及 Nib 专用的 Rope 快照安装接口。
 - **Windows 底层补丁**：
   - `vendor/gpui_platform_windows`：DirectWrite 2D 对称抗锯齿、ClearType 对比度钳制、现代中文字体回退链、保留 500/600 字重。

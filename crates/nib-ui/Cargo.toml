@@ -17,6 +17,10 @@ serde.workspace = true
 serde_json.workspace = true
 unicode-width.workspace = true
 memchr.workspace = true
+regex.workspace = true
+# Match the exact versions already pulled by gpui-component (zero extra download/duplication).
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "=0.4.5", default-features = false, features = ["syntect-fancy"] }
 # Match the byte-indexed Rope used by gpui-base, not nib-core's 1.x Rope.
 ropey = "=2.0.0-beta.1"
 

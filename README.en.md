@@ -2,7 +2,7 @@
 
 **A minimal, restrained Markdown and large-text workbench**
 
-`v0.3.6` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.3.7` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 [简体中文](README.md) · English
 
@@ -65,7 +65,7 @@ v0.2.0 rebuilds around a quiet writing experience: four Markdown views (Live, Sp
 ## Architecture and tech stack
 
 - **Language and runtime**: Rust (Edition 2024) + GPUI (`gpui 0.3` / `gpui-component 1.0`), native Direct3D 11 GPU rendering, no Electron, no WebView.
-- **Syntax highlighting**: `syntect` + `two-face` (~200 languages including Markdown, Rust, JavaScript, TypeScript, TSX, Python, TOML, YAML, C, C++, Bash, HTML, CSS, SQL, Go, and Diff).
+- **Syntax highlighting & folding**: `syntect` + `two-face` (~200 languages including Markdown, Rust, JavaScript, TypeScript, TSX, Python, TOML, YAML, C, C++, Bash, HTML, CSS, SQL, Go, and Diff), enhanced with Nib's 64-line checkpoint incremental parser, structural folding (Markdown frontmatter/headings/fences, Python/YAML indentation, comment- and Rust-lifetime-aware brace folding), and lightweight string/comment syntax context detection.
 - **Windows low-level patches**:
   - `vendor/gpui_platform_windows`: DirectWrite 2D symmetric antialiasing, ClearType contrast clamping, modern CJK font fallback chain, and preserved 500/600 font weights.
   - `vendor/gpui_renderer_d3d11`: DXGI GPU memory trim on minimize.

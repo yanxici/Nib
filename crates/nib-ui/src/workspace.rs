@@ -183,6 +183,7 @@ impl WorkspaceView {
         deduplicate_shortcuts(&mut settings.shortcuts);
         let session = SessionState::load();
         Palette::apply(&settings, window, cx);
+        crate::syntax::install_language_provider(cx);
         let lang = Locale::parse(&settings.locale);
 
         let file_filter_input = cx.new(|cx| {
