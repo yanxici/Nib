@@ -231,6 +231,7 @@ pub fn icon_button_sized(
         .tooltip(tip)
 }
 
+#[allow(dead_code)]
 pub fn ghost_action_pill(
     id: impl Into<ElementId>,
     p: Palette,

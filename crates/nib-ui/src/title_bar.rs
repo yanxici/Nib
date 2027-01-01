@@ -118,23 +118,34 @@ pub fn render_title_bar(
     // Brand mark, app name and separator: never shrink or truncate.
     let brand = controls()
         .gap(px(7.))
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.active_tab = None;
-                cx.notify();
-            }),
-        )
-        .child(brand_mark(p, 20., BrandVariant::Subtle))
         .child(
             div()
-                .text_size(px(TEXT_SM))
-                .line_height(px(20.))
-                .font_weight(WEIGHT_SEMIBOLD)
-                .text_color(p.text)
-                .whitespace_nowrap()
-                .child(t(lang, Key::AppName)),
+                .id("nib-brand-home")
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .px(px(4.))
+                .py(px(2.))
+                .rounded(px(RADIUS_MD))
+                .cursor_pointer()
+                .hover(move |s| s.bg(alpha(p.hover, 0.72)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.active_tab = None;
+                        cx.notify();
+                    }),
+                )
+                .child(brand_mark(p, 20., BrandVariant::Subtle))
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .line_height(px(20.))
+                        .font_weight(WEIGHT_SEMIBOLD)
+                        .text_color(p.text)
+                        .whitespace_nowrap()
+                        .child(t(lang, Key::AppName)),
+                ),
         )
         .child(div().flex_none().w(px(1.)).h(px(14.)).bg(p.hairline()));
 
@@ -191,33 +202,47 @@ pub fn render_title_bar(
                     }
                 }),
             };
-            let tone = if is_loading
+            let reduce_motion = cx.reduce_motion();
+            let status_dot_tone = if is_loading
                 || is_streaming
                 || tab.is_large_read_only()
                 || tab.is_hex_inspect()
                 || (is_extracted && !tab.dirty)
             {
-                p.info
+                Some(p.info)
             } else if tab.is_unsupported() || tab.dirty {
-                p.warning
+                Some(p.warning)
             } else {
-                p.success
+                None
             };
-            let ico = if is_loading || is_streaming {
-                Ico::LoaderCircle
-            } else if tab.is_unsupported() {
-                Ico::FileExclamationPoint
-            } else if tab.is_hex_inspect() {
-                Ico::Binary
-            } else if tab.is_large_read_only() {
-                Ico::Scroll
-            } else if is_extracted {
-                Ico::FileText
-            } else if tab.is_markdown() {
-                Ico::BookOpen
+            let ico_color = mix_hsla(p.muted, p.accent, selection);
+            let tab_icon: AnyElement = if is_loading || is_streaming {
+                if reduce_motion {
+                    glyph(Ico::LoaderCircle, ICON_XS, ico_color).into_any_element()
+                } else {
+                    component::spinner::Spinner::new()
+                        .small()
+                        .color(ico_color)
+                        .into_any_element()
+                }
             } else {
-                Ico::FileCode
+                let ico = if tab.is_unsupported() {
+                    Ico::FileExclamationPoint
+                } else if tab.is_hex_inspect() {
+                    Ico::Binary
+                } else if tab.is_large_read_only() {
+                    Ico::Scroll
+                } else if is_extracted {
+                    Ico::FileText
+                } else if tab.is_markdown() {
+                    Ico::BookOpen
+                } else {
+                    Ico::FileCode
+                };
+                glyph(ico, ICON_XS, ico_color).into_any_element()
             };
+            let close_tip: SharedString = t(lang, Key::TipCloseTab).into();
+            let show_tooltips = view.context_menu.is_none();
             let tip: SharedString = tab
                 .path
                 .as_ref()
@@ -284,7 +309,7 @@ pub fn render_title_bar(
                         this.request_close_tab(idx, window, cx);
                     }),
                 )
-                .when(view.context_menu.is_none(), |d| {
+                .when(show_tooltips, |d| {
                     d.tooltip(move |window, cx| {
                         nib_ui_kit::ui_kit::gpui_component::tooltip::Tooltip::new(tip.clone())
                             .build(window, cx)
@@ -316,8 +341,10 @@ pub fn render_title_bar(
                             .child(div().h_full().w(relative(frac)).rounded_full().bg(p.accent)),
                     )
                 })
-                .child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
-                .child(glyph(ico, ICON_XS, mix_hsla(p.muted, p.accent, selection)))
+                .when_some(status_dot_tone, |d, tone| {
+                    d.child(div().flex_none().size(px(6.)).rounded_full().bg(tone))
+                })
+                .child(tab_icon)
                 .child(div().min_w_0().flex_1().truncate().child(tab.title.clone()))
                 .child(
                     div()
@@ -326,12 +353,20 @@ pub fn render_title_bar(
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(18.))
+                        .size(px(20.))
                         .rounded(px(4.))
                         .when(!is_active, |d| {
-                            d.invisible().group_hover("tab", |s| s.visible())
+                            d.opacity(0.).group_hover("tab", |s| s.opacity(1.))
                         })
                         .hover(move |s| s.bg(p.hover))
+                        .when(show_tooltips, |d| {
+                            d.tooltip(move |window, cx| {
+                                nib_ui_kit::ui_kit::gpui_component::tooltip::Tooltip::new(
+                                    close_tip.clone(),
+                                )
+                                .build(window, cx)
+                            })
+                        })
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {
                             window.prevent_default();
                             cx.stop_propagation();
@@ -409,7 +444,7 @@ pub fn render_title_bar(
         .child(brand)
         .children(strip)
         .child(tools)
-        .child(div().flex_1().min_w(px(24.)).h_full().on_mouse_down(
+        .child(div().flex_1().min_w(px(8.)).h_full().on_mouse_down(
             MouseButton::Right,
             cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                 window.prevent_default();
@@ -429,7 +464,7 @@ pub fn render_title_bar(
             .iter()
             .position(|(mode, _, _)| Some(*mode) == active_mode)
             .unwrap_or(0);
-        let width = if lang == Locale::EnUs { 58. } else { 42. };
+        let width = if lang == Locale::EnUs { 64. } else { 48. };
         let gap = 2.;
         let x = motion::slide_px(
             "nib-mode-indicator",
@@ -452,9 +487,14 @@ pub fn render_title_bar(
                     .w(px(width)),
             )
             .children(choices.into_iter().map(|(mode, id, key)| {
+                let tip: SharedString = t(lang, key).into();
                 seg_label(id, p, Some(mode) == active_mode, t(lang, key))
                     .w(px(width))
                     .px_0()
+                    .tooltip(move |window, cx| {
+                        nib_ui_kit::ui_kit::gpui_component::tooltip::Tooltip::new(tip.clone())
+                            .build(window, cx)
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_active_view_mode(mode, window, cx);
                     }))

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -74,7 +75,7 @@ pub(crate) struct Replay {
 /// several already-bracketed edits into one undo entry.
 #[derive(Debug)]
 pub(crate) struct UndoManager {
-    undo_transactions: Vec<UndoTransaction>,
+    undo_transactions: VecDeque<UndoTransaction>,
     redo_transactions: Vec<UndoTransaction>,
     undo_bytes: usize,
     redo_bytes: usize,
@@ -92,7 +93,7 @@ pub(crate) struct UndoManager {
 impl UndoManager {
     pub(super) fn new() -> Self {
         Self {
-            undo_transactions: Vec::new(),
+            undo_transactions: VecDeque::new(),
             redo_transactions: Vec::new(),
             undo_bytes: 0,
             redo_bytes: 0,
@@ -117,10 +118,9 @@ impl UndoManager {
     }
 
     fn evict_excess_undo(&mut self, incoming_bytes: usize) {
-        while !self.undo_transactions.is_empty()
-            && self.undo_bytes.saturating_add(incoming_bytes) > self.max_undo_bytes
+        while self.undo_bytes.saturating_add(incoming_bytes) > self.max_undo_bytes
+            && let Some(evicted) = self.undo_transactions.pop_front()
         {
-            let evicted = self.undo_transactions.remove(0);
             self.undo_bytes = self.undo_bytes.saturating_sub(evicted.bytes);
         }
     }
@@ -211,7 +211,7 @@ impl UndoManager {
         }
         // These snapshots were recorded with the edits. Commit them even when
         // replay has just enabled ignoring to flush an open IME transaction.
-        if let Some(transaction) = self.undo_transactions.last_mut() {
+        if let Some(transaction) = self.undo_transactions.back_mut() {
             if let Some(before) = pending.auto_closed_pairs_before {
                 transaction.auto_closed_pairs_before.get_or_insert(before);
             }
@@ -252,7 +252,7 @@ impl UndoManager {
         let can_coalesce = !self.coalescing_boundary
             && !group_interval_elapsed
             && intent != EditIntent::Atomic
-            && self.undo_transactions.last().is_some_and(|previous| {
+            && self.undo_transactions.back().is_some_and(|previous| {
                 previous.intent == intent
                     && previous.last_batch_len == changes.len()
                     && previous.recorded_changes + changes.len() <= MAX_CHANGES_PER_TRANSACTION
@@ -264,7 +264,7 @@ impl UndoManager {
         if can_coalesce {
             let previous = self
                 .undo_transactions
-                .last_mut()
+                .back_mut()
                 .expect("coalescing requires a previous transaction");
             previous.last_batch_len = changes.len();
             previous.recorded_changes += changes.len();
@@ -300,11 +300,12 @@ impl UndoManager {
         }
 
         self.evict_excess_undo(batch_bytes);
-        if self.undo_transactions.len() >= MAX_UNDO_TRANSACTIONS {
-            let evicted = self.undo_transactions.remove(0);
+        if self.undo_transactions.len() >= MAX_UNDO_TRANSACTIONS
+            && let Some(evicted) = self.undo_transactions.pop_front()
+        {
             self.undo_bytes = self.undo_bytes.saturating_sub(evicted.bytes);
         }
-        self.undo_transactions.push(UndoTransaction {
+        self.undo_transactions.push_back(UndoTransaction {
             intent,
             last_batch_len: changes.len(),
             recorded_changes: changes.len(),
@@ -346,7 +347,7 @@ impl UndoManager {
         }
         if let Some(pending) = self.pending.as_mut() {
             pending.auto_closed_pairs_before.get_or_insert(before);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.undo_transactions.back_mut() {
             transaction.auto_closed_pairs_before.get_or_insert(before);
         }
         self.record_auto_closed_pairs_after(after);
@@ -358,7 +359,7 @@ impl UndoManager {
         }
         if let Some(pending) = self.pending.as_mut() {
             pending.auto_closed_pairs_after = Some(after);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.undo_transactions.back_mut() {
             transaction.auto_closed_pairs_after = Some(after);
         }
     }
@@ -366,7 +367,7 @@ impl UndoManager {
     fn record_selections_before(&mut self, before: Vec<CursorSelection>) {
         if let Some(pending) = self.pending.as_mut() {
             pending.selections_before.get_or_insert(before);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.undo_transactions.back_mut() {
             transaction.selections_before.get_or_insert(before);
         }
     }
@@ -374,7 +375,7 @@ impl UndoManager {
     fn record_selections_after(&mut self, after: Vec<CursorSelection>) {
         if let Some(pending) = self.pending.as_mut() {
             pending.selections_after = Some(after);
-        } else if let Some(transaction) = self.undo_transactions.last_mut() {
+        } else if let Some(transaction) = self.undo_transactions.back_mut() {
             transaction.selections_after = Some(after);
         }
     }
@@ -439,7 +440,7 @@ impl UndoManager {
 
     pub(super) fn undo(&mut self) -> Option<Replay> {
         self.commit_all_transactions();
-        let transaction = self.undo_transactions.pop()?;
+        let transaction = self.undo_transactions.pop_back()?;
         self.undo_bytes = self.undo_bytes.saturating_sub(transaction.bytes);
         self.redo_bytes = self.redo_bytes.saturating_add(transaction.bytes);
         let replay = Replay {
@@ -463,7 +464,7 @@ impl UndoManager {
             selections: transaction.selections_after.clone(),
             auto_closed_pairs: transaction.auto_closed_pairs_after.clone(),
         };
-        self.undo_transactions.push(transaction);
+        self.undo_transactions.push_back(transaction);
         self.coalescing_boundary = true;
         self.last_changed_at = None;
         Some(replay)

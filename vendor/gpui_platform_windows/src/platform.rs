@@ -507,10 +507,12 @@ impl WindowsPlatform {
                                 hwnd.frame_signal.take();
                             }
                         }
-                        unsafe {
-                            RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
-                                .ok()
-                                .log_err();
+                        if presentable {
+                            unsafe {
+                                RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)
+                                    .ok()
+                                    .log_err();
+                            }
                         }
                     }
                 }

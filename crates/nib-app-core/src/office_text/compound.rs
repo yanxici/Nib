@@ -85,11 +85,17 @@ fn biff(mut data: &[u8], p: Progress<'_>) -> Option<String> {
                     block: body.get(8..)?,
                     rest: data,
                 };
+                let mut sst_bytes = 0usize;
                 for _ in 0..count {
                     if cancelled(p) {
                         return None;
                     }
-                    strings.push(cursor.string(2)?);
+                    let s = cursor.string(2)?;
+                    sst_bytes = sst_bytes.checked_add(s.len())?;
+                    if sst_bytes > LIMIT {
+                        return None;
+                    }
+                    strings.push(s);
                 }
             }
             0x204 => {
@@ -143,10 +149,22 @@ impl Sectors<'_> {
         if len == Some(0) {
             return Some(Vec::new());
         }
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
+        let max_sectors = (self.bytes.len() / self.size).max(1);
+        let target_sectors = len
+            .map(|n| n.div_ceil(self.size))
+            .unwrap_or(max_sectors)
+            .min(LIMIT / self.size)
+            .min(max_sectors);
+        let mut seen = HashSet::with_capacity(target_sectors.min(65536));
+        let mut out = Vec::with_capacity(target_sectors.saturating_mul(self.size).min(LIMIT));
+        let mut steps = 0usize;
         while id != END {
-            if cancelled(self.progress) || out.len() >= len.unwrap_or(LIMIT) || !seen.insert(id) {
+            steps += 1;
+            if steps > max_sectors
+                || cancelled(self.progress)
+                || out.len() >= len.unwrap_or(LIMIT)
+                || !seen.insert(id)
+            {
                 return None;
             }
             out.extend_from_slice(self.sector(id)?);
@@ -303,10 +321,32 @@ fn word_text(doc: &[u8], table: &[u8], p: Progress<'_>) -> Option<String> {
         return None;
     }
     let count = bytes / 12;
-    let mut text = String::new();
+    let mut fields = Vec::new();
+    let mut hidden = 0usize;
+    let mut out = String::new();
     let mut budget = LIMIT;
     let main = dword(doc, 76)?;
     let chinese = matches!(word(doc, 6)?, 0x0804 | 0x1004);
+    let mut push_char = |c: char| -> Option<()> {
+        match c {
+            '\x13' => {
+                fields.push(true);
+                hidden += 1;
+            }
+            '\x14' => {
+                if let Some(flag) = fields.last_mut() {
+                    hidden -= usize::from(std::mem::take(flag));
+                }
+            }
+            '\x15' => hidden -= usize::from(fields.pop().unwrap_or(false)),
+            _ if hidden > 0 => (),
+            '\r' | '\n' | '\x0b' => append(&mut out, "\n")?,
+            '\x07' | '\t' => append(&mut out, "\t")?,
+            _ if !c.is_control() => append(&mut out, c.encode_utf8(&mut [0; 4]))?,
+            _ => (),
+        }
+        Some(())
+    };
     for i in 0..count {
         if cancelled(p) {
             return None;
@@ -336,37 +376,24 @@ fn word_text(doc: &[u8], table: &[u8], p: Progress<'_>) -> Option<String> {
             } else {
                 legacy(raw, encoding_rs::WINDOWS_1252)?
             };
-            append(&mut text, &decoded)?;
-        } else {
-            append(
-                &mut text,
-                &wide(doc.get(offset..)?.get(..len.checked_mul(2)?)?)?,
-            )?;
-        }
-    }
-    let mut fields = Vec::new();
-    let mut hidden = 0;
-    let mut out = String::new();
-    for c in text.chars() {
-        if cancelled(p) {
-            return None;
-        }
-        match c {
-            '\x13' => {
-                fields.push(true);
-                hidden += 1;
-            }
-            '\x14' => {
-                if let Some(flag) = fields.last_mut() {
-                    hidden -= usize::from(std::mem::take(flag));
+            for c in decoded.chars() {
+                if cancelled(p) {
+                    return None;
                 }
+                push_char(c)?;
             }
-            '\x15' => hidden -= usize::from(fields.pop().unwrap_or(false)),
-            _ if hidden > 0 => (),
-            '\r' | '\n' | '\x0b' => out.push('\n'),
-            '\x07' | '\t' => out.push('\t'),
-            _ if !c.is_control() => out.push(c),
-            _ => (),
+        } else {
+            let raw = doc.get(offset..)?.get(..len.checked_mul(2)?)?;
+            let (pairs, rest) = raw.as_chunks::<2>();
+            if !rest.is_empty() {
+                return None;
+            }
+            for decoded in char::decode_utf16(pairs.iter().copied().map(u16::from_le_bytes)) {
+                if cancelled(p) {
+                    return None;
+                }
+                push_char(decoded.ok()?)?;
+            }
         }
     }
     Some(out)
@@ -378,6 +405,10 @@ fn wps(data: &[u8], p: Progress<'_>) -> Option<String> {
     for shift in 0..=2 {
         let mut out = String::new();
         let mut run = String::new();
+        let mut letters = 0usize;
+        let mut count = 0usize;
+        let mut first_char: Option<char> = None;
+        let mut distinct = false;
         let mut score = 0;
         let mut record = |c: char| -> Option<()> {
             if c.is_ascii_graphic()
@@ -387,10 +418,16 @@ fn wps(data: &[u8], p: Progress<'_>) -> Option<String> {
                 )
             {
                 append(&mut run, c.encode_utf8(&mut [0; 4]))?;
+                count += 1;
+                if c.is_alphanumeric() {
+                    letters += 1;
+                }
+                match first_char {
+                    None => first_char = Some(c),
+                    Some(f) if f != c => distinct = true,
+                    _ => {}
+                }
             } else {
-                let letters = run.chars().filter(|c| c.is_alphanumeric()).count();
-                let count = run.chars().count();
-                let distinct = run.chars().any(|v| !run.starts_with(v));
                 // Isolated short runs in random binary data are weak evidence.
                 if letters >= 4
                     && letters * 2 >= count
@@ -402,6 +439,10 @@ fn wps(data: &[u8], p: Progress<'_>) -> Option<String> {
                     score += letters * if shift < 2 { 2 } else { 1 };
                 }
                 run.clear();
+                letters = 0;
+                count = 0;
+                first_char = None;
+                distinct = false;
             }
             Some(())
         };
@@ -449,9 +490,32 @@ fn slides(mut data: &[u8], depth: usize, out: &mut String, p: Progress<'_>) -> O
         }
         let size = dword(data, 4)?;
         let body = data.get(8..)?.get(..size)?;
-        let text = match word(data, 2)? {
-            0xfa0 => wide(body)?,
-            0xfa8 => body.iter().map(|&b| char::from(b)).collect(),
+        match word(data, 2)? {
+            0xfa0 => {
+                let (pairs, rest) = body.as_chunks::<2>();
+                if !rest.is_empty() {
+                    return None;
+                }
+                for decoded in char::decode_utf16(pairs.iter().copied().map(u16::from_le_bytes)) {
+                    let ch = decoded.ok()?;
+                    let mapped = if matches!(ch, '\r' | '\x0b') {
+                        '\n'
+                    } else {
+                        ch
+                    };
+                    append(out, mapped.encode_utf8(&mut [0; 4]))?;
+                }
+            }
+            0xfa8 => {
+                for &b in body {
+                    let ch = if matches!(b, b'\r' | 0x0b) {
+                        '\n'
+                    } else {
+                        char::from(b)
+                    };
+                    append(out, ch.encode_utf8(&mut [0; 4]))?;
+                }
+            }
             _ => {
                 if data[0] & 15 == 15 {
                     slides(body, depth + 1, out, p)?;
@@ -459,8 +523,7 @@ fn slides(mut data: &[u8], depth: usize, out: &mut String, p: Progress<'_>) -> O
                 data = &data[8 + size..];
                 continue;
             }
-        };
-        append(out, &text.replace(['\r', '\x0b'], "\n"))?;
+        }
         append(out, "\n")?;
         data = &data[8 + size..];
     }

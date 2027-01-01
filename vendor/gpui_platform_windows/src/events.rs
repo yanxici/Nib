@@ -952,6 +952,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_display_change_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
+        invalidate_system_font_rendering_params();
         let new_monitor = unsafe { MonitorFromWindow(handle, MONITOR_DEFAULTTONULL) };
         if new_monitor.is_invalid() {
             log::error!("No monitor detected!");
@@ -1236,6 +1237,15 @@ impl WindowsWindowInner {
             self.state.border_offset.update(handle).log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it
 
+            if matches!(
+                SYSTEM_PARAMETERS_INFO_ACTION(wparam.0 as u32),
+                SPI_SETFONTSMOOTHING
+                    | SPI_SETFONTSMOOTHINGTYPE
+                    | SPI_SETFONTSMOOTHINGCONTRAST
+                    | SPI_SETFONTSMOOTHINGORIENTATION
+            ) {
+                invalidate_system_font_rendering_params();
+            }
             self.system_settings().update(wparam.0);
         } else {
             self.handle_system_theme_changed(handle, lparam)?;

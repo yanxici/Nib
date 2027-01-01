@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use gpui::{
     AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
@@ -55,8 +56,8 @@ use windows::{
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
                 DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice3,
-                IDXGIFactory6, IDXGISwapChain1,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIDevice1,
+                IDXGIDevice3, IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -70,6 +71,43 @@ use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shade
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+const DEPTH_STENCIL_ALIGN: u32 = 128;
+
+#[inline]
+fn align_depth_stencil_dim(dim: u32) -> u32 {
+    dim.max(1)
+        .div_ceil(DEPTH_STENCIL_ALIGN)
+        .saturating_mul(DEPTH_STENCIL_ALIGN)
+}
+
+#[inline]
+fn needs_depth_stencil_realloc(current: (u32, u32), required: (u32, u32)) -> bool {
+    let (cur_w, cur_h) = current;
+    let (req_w, req_h) = required;
+    cur_w < req_w
+        || cur_h < req_h
+        || (req_w > 0 && cur_w > req_w.saturating_mul(2) && cur_w > DEPTH_STENCIL_ALIGN)
+        || (req_h > 0 && cur_h > req_h.saturating_mul(2) && cur_h > DEPTH_STENCIL_ALIGN)
+}
+
+struct DepthStencilBuffer {
+    #[allow(dead_code)]
+    texture: ID3D11Texture2D,
+    view: ID3D11DepthStencilView,
+    size: (u32, u32),
+}
+
+#[derive(Default)]
+struct BoundPipelineState {
+    buffer_view: Option<usize>,
+    topology: Option<D3D_PRIMITIVE_TOPOLOGY>,
+    vertex_shader: Option<usize>,
+    fragment_shader: Option<usize>,
+    blend_state: Option<usize>,
+    depth_stencil_state: Option<usize>,
+    sampler: Option<usize>,
+    depth_range: Option<(u32, u32)>,
+}
 
 /// Renders GPUI scenes into a window using Direct3D 11.
 pub struct D3D11Renderer {
@@ -110,8 +148,7 @@ struct DirectXResources {
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-    depth_stencil_texture: ID3D11Texture2D,
-    depth_stencil_view: Option<ID3D11DepthStencilView>,
+    depth_stencil: Mutex<Option<DepthStencilBuffer>>,
 
     // Cached viewport
     viewport: D3D11_VIEWPORT,
@@ -176,7 +213,7 @@ impl DirectXRendererDevices {
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
 
-        Ok(Self {
+        let devices = Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
@@ -184,7 +221,22 @@ impl DirectXRendererDevices {
             device_context1,
             dxgi_device,
             annotation,
-        })
+        };
+        // Limit queued frames to 1 via IDXGIDevice1 (compatible with DirectComposition
+        // flip-sequential swap chains). We conservatively skip
+        // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT because waitable swap
+        // chains must synchronize with VSyncProvider and matching ResizeBuffers flags
+        // to avoid DComp stalls or blank frames.
+        let dxgi1 = devices
+            .dxgi_device
+            .as_ref()
+            .and_then(|d| d.cast::<IDXGIDevice1>().ok())
+            .or_else(|| devices.device.cast::<IDXGIDevice1>().ok());
+        if let Some(dxgi1) = dxgi1 {
+            // SAFETY: `dxgi1` is a valid COM `IDXGIDevice1` queried from this live device.
+            unsafe { dxgi1.SetMaximumFrameLatency(1) }.log_err();
+        }
+        Ok(devices)
     }
 }
 
@@ -243,11 +295,20 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    /// Hints the DXGI driver to trim temporary/staging GPU memory (e.g. on minimize).
+    /// Hints the DXGI driver to trim temporary/staging GPU memory and releases the
+    /// depth-stencil allocation while minimized. `pre_draw` recreates it on restore.
     pub fn trim_gpu_memory(&self) {
         let Some(devices) = &self.devices else {
             return;
         };
+        // Unbind render targets before releasing the depth-stencil buffer so the
+        // device context does not keep the allocation alive while minimized.
+        // SAFETY: Called on minimize when no draw calls are active; `pre_draw`
+        // rebinds both RTV and DSV before rendering the next frame.
+        unsafe { devices.device_context.OMSetRenderTargets(None, None) };
+        if let Some(resources) = &self.resources {
+            resources.depth_stencil.lock().take();
+        }
         let dxgi3 = devices
             .dxgi_device
             .as_ref()
@@ -263,11 +324,8 @@ impl D3D11Renderer {
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
-        let device_context = &self
-            .devices
-            .as_ref()
-            .expect("devices missing")
-            .device_context;
+        let devices = self.devices.as_ref().expect("devices missing");
+        let device_context = &devices.device_context;
         let FontRenderingParams {
             gamma_ratios,
             grayscale_enhanced_contrast,
@@ -287,6 +345,21 @@ impl D3D11Renderer {
                 _pad: [0; 2],
             }],
         )?;
+        let mut depth_stencil = resources.depth_stencil.lock();
+        if depth_stencil
+            .as_ref()
+            .is_none_or(|ds| needs_depth_stencil_realloc(ds.size, (self.width, self.height)))
+        {
+            *depth_stencil = Some(create_depth_stencil_texture_and_view(
+                &devices.device,
+                self.width,
+                self.height,
+            )?);
+        }
+        let dsv = &depth_stencil
+            .as_ref()
+            .context("missing depth stencil view")?
+            .view;
         unsafe {
             device_context.ClearRenderTargetView(
                 resources
@@ -295,18 +368,10 @@ impl D3D11Renderer {
                     .context("missing render target view")?,
                 clear_color,
             );
-            device_context.ClearDepthStencilView(
-                resources
-                    .depth_stencil_view
-                    .as_ref()
-                    .context("missing depth stencil view")?,
-                D3D11_CLEAR_DEPTH.0,
-                0.0,
-                0,
-            );
+            device_context.ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH.0, 0.0, 0);
             device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
+                Some(dsv),
             );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
             device_context
@@ -321,7 +386,8 @@ impl D3D11Renderer {
 
     fn discard_depth_buffer(&self) -> Option<()> {
         let context1 = self.devices.as_ref()?.device_context1.as_ref()?;
-        let depth_stencil_view = self.resources.as_ref()?.depth_stencil_view.as_ref()?;
+        let depth_stencil = self.resources.as_ref()?.depth_stencil.lock();
+        let depth_stencil_view = &depth_stencil.as_ref()?.view;
         unsafe { context1.DiscardView(depth_stencil_view) };
         Some(())
     }
@@ -398,10 +464,15 @@ impl D3D11Renderer {
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
 
+        let dsv = resources
+            .depth_stencil
+            .lock()
+            .as_ref()
+            .map(|ds| ds.view.clone());
         unsafe {
             devices.device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
+                dsv.as_ref(),
             );
         }
         self.devices = Some(devices);
@@ -448,6 +519,11 @@ impl D3D11Renderer {
         )?;
         self.upload_scene_buffers(scene)?;
 
+        let mut bound_state = BoundPipelineState {
+            depth_range: Some((0.0_f32.to_bits(), 1.0_f32.to_bits())),
+            ..Default::default()
+        };
+
         let annotation = self
             .devices
             .as_ref()
@@ -461,7 +537,7 @@ impl D3D11Renderer {
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(scene.quads.len(), &mut bound_state)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -474,17 +550,19 @@ impl D3D11Renderer {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
+                self.set_viewport_depth_range(0.0, 1.0, &mut bound_state)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+                self.set_viewport_depth_range(depth, depth, &mut bound_state)?;
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                PrimitiveBatch::Shadows(range) => {
+                    self.draw_shadows(range.start, range.len(), &mut bound_state)
+                }
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    self.draw_quads(range.start, range.len(), &mut bound_state)
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
@@ -492,18 +570,17 @@ impl D3D11Renderer {
                         .iter()
                         .map(PaintedPath::tile_count)
                         .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    self.draw_paths(tiles_start..path_tile_cursor, &mut bound_state)
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
-                PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                PrimitiveBatch::Underlines(range) => {
+                    self.draw_underlines(range.start, range.len(), &mut bound_state)
                 }
-                PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
-                }
-                PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
-                }
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
+                    .draw_monochrome_sprites(texture_id, range.start, range.len(), &mut bound_state),
+                PrimitiveBatch::SubpixelSprites { texture_id, range } => self
+                    .draw_subpixel_sprites(texture_id, range.start, range.len(), &mut bound_state),
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
+                    .draw_polychrome_sprites(texture_id, range.start, range.len(), &mut bound_state),
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
@@ -605,7 +682,16 @@ impl D3D11Renderer {
             .context("Failed to build RgbaImage from staging readback")
     }
 
-    fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
+    fn set_viewport_depth_range(
+        &self,
+        minimum_depth: f32,
+        maximum_depth: f32,
+        bound_state: &mut BoundPipelineState,
+    ) -> Result<()> {
+        let key = (minimum_depth.to_bits(), maximum_depth.to_bits());
+        if bound_state.depth_range == Some(key) {
+            return Ok(());
+        }
         let devices = self.devices.as_ref().context("devices missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
         // Equal endpoints collapse every shader depth to the same value.
@@ -619,10 +705,15 @@ impl D3D11Renderer {
                 .device_context
                 .RSSetViewports(Some(slice::from_ref(&viewport)))
         };
+        bound_state.depth_range = Some(key);
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(
+        &self,
+        quad_count: usize,
+        bound_state: &mut BoundPipelineState,
+    ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -632,6 +723,7 @@ impl D3D11Renderer {
                 .as_ref()
                 .context("batch params buffer missing")?,
             quad_count as u32,
+            bound_state,
         )
     }
 
@@ -677,12 +769,12 @@ impl D3D11Renderer {
                 .context("Failed to resize swap chain")?;
         }
 
-        resources.recreate_resources(devices, width, height)?;
+        let dsv = resources.recreate_resources(devices, width, height)?;
 
         unsafe {
             devices.device_context.OMSetRenderTargets(
                 Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
+                Some(&dsv),
             );
         }
 
@@ -776,7 +868,12 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_shadows(&mut self, start: usize, len: usize) -> Result<()> {
+    fn draw_shadows(
+        &mut self,
+        start: usize,
+        len: usize,
+        bound_state: &mut BoundPipelineState,
+    ) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
@@ -789,10 +886,16 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
+            bound_state,
         )
     }
 
-    fn draw_quads(&mut self, start: usize, len: usize) -> Result<()> {
+    fn draw_quads(
+        &mut self,
+        start: usize,
+        len: usize,
+        bound_state: &mut BoundPipelineState,
+    ) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
@@ -805,10 +908,15 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
+            bound_state,
         )
     }
 
-    fn draw_paths(&mut self, tile_range: Range<usize>) -> Result<()> {
+    fn draw_paths(
+        &mut self,
+        tile_range: Range<usize>,
+        bound_state: &mut BoundPipelineState,
+    ) -> Result<()> {
         if tile_range.is_empty() {
             return Ok(());
         }
@@ -821,10 +929,16 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             tile_range.start as u32,
             tile_range.len() as u32,
+            bound_state,
         )
     }
 
-    fn draw_underlines(&mut self, start: usize, len: usize) -> Result<()> {
+    fn draw_underlines(
+        &mut self,
+        start: usize,
+        len: usize,
+        bound_state: &mut BoundPipelineState,
+    ) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
@@ -837,6 +951,7 @@ impl D3D11Renderer {
                 .context("batch params buffer missing")?,
             start as u32,
             len as u32,
+            bound_state,
         )
     }
 
@@ -845,6 +960,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        bound_state: &mut BoundPipelineState,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -863,6 +979,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            bound_state,
         )
     }
 
@@ -871,6 +988,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        bound_state: &mut BoundPipelineState,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -889,6 +1007,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            bound_state,
         )
     }
 
@@ -897,6 +1016,7 @@ impl D3D11Renderer {
         texture_id: AtlasTextureId,
         start: usize,
         len: usize,
+        bound_state: &mut BoundPipelineState,
     ) -> Result<()> {
         if len == 0 {
             return Ok(());
@@ -915,6 +1035,7 @@ impl D3D11Renderer {
             slice::from_ref(&self.globals.sampler),
             start as u32,
             len as u32,
+            bound_state,
         )
     }
 
@@ -985,21 +1106,17 @@ impl DirectXResources {
             )?
         };
 
-        let (
-            render_target,
-            render_target_view,
-            depth_stencil_texture,
-            depth_stencil_view,
-            viewport,
-        ) = create_resources(devices, &swap_chain, width, height)?;
+        let (render_target, render_target_view) =
+            create_render_target_and_its_view(&swap_chain, &devices.device)?;
+        let depth_stencil = create_depth_stencil_texture_and_view(&devices.device, width, height)?;
+        let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
         Ok(Self {
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
-            depth_stencil_texture,
-            depth_stencil_view,
+            depth_stencil: Mutex::new(Some(depth_stencil)),
             viewport,
         })
     }
@@ -1010,20 +1127,32 @@ impl DirectXResources {
         devices: &DirectXRendererDevices,
         width: u32,
         height: u32,
-    ) -> Result<()> {
-        let (
-            render_target,
-            render_target_view,
-            depth_stencil_texture,
-            depth_stencil_view,
-            viewport,
-        ) = create_resources(devices, &self.swap_chain, width, height)?;
+    ) -> Result<ID3D11DepthStencilView> {
+        let (render_target, render_target_view) =
+            create_render_target_and_its_view(&self.swap_chain, &devices.device)?;
+        let dsv = {
+            let mut depth_stencil = self.depth_stencil.lock();
+            if depth_stencil
+                .as_ref()
+                .is_none_or(|ds| needs_depth_stencil_realloc(ds.size, (width, height)))
+            {
+                *depth_stencil = Some(create_depth_stencil_texture_and_view(
+                    &devices.device,
+                    width,
+                    height,
+                )?);
+            }
+            depth_stencil
+                .as_ref()
+                .context("missing depth stencil view")?
+                .view
+                .clone()
+        };
+        let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
-        self.depth_stencil_texture = depth_stencil_texture;
-        self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
-        Ok(())
+        Ok(dsv)
     }
 }
 
@@ -1274,6 +1403,7 @@ impl<T> PipelineState<T> {
         batch_params_buffer: &ID3D11Buffer,
         first_instance: u32,
         instance_count: u32,
+        bound_state: &mut BoundPipelineState,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
@@ -1285,6 +1415,7 @@ impl<T> PipelineState<T> {
             &self.fragment,
             &self.blend_state,
             &self.depth_stencil_state,
+            bound_state,
         );
         unsafe {
             device_context.DrawInstanced(4, instance_count, 0, 0);
@@ -1300,6 +1431,7 @@ impl<T> PipelineState<T> {
         sampler: &[Option<ID3D11SamplerState>],
         first_instance: u32,
         instance_count: u32,
+        bound_state: &mut BoundPipelineState,
     ) -> Result<()> {
         self.ensure_range(first_instance, instance_count)?;
         update_batch_start(device_context, batch_params_buffer, first_instance)?;
@@ -1311,9 +1443,17 @@ impl<T> PipelineState<T> {
             &self.fragment,
             &self.blend_state,
             &self.depth_stencil_state,
+            bound_state,
         );
+        let sampler_key = sampler
+            .first()
+            .and_then(Option::as_ref)
+            .map_or(0, |s| s.as_raw() as usize);
         unsafe {
-            device_context.PSSetSamplers(0, Some(sampler));
+            if bound_state.sampler != Some(sampler_key) {
+                device_context.PSSetSamplers(0, Some(sampler));
+                bound_state.sampler = Some(sampler_key);
+            }
             device_context.VSSetShaderResources(0, Some(texture));
             device_context.PSSetShaderResources(0, Some(texture));
             device_context.DrawInstanced(4, instance_count, 0, 0);
@@ -1369,6 +1509,7 @@ impl OpaqueQuadPipeline {
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
         quad_count: u32,
+        bound_state: &mut BoundPipelineState,
     ) -> Result<()> {
         if quad_count == 0 {
             return Ok(());
@@ -1385,6 +1526,7 @@ impl OpaqueQuadPipeline {
             &self.fragment,
             &self.blend_state,
             &self.depth_stencil_state,
+            bound_state,
         );
         unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
         Ok(())
@@ -1463,33 +1605,6 @@ fn create_swap_chain(
 }
 
 #[inline]
-fn create_resources(
-    devices: &DirectXRendererDevices,
-    swap_chain: &IDXGISwapChain1,
-    width: u32,
-    height: u32,
-) -> Result<(
-    ID3D11Texture2D,
-    Option<ID3D11RenderTargetView>,
-    ID3D11Texture2D,
-    Option<ID3D11DepthStencilView>,
-    D3D11_VIEWPORT,
-)> {
-    let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
-    let (depth_stencil_texture, depth_stencil_view) =
-        create_depth_stencil_texture_and_view(&devices.device, width, height)?;
-    let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
-    Ok((
-        render_target,
-        render_target_view,
-        depth_stencil_texture,
-        depth_stencil_view,
-        viewport,
-    ))
-}
-
-#[inline]
 fn create_render_target_and_its_view(
     swap_chain: &IDXGISwapChain1,
     device: &ID3D11Device,
@@ -1519,12 +1634,14 @@ fn create_depth_stencil_texture_and_view(
     device: &ID3D11Device,
     width: u32,
     height: u32,
-) -> Result<(ID3D11Texture2D, Option<ID3D11DepthStencilView>)> {
+) -> Result<DepthStencilBuffer> {
+    let aligned_width = align_depth_stencil_dim(width);
+    let aligned_height = align_depth_stencil_dim(height);
     let texture = unsafe {
         let mut output = None;
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
+            Width: aligned_width,
+            Height: aligned_height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_D32_FLOAT,
@@ -1542,7 +1659,11 @@ fn create_depth_stencil_texture_and_view(
     };
     let mut view = None;
     unsafe { device.CreateDepthStencilView(&texture, None, Some(&mut view))? };
-    Ok((texture, view))
+    Ok(DepthStencilBuffer {
+        texture,
+        view: view.context("creating depth stencil view")?,
+        size: (aligned_width, aligned_height),
+    })
 }
 
 #[inline]
@@ -1762,15 +1883,42 @@ fn set_pipeline_state(
     fragment_shader: &ID3D11PixelShader,
     blend_state: &ID3D11BlendState,
     depth_stencil_state: &ID3D11DepthStencilState,
+    bound_state: &mut BoundPipelineState,
 ) {
+    let view_key = buffer_view
+        .first()
+        .and_then(Option::as_ref)
+        .map_or(0, |v| v.as_raw() as usize);
+    let vs_key = vertex_shader.as_raw() as usize;
+    let ps_key = fragment_shader.as_raw() as usize;
+    let blend_key = blend_state.as_raw() as usize;
+    let depth_key = depth_stencil_state.as_raw() as usize;
     unsafe {
-        device_context.VSSetShaderResources(1, Some(buffer_view));
-        device_context.PSSetShaderResources(1, Some(buffer_view));
-        device_context.IASetPrimitiveTopology(topology);
-        device_context.VSSetShader(vertex_shader, None);
-        device_context.PSSetShader(fragment_shader, None);
-        device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);
-        device_context.OMSetDepthStencilState(depth_stencil_state, 0);
+        if bound_state.buffer_view != Some(view_key) {
+            device_context.VSSetShaderResources(1, Some(buffer_view));
+            device_context.PSSetShaderResources(1, Some(buffer_view));
+            bound_state.buffer_view = Some(view_key);
+        }
+        if bound_state.topology != Some(topology) {
+            device_context.IASetPrimitiveTopology(topology);
+            bound_state.topology = Some(topology);
+        }
+        if bound_state.vertex_shader != Some(vs_key) {
+            device_context.VSSetShader(vertex_shader, None);
+            bound_state.vertex_shader = Some(vs_key);
+        }
+        if bound_state.fragment_shader != Some(ps_key) {
+            device_context.PSSetShader(fragment_shader, None);
+            bound_state.fragment_shader = Some(ps_key);
+        }
+        if bound_state.blend_state != Some(blend_key) {
+            device_context.OMSetBlendState(blend_state, None, 0xFFFFFFFF);
+            bound_state.blend_state = Some(blend_key);
+        }
+        if bound_state.depth_stencil_state != Some(depth_key) {
+            device_context.OMSetDepthStencilState(depth_stencil_state, 0);
+            bound_state.depth_stencil_state = Some(depth_key);
+        }
     }
 }
 

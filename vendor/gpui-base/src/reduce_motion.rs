@@ -167,6 +167,8 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::time::Duration;
+
     use gpui::App;
     use windows::{
         Win32::UI::WindowsAndMessaging::{
@@ -174,6 +176,8 @@ mod platform {
         },
         core::BOOL,
     };
+
+    const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
     pub(super) fn read() -> Option<bool> {
         let mut animations_enabled = BOOL(0);
@@ -191,7 +195,31 @@ mod platform {
         Some(!animations_enabled.as_bool())
     }
 
-    pub(super) fn follow(_cx: &mut App) {}
+    pub(super) fn follow(cx: &mut App) {
+        let mut last = read();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |cx| -> () {
+            loop {
+                let bg = executor.clone();
+                let next = executor
+                    .spawn(async move {
+                        loop {
+                            bg.timer(POLL_INTERVAL).await;
+                            let current = read();
+                            if current != last {
+                                return current;
+                            }
+                        }
+                    })
+                    .await;
+                last = next;
+                if let Some(reduce) = next {
+                    cx.update(|cx| super::apply_preference(Some(reduce), cx));
+                }
+            }
+        })
+        .detach();
+    }
 }
 
 #[cfg(target_os = "linux")]

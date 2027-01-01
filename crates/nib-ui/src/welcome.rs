@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use nib_ui_kit::{
     brand_mark::{BrandVariant, brand_mark},
     i18n::{Key, Locale, t},
@@ -6,14 +9,31 @@ use nib_ui_kit::{
     primitives::{BadgeTone, badge_pill, stage_glow, surface_card},
     shortcuts::{ActionId, effective},
     theme::{
-        FONT_MONO, ICON_MD, LINE_2XS, LINE_LG, LINE_SM, LINE_XS, Palette, RADIUS_XL, TEXT_2XS,
-        TEXT_LG, TEXT_SM, TEXT_XS, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, WELCOME_BRAND,
-        WELCOME_COLUMN_MAX, WELCOME_RECENT_H, alpha,
+        ICON_MD, LINE_2XS, LINE_LG, LINE_SM, LINE_XS, Palette, RADIUS_XL, TEXT_2XS, TEXT_LG,
+        TEXT_SM, TEXT_XS, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, WELCOME_BRAND, WELCOME_COLUMN_MAX,
+        WELCOME_RECENT_H, alpha,
     },
     ui_kit::*,
 };
 
 use crate::workspace::WorkspaceView;
+
+fn welcome_scroll_handle(entity_id: EntityId) -> ScrollHandle {
+    thread_local! {
+        static HANDLES: RefCell<HashMap<EntityId, ScrollHandle>> = RefCell::new(HashMap::new());
+    }
+    HANDLES.with_borrow_mut(|map| {
+        if let Some(handle) = map.get(&entity_id) {
+            return handle.clone();
+        }
+        if map.len() >= 8 {
+            map.clear();
+        }
+        let handle = ScrollHandle::new();
+        map.insert(entity_id, handle.clone());
+        handle
+    })
+}
 
 fn quick_card(
     id: &'static str,
@@ -108,7 +128,9 @@ pub fn render_welcome(
     lang: Locale,
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
-    let recent = view.session.recent_files.clone();
+    let mono_font = Palette::mono_font(cx);
+    let scroll = welcome_scroll_handle(cx.entity_id());
+    let recent = &view.session.recent_files;
 
     let hero = div()
         .flex()
@@ -233,13 +255,13 @@ pub fn render_welcome(
                     .child(t(lang, Key::WelcomeRecentEmpty)),
             );
         } else {
-            for (idx, path) in recent.into_iter().take(6).enumerate() {
+            for (idx, path) in recent.iter().take(6).enumerate() {
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
                 let full = path.display().to_string();
-                let is_md = nib_app_core::is_markdown_path(Some(&path));
+                let is_md = nib_app_core::is_markdown_path(Some(path));
                 let open_path = path.clone();
 
                 card = card.child(
@@ -294,7 +316,7 @@ pub fn render_welcome(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .font_family(FONT_MONO)
+                                        .font_family(mono_font.clone())
                                         .text_size(px(TEXT_2XS))
                                         .line_height(px(LINE_2XS))
                                         .text_color(p.muted)
@@ -339,38 +361,58 @@ pub fn render_welcome(
     };
 
     div()
-        .id("nib-welcome-scroll")
+        .id("nib-welcome-root")
         .relative()
         .flex()
         .flex_col()
-        .items_center()
         .flex_1()
         .w_full()
         .h_full()
-        .overflow_y_scroll()
+        .min_h_0()
+        .overflow_hidden()
         .bg(p.surface)
-        .child(stage_glow(p))
         .child(
             div()
+                .id("nib-welcome-scroll")
+                .track_scroll(&scroll)
                 .relative()
                 .flex()
                 .flex_col()
                 .items_center()
+                .flex_1()
                 .w_full()
-                .max_w(px(WELCOME_COLUMN_MAX))
-                .px(px(24.))
-                .py(px(44.))
-                .gap(px(20.))
-                .child(motion::rise_in("welcome-hero", hero, 0))
+                .h_full()
+                .overflow_y_scroll()
+                .child(stage_glow(p))
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .flex_col()
+                        .items_center()
                         .w_full()
-                        .gap(px(10.))
-                        .child(motion::rise_in("welcome-actions", bento_row1, 25))
-                        .child(motion::rise_in("welcome-open", bento_row2, 50)),
-                )
-                .child(motion::rise_in("welcome-recent", recent_section, 75)),
+                        .max_w(px(WELCOME_COLUMN_MAX))
+                        .px(px(24.))
+                        .py(px(44.))
+                        .gap(px(20.))
+                        .child(motion::rise_in("welcome-hero", hero, 0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .gap(px(10.))
+                                .child(motion::rise_in("welcome-actions", bento_row1, 25))
+                                .child(motion::rise_in("welcome-open", bento_row2, 50)),
+                        )
+                        .child(motion::rise_in("welcome-recent", recent_section, 75)),
+                ),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(&scroll)
+                    .id("nib-welcome-scrollbar")
+                    .mode(ScrollbarMode::Always),
+            ),
         )
 }

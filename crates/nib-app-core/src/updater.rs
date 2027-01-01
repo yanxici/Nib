@@ -18,11 +18,13 @@ use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use std::fs;
 #[cfg(target_os = "windows")]
-use std::io::Write;
+use std::io::{BufWriter, Write};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 use std::process::Command;
+#[cfg(target_os = "windows")]
+use std::rc::Rc;
 
 #[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
@@ -216,7 +218,7 @@ where
         return Err(UpdateError::InvalidPayload);
     }
 
-    let update_dir = std::env::temp_dir().join("NibUpdate");
+    let update_dir = std::env::temp_dir().join(format!("NibUpdate-{}", std::process::id()));
     fs::create_dir_all(&update_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
     let dest_path = update_dir.join(&asset.name);
     let partial_path = update_dir.join(format!("{}.part", asset.name));
@@ -232,8 +234,14 @@ where
     }
     let mut cleanup = PartialCleanup(Some(partial_path.clone()));
 
+    let mut client = WinHttpClient::new(30_000)?;
     on_progress(0);
-    winhttp_download_file(&asset.download_url, &partial_path, &mut on_progress)?;
+    let actual_sha = winhttp_download_file(
+        &mut client,
+        &asset.download_url,
+        &partial_path,
+        &mut on_progress,
+    )?;
 
     let sums_fetch = if let Some(sums_asset) = release
         .assets
@@ -243,15 +251,15 @@ where
         if !is_allowed_update_url(&sums_asset.download_url) {
             return Err(UpdateError::UntrustedUrl);
         }
-        Some(winhttp_get_bytes(&sums_asset.download_url, false)?)
+        Some(winhttp_get_bytes_with_client(
+            &mut client,
+            &sums_asset.download_url,
+            false,
+        )?)
     } else {
         None
     };
 
-    let actual_sha = match sums_fetch.as_ref() {
-        Some((status, _)) if (200..300).contains(status) => sha256_file(&partial_path)?,
-        _ => String::new(),
-    };
     let sha256_verified = verify_checksum_against_sums(
         &asset.name,
         &actual_sha,
@@ -299,24 +307,21 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateErr
         .parent()
         .ok_or_else(|| UpdateError::Io("unable to locate portable directory".into()))?;
     let pid = std::process::id();
-    let update_dir = std::env::temp_dir().join("NibUpdate");
+    let update_dir = std::env::temp_dir().join(format!("NibUpdate-{pid}"));
     fs::create_dir_all(&update_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
     let script_path = update_dir.join("apply_portable_update.ps1");
     let script = build_portable_update_script();
     fs::write(&script_path, script).map_err(|e| UpdateError::Io(e.to_string()))?;
 
-    let shell = if Command::new("pwsh")
-        .arg("-Version")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok()
-    {
-        "pwsh"
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let ps_abs = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let shell = if ps_abs.is_file() {
+        ps_abs
     } else {
-        "powershell"
+        PathBuf::from("powershell.exe")
     };
 
-    Command::new(shell)
+    Command::new(&shell)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&script_path)
         .arg("-TargetPid")
@@ -750,139 +755,167 @@ fn winhttp_query_content_length(request: *mut c_void) -> Option<u64> {
 }
 
 #[cfg(target_os = "windows")]
+struct WinHttpClient {
+    session: Rc<HInternetGuard>,
+    connect: Option<(String, u16, Rc<HInternetGuard>)>,
+}
+
+#[cfg(target_os = "windows")]
+impl WinHttpClient {
+    fn new(receive_timeout_ms: i32) -> Result<Self, UpdateError> {
+        let agent = HSTRING::from(format!("Nib/{CURRENT_VERSION}"));
+        let session = unsafe {
+            WinHttpOpen(
+                PCWSTR(agent.as_ptr()),
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        };
+        if session.is_null() {
+            return Err(UpdateError::Network("WinHttpOpen failed".into()));
+        }
+        let session = Rc::new(HInternetGuard(session));
+        unsafe {
+            let _ = WinHttpSetTimeouts(session.0, 8_000, 8_000, 15_000, receive_timeout_ms);
+        }
+        Ok(Self {
+            session,
+            connect: None,
+        })
+    }
+
+    fn get_connect(&mut self, host: &str, port: u16) -> Result<Rc<HInternetGuard>, UpdateError> {
+        if let Some((cached_host, cached_port, conn)) = self.connect.as_ref()
+            && *cached_port == port
+            && cached_host.eq_ignore_ascii_case(host)
+        {
+            return Ok(Rc::clone(conn));
+        }
+        let host_w = HSTRING::from(host);
+        let connect = unsafe { WinHttpConnect(self.session.0, PCWSTR(host_w.as_ptr()), port, 0) };
+        if connect.is_null() {
+            return Err(UpdateError::Network("WinHttpConnect failed".into()));
+        }
+        let conn = Rc::new(HInternetGuard(connect));
+        self.connect = Some((host.to_ascii_lowercase(), port, Rc::clone(&conn)));
+        Ok(conn)
+    }
+
+    fn single_request(
+        &mut self,
+        verb_str: &str,
+        url: &str,
+        github_api_headers: bool,
+    ) -> Result<WinHttpResponse, UpdateError> {
+        if !is_allowed_update_url(url) {
+            return Err(UpdateError::UntrustedUrl);
+        }
+        let (host, port, path) = split_https_url(url).ok_or(UpdateError::UntrustedUrl)?;
+        let connect = self.get_connect(&host, port)?;
+
+        let verb = HSTRING::from(verb_str);
+        let path_w = HSTRING::from(&path);
+        let request = unsafe {
+            WinHttpOpenRequest(
+                connect.0,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        if request.is_null() {
+            return Err(UpdateError::Network("WinHttpOpenRequest failed".into()));
+        }
+        let request = HInternetGuard(request);
+
+        // Disable automatic redirects so every hop is validated against our HTTPS host allowlist.
+        let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
+        unsafe {
+            WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&disable_bytes),
+            )
+        }
+        .map_err(|_| UpdateError::Network("WinHttpSetOption(DISABLE_REDIRECTS) failed".into()))?;
+
+        let send_api_headers = github_api_headers && host.eq_ignore_ascii_case("api.github.com");
+        let headers_w: Option<Vec<u16>> = if send_api_headers {
+            Some(
+                "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
+                    .encode_utf16()
+                    .collect(),
+            )
+        } else {
+            None
+        };
+
+        if unsafe { WinHttpSendRequest(request.0, headers_w.as_deref(), None, 0, 0, 0) }.is_err() {
+            return Err(UpdateError::Network("WinHttpSendRequest failed".into()));
+        }
+        if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.is_err() {
+            return Err(UpdateError::Network("WinHttpReceiveResponse failed".into()));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut c_void),
+                &mut status_len,
+                std::ptr::null_mut(),
+            )
+        }
+        .map_err(|_| UpdateError::Network("WinHttpQueryHeaders(STATUS_CODE) failed".into()))?;
+
+        let location = winhttp_query_location(request.0);
+        let total_bytes = winhttp_query_content_length(request.0);
+        Ok(WinHttpResponse {
+            request,
+            _connect: connect,
+            _session: Rc::clone(&self.session),
+            status: status_code,
+            location,
+            total_bytes,
+        })
+    }
+}
+
+#[cfg(target_os = "windows")]
 struct WinHttpResponse {
     // Field drop order is declaration order: close request -> connect -> session.
     request: HInternetGuard,
-    _connect: HInternetGuard,
-    _session: HInternetGuard,
+    _connect: Rc<HInternetGuard>,
+    _session: Rc<HInternetGuard>,
     status: u32,
     location: Option<String>,
     total_bytes: Option<u64>,
 }
 
 #[cfg(target_os = "windows")]
-fn winhttp_single_request(
-    verb_str: &str,
-    url: &str,
-    github_api_headers: bool,
-    receive_timeout_ms: i32,
-) -> Result<WinHttpResponse, UpdateError> {
-    if !is_allowed_update_url(url) {
-        return Err(UpdateError::UntrustedUrl);
-    }
-    let (host, port, path) = split_https_url(url).ok_or(UpdateError::UntrustedUrl)?;
-    let agent = HSTRING::from(format!("Nib/{CURRENT_VERSION}"));
-    let session = unsafe {
-        WinHttpOpen(
-            PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            0,
-        )
-    };
-    if session.is_null() {
-        return Err(UpdateError::Network("WinHttpOpen failed".into()));
-    }
-    let session = HInternetGuard(session);
-    unsafe {
-        let _ = WinHttpSetTimeouts(session.0, 8_000, 8_000, 15_000, receive_timeout_ms);
-    }
-
-    let host_w = HSTRING::from(&host);
-    let connect = unsafe { WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0) };
-    if connect.is_null() {
-        return Err(UpdateError::Network("WinHttpConnect failed".into()));
-    }
-    let connect = HInternetGuard(connect);
-
-    let verb = HSTRING::from(verb_str);
-    let path_w = HSTRING::from(&path);
-    let request = unsafe {
-        WinHttpOpenRequest(
-            connect.0,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(path_w.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    };
-    if request.is_null() {
-        return Err(UpdateError::Network("WinHttpOpenRequest failed".into()));
-    }
-    let request = HInternetGuard(request);
-
-    // Disable automatic redirects so every hop is validated against our HTTPS host allowlist.
-    let disable_bytes = WINHTTP_DISABLE_REDIRECTS.to_ne_bytes();
-    unsafe {
-        WinHttpSetOption(
-            Some(request.0),
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&disable_bytes),
-        )
-    }
-    .map_err(|_| UpdateError::Network("WinHttpSetOption(DISABLE_REDIRECTS) failed".into()))?;
-
-    let send_api_headers = github_api_headers && host.eq_ignore_ascii_case("api.github.com");
-    let headers_w: Option<Vec<u16>> = if send_api_headers {
-        Some(
-            "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
-                .encode_utf16()
-                .collect(),
-        )
-    } else {
-        None
-    };
-
-    if unsafe { WinHttpSendRequest(request.0, headers_w.as_deref(), None, 0, 0, 0) }.is_err() {
-        return Err(UpdateError::Network("WinHttpSendRequest failed".into()));
-    }
-    if unsafe { WinHttpReceiveResponse(request.0, std::ptr::null_mut()) }.is_err() {
-        return Err(UpdateError::Network("WinHttpReceiveResponse failed".into()));
-    }
-
-    let mut status_code: u32 = 0;
-    let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
-    unsafe {
-        WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            PCWSTR::null(),
-            Some(&mut status_code as *mut u32 as *mut c_void),
-            &mut status_len,
-            std::ptr::null_mut(),
-        )
-    }
-    .map_err(|_| UpdateError::Network("WinHttpQueryHeaders(STATUS_CODE) failed".into()))?;
-
-    let location = winhttp_query_location(request.0);
-    let total_bytes = winhttp_query_content_length(request.0);
-    Ok(WinHttpResponse {
-        request,
-        _connect: connect,
-        _session: session,
-        status: status_code,
-        location,
-        total_bytes,
-    })
-}
-
-#[cfg(target_os = "windows")]
 fn winhttp_head_redirect_location(url: &str) -> Result<(u32, Option<String>), UpdateError> {
-    let resp = winhttp_single_request("HEAD", url, false, 20_000)?;
+    let mut client = WinHttpClient::new(20_000)?;
+    let resp = client.single_request("HEAD", url, false)?;
     Ok((resp.status, resp.location))
 }
 
 #[cfg(target_os = "windows")]
 fn winhttp_open_get_following_redirects(
+    client: &mut WinHttpClient,
     url: &str,
     github_api_headers: bool,
 ) -> Result<WinHttpResponse, UpdateError> {
     let mut current_url = url.to_owned();
     for _ in 0..=MAX_REDIRECTS {
-        let resp = winhttp_single_request("GET", &current_url, github_api_headers, 30_000)?;
+        let resp = client.single_request("GET", &current_url, github_api_headers)?;
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
             let Some(loc) = resp.location else {
                 return Err(UpdateError::HttpStatus {
@@ -900,7 +933,17 @@ fn winhttp_open_get_following_redirects(
 
 #[cfg(target_os = "windows")]
 fn winhttp_get_bytes(url: &str, github_api_headers: bool) -> Result<(u32, Vec<u8>), UpdateError> {
-    let resp = winhttp_open_get_following_redirects(url, github_api_headers)?;
+    let mut client = WinHttpClient::new(30_000)?;
+    winhttp_get_bytes_with_client(&mut client, url, github_api_headers)
+}
+
+#[cfg(target_os = "windows")]
+fn winhttp_get_bytes_with_client(
+    client: &mut WinHttpClient,
+    url: &str,
+    github_api_headers: bool,
+) -> Result<(u32, Vec<u8>), UpdateError> {
+    let resp = winhttp_open_get_following_redirects(client, url, github_api_headers)?;
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -939,19 +982,26 @@ fn winhttp_get_bytes(url: &str, github_api_headers: bool) -> Result<(u32, Vec<u8
 }
 
 #[cfg(target_os = "windows")]
-fn winhttp_download_file<F>(url: &str, dest: &Path, on_progress: &mut F) -> Result<(), UpdateError>
+fn winhttp_download_file<F>(
+    client: &mut WinHttpClient,
+    url: &str,
+    dest: &Path,
+    on_progress: &mut F,
+) -> Result<String, UpdateError>
 where
     F: FnMut(u8),
 {
-    let resp = winhttp_open_get_following_redirects(url, false)?;
+    let resp = winhttp_open_get_following_redirects(client, url, false)?;
     if !(200..300).contains(&resp.status) {
         return Err(UpdateError::HttpStatus {
             status: resp.status,
         });
     }
     validate_download_total(resp.total_bytes)?;
-    let mut file = File::create(dest).map_err(|e| UpdateError::Io(e.to_string()))?;
-    let mut buf = [0u8; 32 * 1024];
+    let raw_file = File::create(dest).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let mut file = BufWriter::with_capacity(128 * 1024, raw_file);
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     let mut last_pct: u8 = 0;
     loop {
@@ -983,7 +1033,9 @@ where
         if written > MAX_DOWNLOAD_BYTES {
             return Err(UpdateError::DownloadTooLarge);
         }
-        file.write_all(&buf[..read as usize])
+        let chunk = &buf[..read as usize];
+        hasher.update(chunk);
+        file.write_all(chunk)
             .map_err(|e| UpdateError::Io(e.to_string()))?;
         if let Some(total) = resp.total_bytes
             && let Some(pct) = written.saturating_mul(99).checked_div(total)
@@ -997,7 +1049,7 @@ where
     }
     file.flush().map_err(|e| UpdateError::Io(e.to_string()))?;
     validate_download_written(resp.total_bytes, written)?;
-    Ok(())
+    Ok(hasher.finalize_hex())
 }
 
 // --- Pure-Rust SHA-256 (FIPS 180-4) ---
@@ -1111,17 +1163,15 @@ impl Sha256 {
 
     fn finalize_hex(mut self) -> String {
         let total_bits = self.total_bits;
-        let mut pad = [0u8; 72];
-        pad[0] = 0x80;
         let pad_len = if self.buf_len < 56 {
             56 - self.buf_len
         } else {
             120 - self.buf_len
         };
-        let mut tail = Vec::with_capacity(pad_len + 8);
-        tail.extend_from_slice(&pad[..pad_len]);
-        tail.extend_from_slice(&total_bits.to_be_bytes());
-        self.update(&tail);
+        let mut tail = [0u8; 128];
+        tail[0] = 0x80;
+        tail[pad_len..pad_len + 8].copy_from_slice(&total_bits.to_be_bytes());
+        self.update(&tail[..pad_len + 8]);
 
         let mut hex = String::with_capacity(64);
         for word in self.state {

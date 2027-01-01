@@ -7,7 +7,7 @@ use nib_app_core::{
         install_shell_integration, is_shell_integration_installed, local_timestamp_now,
         uninstall_shell_integration,
     },
-    text_is_representable_in,
+    text_chunks_are_representable_in,
 };
 
 impl WorkspaceView {
@@ -90,8 +90,11 @@ impl WorkspaceView {
         }
         self.tabs[idx].commit_active_block(window, cx);
         self.tabs[idx].pull_from_editor(cx);
-        let text = self.tabs[idx].editor_state.read(cx).text().to_string();
-        if !text_is_representable_in(&text, encoding) {
+        let representable = {
+            let text = self.tabs[idx].editor_state.read(cx).text();
+            text_chunks_are_representable_in(text.chunks(), encoding)
+        };
+        if !representable {
             let msg = fill(
                 t(self.locale(), Key::EncodingUnrepresentableSwitch),
                 &[("encoding", encoding.label())],
@@ -202,6 +205,7 @@ impl WorkspaceView {
         self.context_menu = None;
         self.status_picker = None;
         self.find_open = false;
+        self.find_debounce_task = None;
         self.go_to_open = true;
         self.go_to_error = None;
         let current_line = self
@@ -336,13 +340,13 @@ impl WorkspaceView {
             self.active_tab = Some(idx);
             self.tab_scroll.scroll_to_item(idx);
         }
-        self.persist_session();
+        self.persist_session(cx);
         activate_main_window(window, cx);
         cx.notify();
     }
 
-    /// Poll an IPC channel on the UI thread so incoming "Open with Nib" requests
-    /// from Explorer reuse tabs in this window.
+    /// Wait on an IPC channel in a background task so incoming "Open with Nib"
+    /// requests from Explorer reuse tabs in this window with zero idle polling.
     pub fn attach_ipc_receiver(
         &mut self,
         rx: std::sync::mpsc::Receiver<Vec<PathBuf>>,
@@ -350,37 +354,46 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         cx.spawn_in(window, async move |this, win_cx| {
+            let mut rx = rx;
             loop {
-                let mut merged: Vec<PathBuf> = Vec::new();
-                let mut disconnected = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(mut paths) => merged.append(&mut paths),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
+                let (rx_back, merged, disconnected) = win_cx
+                    .background_spawn(async move {
+                        let mut merged: Vec<PathBuf> = Vec::new();
+                        let mut disconnected = false;
+                        match rx.recv() {
+                            Ok(mut paths) => {
+                                merged.append(&mut paths);
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok(mut more) => merged.append(&mut more),
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvError) => {
+                                disconnected = true;
+                            }
                         }
-                    }
-                }
-                if !merged.is_empty() {
-                    let paths = merged;
-                    if this
+                        (rx, merged, disconnected)
+                    })
+                    .await;
+                rx = rx_back;
+                if !merged.is_empty()
+                    && this
                         .update_in(win_cx, |this, window, cx| {
-                            this.open_forwarded_paths(paths, window, cx);
+                            this.open_forwarded_paths(merged, window, cx);
                         })
                         .is_err()
-                    {
-                        break;
-                    }
+                {
+                    break;
                 }
                 if disconnected {
                     break;
                 }
-                win_cx
-                    .background_executor()
-                    .timer(std::time::Duration::from_millis(120))
-                    .await;
             }
         })
         .detach();

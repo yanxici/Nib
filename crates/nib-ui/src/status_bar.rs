@@ -2,9 +2,10 @@ use nib_app_core::ViewMode;
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph},
+    motion,
     theme::{
-        FONT_MONO, ICON_2XS, LINE_2XS, Palette, RADIUS_SM, STATUS_BAR_H, TEXT_2XS, TEXT_3XS,
-        WEIGHT_UI_LABEL, alpha,
+        ICON_2XS, LINE_2XS, Palette, RADIUS_SM, STATUS_BAR_H, TEXT_2XS, TEXT_3XS, WEIGHT_UI_LABEL,
+        alpha,
     },
     ui_kit::*,
 };
@@ -15,6 +16,17 @@ use crate::{
     workspace::{StatusPicker, WorkspaceView},
 };
 
+fn status_spinner_or_glyph(color: Hsla, reduce_motion: bool) -> AnyElement {
+    if reduce_motion {
+        glyph(Ico::LoaderCircle, ICON_2XS, color).into_any_element()
+    } else {
+        component::spinner::Spinner::new()
+            .small()
+            .color(color)
+            .into_any_element()
+    }
+}
+
 pub fn render_status_picker(
     view: &WorkspaceView,
     p: Palette,
@@ -22,6 +34,7 @@ pub fn render_status_picker(
     cx: &mut Context<WorkspaceView>,
 ) -> Option<AnyElement> {
     let picker = view.status_picker?;
+    let mono_font = Palette::mono_font(cx);
     let (title, position) = match picker {
         StatusPicker::Encoding(pos) => (t(lang, Key::EncodingMenuTitle), pos),
         StatusPicker::LineEnding(pos) => (t(lang, Key::LineEndingMenuTitle), pos),
@@ -77,7 +90,7 @@ pub fn render_status_picker(
                             transparent_black()
                         })
                         .hover(move |st| st.bg(alpha(p.accent, 0.14)))
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font.clone())
                         .text_size(px(TEXT_2XS))
                         .text_color(if active { p.accent } else { p.body })
                         .child(enc.label())
@@ -114,7 +127,7 @@ pub fn render_status_picker(
                             transparent_black()
                         })
                         .hover(move |st| st.bg(alpha(p.accent, 0.14)))
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font.clone())
                         .text_size(px(TEXT_2XS))
                         .text_color(if active { p.accent } else { p.body })
                         .child(label)
@@ -131,6 +144,12 @@ pub fn render_status_picker(
         }
     }
 
+    let animated_card: AnyElement = if cx.reduce_motion() {
+        card.into_any_element()
+    } else {
+        motion::rise_in("nib-status-picker-enter", div().child(card), 0).into_any_element()
+    };
+
     // Position menu above the clicked badge and keep it inside the window.
     let above = Point {
         x: position.x,
@@ -142,7 +161,7 @@ pub fn render_status_picker(
                 .anchor(gpui::Anchor::BottomLeft)
                 .position(above)
                 .snap_to_window()
-                .child(card),
+                .child(animated_card),
         )
         .with_priority(4)
         .into_any_element(),
@@ -155,13 +174,15 @@ pub fn render_status_bar(
     lang: Locale,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
+    let mono_font = Palette::mono_font(cx);
+    let reduce_motion = cx.reduce_motion();
     let tab = view.active_tab();
     let update_pill = update_badge_text(lang, &view.update_state).map(|label| {
         let downloading = matches!(view.update_state, UpdateState::Downloading { .. });
-        let ico = if downloading {
-            Ico::LoaderCircle
+        let lead_icon = if downloading {
+            status_spinner_or_glyph(p.accent, reduce_motion)
         } else {
-            Ico::Download
+            glyph(Ico::Download, ICON_2XS, p.accent).into_any_element()
         };
         div()
             .id("nib-status-update-pill")
@@ -175,7 +196,7 @@ pub fn render_status_bar(
             .bg(alpha(p.accent, if p.dark { 0.18 } else { 0.12 }))
             .border_1()
             .border_color(alpha(p.accent, 0.35))
-            .font_family(FONT_MONO)
+            .font_family(mono_font.clone())
             .text_size(px(TEXT_3XS))
             .line_height(px(LINE_2XS))
             .font_weight(WEIGHT_UI_LABEL)
@@ -188,52 +209,97 @@ pub fn render_status_bar(
                         this.trigger_update_action(window, cx);
                     }))
             })
-            .child(glyph(ico, ICON_2XS, p.accent))
+            .child(lead_icon)
             .child(label)
     });
 
     let left = if let Some(tab) = tab {
-        let (dot_color, status_label) = if tab.saving {
-            (p.info, t(lang, Key::SavingDocument))
+        let (dot_color, label_color, pill_bg, status_label) = if tab.saving {
+            (
+                p.info,
+                p.info,
+                alpha(p.info, if p.dark { 0.14 } else { 0.10 }),
+                t(lang, Key::SavingDocument),
+            )
         } else if tab.is_loading() || tab.is_streaming() {
-            (p.info, t(lang, Key::StatusLoading))
+            (
+                p.info,
+                p.info,
+                alpha(p.info, if p.dark { 0.14 } else { 0.10 }),
+                t(lang, Key::StatusLoading),
+            )
         } else if tab.is_unsupported() {
-            (p.warning, t(lang, Key::StatusUnsupported))
+            (
+                p.warning,
+                p.warning,
+                alpha(p.warning, if p.dark { 0.14 } else { 0.10 }),
+                t(lang, Key::StatusUnsupported),
+            )
         } else if tab.is_hex_inspect() {
-            (p.info, t(lang, Key::StatusHex))
+            (
+                p.info,
+                p.info,
+                alpha(p.info, if p.dark { 0.14 } else { 0.10 }),
+                t(lang, Key::StatusHex),
+            )
         } else if tab.is_large_read_only() {
-            (p.info, t(lang, Key::StatusReadOnly))
+            (
+                p.info,
+                p.info,
+                alpha(p.info, if p.dark { 0.14 } else { 0.10 }),
+                t(lang, Key::StatusReadOnly),
+            )
         } else if tab.is_extracted_text() {
-            (p.info, t(lang, Key::StatusExtracted))
+            (
+                p.info,
+                p.info,
+                alpha(p.info, if p.dark { 0.14 } else { 0.10 }),
+                t(lang, Key::StatusExtracted),
+            )
         } else if tab.dirty {
-            (p.warning, t(lang, Key::StatusUnsaved))
+            (
+                p.warning,
+                p.warning,
+                alpha(p.warning, if p.dark { 0.14 } else { 0.10 }),
+                t(lang, Key::StatusUnsaved),
+            )
         } else {
-            (p.success, t(lang, Key::StatusSaved))
+            (
+                alpha(p.muted, 0.55),
+                p.muted,
+                alpha(p.chrome, 0.9),
+                t(lang, Key::StatusSaved),
+            )
         };
         let path_str = tab
             .path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| tab.title.clone());
-        let left_ico = if tab.is_loading() || tab.is_streaming() {
-            Ico::LoaderCircle
-        } else if tab.is_unsupported() {
-            Ico::FileExclamationPoint
-        } else if tab.is_hex_inspect() {
-            Ico::Binary
-        } else if tab.is_extracted_text() {
-            Ico::FileText
-        } else if tab.is_markdown() {
-            Ico::BookOpen
+        let left_icon = if tab.is_loading() || tab.is_streaming() {
+            status_spinner_or_glyph(p.info, reduce_motion)
         } else {
-            Ico::FileText
+            let ico = if tab.is_unsupported() {
+                Ico::FileExclamationPoint
+            } else if tab.is_hex_inspect() {
+                Ico::Binary
+            } else if tab.is_extracted_text() {
+                Ico::FileText
+            } else if tab.is_markdown() {
+                Ico::BookOpen
+            } else {
+                Ico::FileText
+            };
+            glyph(ico, ICON_2XS, p.muted).into_any_element()
         };
 
         div()
             .flex()
+            .flex_1()
             .items_center()
             .gap(px(8.))
             .min_w_0()
+            .overflow_hidden()
             .whitespace_nowrap()
             .child(
                 div()
@@ -244,26 +310,26 @@ pub fn render_status_bar(
                     .px(px(7.))
                     .py(px(1.5))
                     .rounded_full()
-                    .bg(alpha(dot_color, if p.dark { 0.14 } else { 0.10 }))
+                    .bg(pill_bg)
                     .child(div().size(px(6.)).rounded_full().bg(dot_color))
                     .child(
                         div()
                             .text_size(px(TEXT_2XS))
                             .line_height(px(LINE_2XS))
                             .font_weight(WEIGHT_UI_LABEL)
-                            .text_color(dot_color)
+                            .text_color(label_color)
                             .whitespace_nowrap()
                             .child(status_label),
                     ),
             )
             .child(div().w(px(1.)).h(px(10.)).bg(p.hairline()))
-            .child(glyph(left_ico, ICON_2XS, p.muted))
+            .child(left_icon)
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
-                    .max_w(px(420.))
                     .truncate()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font.clone())
                     .text_size(px(TEXT_2XS))
                     .line_height(px(LINE_2XS))
                     .text_color(p.muted)
@@ -272,6 +338,9 @@ pub fn render_status_bar(
     } else {
         div()
             .flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap(px(6.))
             .text_size(px(TEXT_2XS))
@@ -301,6 +370,59 @@ pub fn render_status_bar(
             &[("n", &tab.stats.lines.to_string())],
         );
         let is_plain = matches!(tab.special_state, TabSpecialState::None);
+        let show_cursor = is_plain
+            && !tab.is_read_only_surface()
+            && !tab.is_streaming()
+            && tab.view_mode != ViewMode::Read;
+        let cursor_pill = show_cursor.then(|| {
+            let (line, col) = {
+                let ed = tab.editor_state.read(cx);
+                let offset = ed.cursor();
+                let text = ed.text();
+                let pt = text.offset_to_point(offset);
+                let col = if pt.column <= 4096 {
+                    let line_slice = text.slice_line(pt.row);
+                    let end = pt.column.min(line_slice.len());
+                    line_slice.slice(..end).chars().count() + 1
+                } else {
+                    pt.column + 1
+                };
+                (pt.row + 1, col)
+            };
+            let cursor_label = fill(
+                t(lang, Key::StatusCursor),
+                &[("line", &line.to_string()), ("col", &col.to_string())],
+            );
+            let go_to_tip: SharedString = t(lang, Key::StatusGoToTip).into();
+            div()
+                .id(("status-cursor-pos", tab.id))
+                .flex_none()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(RADIUS_SM - 1.))
+                .bg(alpha(p.chrome, 0.9))
+                .border_1()
+                .border_color(p.hairline())
+                .font_family(mono_font.clone())
+                .text_size(px(TEXT_3XS))
+                .line_height(px(LINE_2XS))
+                .text_color(p.body)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .hover(move |st| {
+                    st.bg(p.hover)
+                        .border_color(alpha(p.border, 1.0))
+                        .text_color(p.text)
+                })
+                .tooltip(move |window, cx| {
+                    component::tooltip::Tooltip::new(go_to_tip.clone()).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_go_to_bar(window, cx);
+                }))
+                .child(cursor_label)
+        });
+
         let special_badge: Option<(String, bool)> = if tab.is_loading() {
             let pct = match &tab.special_state {
                 TabSpecialState::Loading { progress, .. } => {
@@ -332,7 +454,8 @@ pub fn render_status_bar(
             None
         };
 
-        let badge = |text: String, accent: bool| {
+        let mono_for_badge = mono_font.clone();
+        let badge = move |text: String, accent: bool| {
             div()
                 .flex_none()
                 .px(px(6.))
@@ -349,7 +472,7 @@ pub fn render_status_bar(
                 } else {
                     p.hairline()
                 })
-                .font_family(FONT_MONO)
+                .font_family(mono_for_badge.clone())
                 .text_size(px(TEXT_3XS))
                 .line_height(px(LINE_2XS))
                 .text_color(if accent { p.accent } else { p.muted })
@@ -376,14 +499,18 @@ pub fn render_status_bar(
                     p.hairline()
                 },
             )
-            .font_family(FONT_MONO)
+            .font_family(mono_font.clone())
             .text_size(px(TEXT_3XS))
             .line_height(px(LINE_2XS))
             .text_color(if can_change_format { p.body } else { p.muted })
             .whitespace_nowrap()
             .when(can_change_format, |d| {
                 d.cursor_pointer()
-                    .hover(move |st| st.bg(alpha(p.accent, 0.14)))
+                    .hover(move |st| {
+                        st.bg(p.hover)
+                            .border_color(alpha(p.border, 1.0))
+                            .text_color(p.text)
+                    })
                     .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
                         this.context_menu = None;
                         this.find_open = false;
@@ -415,14 +542,18 @@ pub fn render_status_bar(
                     p.hairline()
                 },
             )
-            .font_family(FONT_MONO)
+            .font_family(mono_font.clone())
             .text_size(px(TEXT_3XS))
             .line_height(px(LINE_2XS))
             .text_color(if can_change_format { p.body } else { p.muted })
             .whitespace_nowrap()
             .when(can_change_format, |d| {
                 d.cursor_pointer()
-                    .hover(move |st| st.bg(alpha(p.accent, 0.14)))
+                    .hover(move |st| {
+                        st.bg(p.hover)
+                            .border_color(alpha(p.border, 1.0))
+                            .text_color(p.text)
+                    })
                     .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                         this.context_menu = None;
                         this.find_open = false;
@@ -445,6 +576,7 @@ pub fn render_status_bar(
                 || !tab.is_markdown());
         let wrap_on = crate::wrap_job::wrap_button_on(tab);
         let wrap_tab_id = tab.id;
+        let wrap_tip: SharedString = t(lang, Key::StatusWrapTip).into();
         let wrap_pill = div()
             .id(("status-word-wrap", wrap_tab_id))
             .flex_none()
@@ -452,22 +584,30 @@ pub fn render_status_bar(
             .py(px(1.))
             .rounded(px(RADIUS_SM - 1.))
             .bg(if wrap_on {
-                alpha(p.accent, if p.dark { 0.20 } else { 0.13 })
+                alpha(p.text, if p.dark { 0.10 } else { 0.06 })
             } else {
                 alpha(p.chrome, 0.9)
             })
             .border_1()
             .border_color(if wrap_on {
-                alpha(p.accent, 0.45)
+                alpha(p.border, if p.dark { 0.95 } else { 0.9 })
             } else {
                 p.hairline()
             })
-            .font_family(FONT_MONO)
+            .font_family(mono_font.clone())
             .text_size(px(TEXT_3XS))
             .line_height(px(LINE_2XS))
-            .text_color(if wrap_on { p.accent } else { p.muted })
+            .text_color(if wrap_on { p.body } else { p.muted })
             .whitespace_nowrap()
             .cursor_pointer()
+            .hover(move |st| {
+                st.bg(p.hover)
+                    .border_color(alpha(p.border, 1.0))
+                    .text_color(p.text)
+            })
+            .tooltip(move |window, cx| {
+                component::tooltip::Tooltip::new(wrap_tip.clone()).build(window, cx)
+            })
             .child(t(
                 lang,
                 if wrap_on {
@@ -491,7 +631,7 @@ pub fn render_status_bar(
             .flex_none()
             .items_center()
             .gap(px(8.))
-            .font_family(FONT_MONO)
+            .font_family(mono_font)
             .text_size(px(TEXT_2XS))
             .line_height(px(LINE_2XS))
             .text_color(p.muted)
@@ -499,18 +639,21 @@ pub fn render_status_bar(
             .when(is_plain, |d| {
                 d.when(!tab.is_large_read_only() && !tab.rope_only(), |d| {
                     d.child(words)
-                        .when(tab.stats.reading_minutes > 0, |d| d.child(read_min))
+                        .when(tab.is_markdown() && tab.stats.reading_minutes > 0, |d| {
+                            d.child(read_min)
+                        })
                 })
                 .child(lines)
+                .when_some(cursor_pill, |d, pill| d.child(pill))
                 .when(wrap_available, |d| d.child(wrap_pill))
                 .child(encoding_badge)
                 .child(line_ending_badge)
                 .when(!tab.is_large_read_only(), |d| {
                     d.when(tab.fast_mode, |d| {
-                        d.child(badge(t(lang, Key::LargeFilePerfHint).into(), true))
+                        d.child(badge(t(lang, Key::LargeFilePerfHint).into(), false))
                     })
                 })
-                .child(badge(mode_label.into(), true))
+                .child(badge(mode_label.into(), false))
             })
             .when_some(special_badge, |d, (label, accent)| {
                 d.child(badge(label, accent))
@@ -522,7 +665,7 @@ pub fn render_status_bar(
             .flex_none()
             .items_center()
             .gap(px(8.))
-            .font_family(FONT_MONO)
+            .font_family(mono_font)
             .text_size(px(TEXT_3XS))
             .line_height(px(LINE_2XS))
             .text_color(p.faint)
@@ -536,6 +679,7 @@ pub fn render_status_bar(
         .flex_none()
         .items_center()
         .justify_between()
+        .gap(px(16.))
         .w_full()
         .h(px(STATUS_BAR_H))
         .px(px(12.))

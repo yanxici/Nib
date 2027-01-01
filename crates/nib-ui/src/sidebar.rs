@@ -12,9 +12,8 @@ use nib_ui_kit::{
     motion,
     primitives::{BadgeTone, badge_pill, drawer_header, empty_state, top_highlight},
     theme::{
-        FILE_ROW_H, FILE_TREE_GAP, FILE_TREE_INDENT, FONT_MONO, ICON_XS, LINE_2XS, LINE_XS,
-        OUTLINE_ROW_H, Palette, RADIUS_LG, RADIUS_MD, TEXT_2XS, TEXT_3XS, TEXT_XS, WEIGHT_UI_LABEL,
-        alpha,
+        FILE_ROW_H, FILE_TREE_GAP, FILE_TREE_INDENT, ICON_XS, LINE_2XS, LINE_XS, OUTLINE_ROW_H,
+        Palette, RADIUS_LG, RADIUS_MD, TEXT_2XS, TEXT_3XS, TEXT_XS, WEIGHT_UI_LABEL, alpha,
     },
     ui_kit::*,
 };
@@ -32,24 +31,40 @@ pub(crate) struct FlatTreeRow {
 
 #[derive(Default)]
 struct TreeRows {
+    root: Option<PathBuf>,
     revision: Option<u64>,
     filter: String,
+    truncated: bool,
+    canon_cache: HashMap<PathBuf, Option<PathBuf>>,
     rows: Vec<FlatTreeRow>,
 }
 
-pub(crate) fn collect_tree_rows(
+#[allow(clippy::too_many_arguments)]
+fn collect_tree_rows_cached(
     dir: &Path,
     depth: usize,
     expanded: &HashSet<PathBuf>,
     cached_dirs: &HashMap<PathBuf, Vec<FileEntry>>,
     visited_ancestors: &mut HashSet<PathBuf>,
+    canon_cache: &mut HashMap<PathBuf, Option<PathBuf>>,
     filter_lower: &str,
     out: &mut Vec<FlatTreeRow>,
+    truncated: &mut bool,
 ) {
     if depth > 6 || out.len() > 600 {
+        *truncated = true;
         return;
     }
-    let canon = std::fs::canonicalize(dir).ok();
+    let canon = if let Some(cached) = canon_cache.get(dir) {
+        cached.clone()
+    } else {
+        if canon_cache.len() >= 1024 {
+            canon_cache.clear();
+        }
+        let resolved = std::fs::canonicalize(dir).ok();
+        canon_cache.insert(dir.to_path_buf(), resolved.clone());
+        resolved
+    };
     if let Some(ref c) = canon
         && !visited_ancestors.insert(c.clone())
     {
@@ -57,6 +72,10 @@ pub(crate) fn collect_tree_rows(
     }
     if let Some(entries) = cached_dirs.get(dir) {
         for entry in entries {
+            if out.len() > 600 {
+                *truncated = true;
+                break;
+            }
             let is_exp = entry.is_dir && expanded.contains(&entry.path);
             let name_matches =
                 filter_lower.is_empty() || entry.name.to_lowercase().contains(filter_lower);
@@ -68,14 +87,16 @@ pub(crate) fn collect_tree_rows(
                         expanded: is_exp,
                     });
                     if is_exp {
-                        collect_tree_rows(
+                        collect_tree_rows_cached(
                             &entry.path,
                             depth + 1,
                             expanded,
                             cached_dirs,
                             visited_ancestors,
+                            canon_cache,
                             filter_lower,
                             out,
+                            truncated,
                         );
                     }
                 }
@@ -91,6 +112,31 @@ pub(crate) fn collect_tree_rows(
     if let Some(c) = canon {
         visited_ancestors.remove(&c);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn collect_tree_rows(
+    dir: &Path,
+    depth: usize,
+    expanded: &HashSet<PathBuf>,
+    cached_dirs: &HashMap<PathBuf, Vec<FileEntry>>,
+    visited_ancestors: &mut HashSet<PathBuf>,
+    filter_lower: &str,
+    out: &mut Vec<FlatTreeRow>,
+) {
+    let mut canon_cache = HashMap::new();
+    let mut truncated = false;
+    collect_tree_rows_cached(
+        dir,
+        depth,
+        expanded,
+        cached_dirs,
+        visited_ancestors,
+        &mut canon_cache,
+        filter_lower,
+        out,
+        &mut truncated,
+    );
 }
 
 pub fn render_sidebar(
@@ -275,30 +321,47 @@ fn render_files_panel(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.display().to_string());
     let filter_text = view.file_filter_input.read(cx).value().to_lowercase();
-    // Flattening follows directory links. Only repeat that work when the tree or filter changes.
+    // Flattening follows directory links. Reuse cached canonical paths across filter edits.
     let tree = window.use_keyed_state("nib-tree-rows", cx, |_, _| TreeRows::default());
-    if tree.read(cx).revision != Some(view.tree_revision) || tree.read(cx).filter != filter_text {
+    let needs_rebuild = {
+        let cached = tree.read(cx);
+        cached.root.as_ref() != Some(&root)
+            || cached.revision != Some(view.tree_revision)
+            || cached.filter != filter_text
+    };
+    if needs_rebuild {
         tree.update(cx, |cache, _| {
+            if cache.root.as_ref() != Some(&root) {
+                cache.canon_cache.clear();
+                cache.root = Some(root.clone());
+            }
             cache.rows.clear();
-            collect_tree_rows(
+            cache.truncated = false;
+            collect_tree_rows_cached(
                 &root,
                 0,
                 &view.expanded_dirs,
                 &view.cached_dirs,
                 &mut HashSet::new(),
+                &mut cache.canon_cache,
                 &filter_text,
                 &mut cache.rows,
+                &mut cache.truncated,
             );
             cache.revision = Some(view.tree_revision);
             cache.filter = filter_text;
         });
     }
+    let (row_count, truncated) = {
+        let cached = tree.read(cx);
+        (cached.rows.len(), cached.truncated)
+    };
     let root_for_row_menu = root.clone();
     let root_for_blank_menu = root;
 
     let list_body = uniform_list(
         "nib-file-tree-scroll",
-        tree.read(cx).rows.len(),
+        row_count,
         cx.processor(move |view, range: Range<usize>, _, cx| {
             let active_path = view.active_tab().and_then(|t| t.path.as_deref());
             let rows = &tree.read(cx).rows;
@@ -377,6 +440,23 @@ fn render_files_panel(
                 .child(Input::new(&view.file_filter_input).small()),
         )
         .child(sidebar_list(list_body, scroll, "nib-file-tree-scrollbar"))
+        .when(truncated, |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .border_t_1()
+                    .border_color(p.soft)
+                    .text_size(px(TEXT_3XS))
+                    .line_height(px(LINE_2XS))
+                    .text_color(p.faint)
+                    .child(fill(
+                        t(lang, Key::TreeTruncatedHint),
+                        &[("count", &row_count.to_string())],
+                    )),
+            )
+        })
 }
 
 fn sidebar_list(
@@ -418,6 +498,7 @@ fn file_row(
         None
     };
     let extractable = kind.is_some_and(is_extractable_document_kind);
+    let row_tip: SharedString = row.entry.path.display().to_string().into();
 
     let item = div()
         .id(("tree-row", i))
@@ -438,6 +519,9 @@ fn file_row(
             FontWeight::NORMAL
         })
         .text_color(if is_selected { p.text } else { p.body })
+        .tooltip(move |window, cx| {
+            component::tooltip::Tooltip::new(row_tip.clone()).build(window, cx)
+        })
         .when(is_selected, |d| {
             d.bg(p.selected)
                 .border_1()
@@ -448,7 +532,7 @@ fn file_row(
         })
         .when(depth > 0, |mut d| {
             for level in 0..depth {
-                let guide_x = 13.5 + (level as f32) * FILE_TREE_INDENT;
+                let guide_x = 14. + (level as f32) * FILE_TREE_INDENT;
                 d = d.child(
                     div()
                         .absolute()
@@ -564,6 +648,7 @@ fn render_outline_panel(
             ));
     }
 
+    let mono_font = Palette::mono_font(cx);
     let body = uniform_list(
         "nib-outline-scroll",
         heading_count,
@@ -572,7 +657,7 @@ fn render_outline_panel(
                 return Vec::new();
             };
             range
-                .map(|idx| outline_row(idx, &tab.outline[idx], p, cx))
+                .map(|idx| outline_row(idx, &tab.outline[idx], &mono_font, p, cx))
                 .collect()
         }),
     )
@@ -590,7 +675,13 @@ fn render_outline_panel(
         .child(sidebar_list(body, scroll, "nib-outline-scrollbar"))
 }
 
-fn outline_row(idx: usize, h: &HeadingItem, p: Palette, cx: &Context<WorkspaceView>) -> Div {
+fn outline_row(
+    idx: usize,
+    h: &HeadingItem,
+    mono_font: &SharedString,
+    p: Palette,
+    cx: &Context<WorkspaceView>,
+) -> Div {
     let indent = (h.level.saturating_sub(1) as f32) * 12.;
     let byte_start = h.byte_start;
     let line_no = h.line;
@@ -614,7 +705,7 @@ fn outline_row(idx: usize, h: &HeadingItem, p: Palette, cx: &Context<WorkspaceVi
             .child(
                 div()
                     .flex_none()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font.clone())
                     .text_size(px(TEXT_3XS))
                     .text_color(if h.level == 1 { p.brand } else { p.faint })
                     .child(badge),
@@ -637,9 +728,22 @@ fn outline_row(idx: usize, h: &HeadingItem, p: Palette, cx: &Context<WorkspaceVi
     )
 }
 
-fn search_row(idx: usize, hit: &SearchHit, p: Palette, cx: &Context<WorkspaceView>) -> Div {
+fn search_row(
+    idx: usize,
+    hit: &SearchHit,
+    mono_font: &SharedString,
+    p: Palette,
+    cx: &Context<WorkspaceView>,
+) -> Div {
     let path = hit.path.clone();
     let line = hit.line;
+    let tip: SharedString = format!(
+        "{}:{}\n{}",
+        hit.path.display(),
+        hit.line,
+        hit.preview.trim()
+    )
+    .into();
     div().w_full().pb(px(6.)).child(
         div()
             .id(("search-hit", idx))
@@ -651,6 +755,9 @@ fn search_row(idx: usize, hit: &SearchHit, p: Palette, cx: &Context<WorkspaceVie
             .rounded(px(RADIUS_MD))
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
+            .tooltip(move |window, cx| {
+                component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.open_file_path(path.clone(), window, cx) {
                     let byte_offset = this
@@ -680,7 +787,7 @@ fn search_row(idx: usize, hit: &SearchHit, p: Palette, cx: &Context<WorkspaceVie
                     .child(
                         div()
                             .flex_none()
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font.clone())
                             .text_size(px(TEXT_3XS))
                             .text_color(p.accent)
                             .child(format!(":{}", hit.line)),
@@ -690,7 +797,7 @@ fn search_row(idx: usize, hit: &SearchHit, p: Palette, cx: &Context<WorkspaceVie
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_family(FONT_MONO)
+                    .font_family(mono_font.clone())
                     .text_size(px(TEXT_2XS))
                     .line_height(px(LINE_2XS))
                     .text_color(p.muted)
@@ -752,10 +859,11 @@ fn render_search_panel(
     } else if view.folder_search_hits.is_empty() {
         empty_state(p, Ico::Search, t(lang, Key::SearchNoMatches), query).into_any_element()
     } else {
+        let mono_font = Palette::mono_font(cx);
         let count = div()
             .px_2()
             .pb_1()
-            .font_family(FONT_MONO)
+            .font_family(mono_font.clone())
             .text_size(px(TEXT_3XS))
             .text_color(p.muted)
             .child(fill(
@@ -767,7 +875,7 @@ fn render_search_panel(
             view.folder_search_hits.len(),
             cx.processor(move |view, range: Range<usize>, _, cx| {
                 range
-                    .map(|idx| search_row(idx, &view.folder_search_hits[idx], p, cx))
+                    .map(|idx| search_row(idx, &view.folder_search_hits[idx], &mono_font, p, cx))
                     .collect()
             }),
         )

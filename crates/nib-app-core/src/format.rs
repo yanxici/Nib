@@ -160,41 +160,88 @@ pub struct UnsupportedFileInfo {
     pub header_hex: String,
 }
 
+fn ext_in(ext: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| ext.eq_ignore_ascii_case(c))
+}
+
 /// Fast extension-only classification used by file tree badges and pre-checks.
 pub fn classify_extension(path: &Path) -> Option<UnsupportedKind> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref()? {
-        "wps" | "wpt" => Some(UnsupportedKind::WpsWriter),
-        "et" | "ett" => Some(UnsupportedKind::WpsSpreadsheet),
-        "dps" | "dpt" => Some(UnsupportedKind::WpsPresentation),
-        "ofd" => Some(UnsupportedKind::OfdDocument),
-        "doc" | "docx" | "dot" | "dotx" | "docm" | "dotm" => Some(UnsupportedKind::OfficeWord),
-        "xls" | "xlsx" | "xlsm" | "xlsb" | "xlt" | "xltx" | "xltm" | "xla" | "xlam" => {
-            Some(UnsupportedKind::OfficeExcel)
-        }
-        "ppt" | "pptx" | "pptm" | "pps" | "ppsx" | "ppsm" | "pot" | "potx" | "potm" => {
-            Some(UnsupportedKind::OfficePowerPoint)
-        }
-        "odt" | "ods" | "odp" | "odg" | "odb" | "odf" | "odm" | "ott" | "ots" | "otp" | "otg" => {
-            Some(UnsupportedKind::OpenDocument)
-        }
-        "rtf" => Some(UnsupportedKind::RtfDocument),
-        "pdf" => Some(UnsupportedKind::Pdf),
-        "epub" | "mobi" | "azw" | "azw3" | "kfx" | "djvu" => Some(UnsupportedKind::Ebook),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "psd"
-        | "heic" | "heif" | "avif" => Some(UnsupportedKind::Image),
-        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" | "wma" | "mp4" | "mkv" | "avi" | "mov"
-        | "webm" | "wmv" | "flv" | "opus" | "mpeg" | "mpg" | "m4v" => Some(UnsupportedKind::Media),
-        "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "iso" | "dmg"
-        | "msi" | "cab" | "jar" | "apk" => Some(UnsupportedKind::Archive),
-        "exe" | "dll" | "so" | "dylib" | "sys" | "pdb" | "obj" | "lib" | "o" | "a" | "wasm"
-        | "class" | "pyc" | "pyo" => Some(UnsupportedKind::Executable),
-        "sqlite" | "sqlite3" | "db" | "mdb" | "accdb" => Some(UnsupportedKind::Database),
-        "ttf" | "otf" | "woff" | "woff2" | "ttc" => Some(UnsupportedKind::Font),
-        _ => None,
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if ext_in(ext, &["wps", "wpt"]) {
+        Some(UnsupportedKind::WpsWriter)
+    } else if ext_in(ext, &["et", "ett"]) {
+        Some(UnsupportedKind::WpsSpreadsheet)
+    } else if ext_in(ext, &["dps", "dpt"]) {
+        Some(UnsupportedKind::WpsPresentation)
+    } else if ext.eq_ignore_ascii_case("ofd") {
+        Some(UnsupportedKind::OfdDocument)
+    } else if ext_in(ext, &["doc", "docx", "dot", "dotx", "docm", "dotm"]) {
+        Some(UnsupportedKind::OfficeWord)
+    } else if ext_in(
+        ext,
+        &[
+            "xls", "xlsx", "xlsm", "xlsb", "xlt", "xltx", "xltm", "xla", "xlam",
+        ],
+    ) {
+        Some(UnsupportedKind::OfficeExcel)
+    } else if ext_in(
+        ext,
+        &[
+            "ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm",
+        ],
+    ) {
+        Some(UnsupportedKind::OfficePowerPoint)
+    } else if ext_in(
+        ext,
+        &[
+            "odt", "ods", "odp", "odg", "odb", "odf", "odm", "ott", "ots", "otp", "otg",
+        ],
+    ) {
+        Some(UnsupportedKind::OpenDocument)
+    } else if ext.eq_ignore_ascii_case("rtf") {
+        Some(UnsupportedKind::RtfDocument)
+    } else if ext.eq_ignore_ascii_case("pdf") {
+        Some(UnsupportedKind::Pdf)
+    } else if ext_in(ext, &["epub", "mobi", "azw", "azw3", "kfx", "djvu"]) {
+        Some(UnsupportedKind::Ebook)
+    } else if ext_in(
+        ext,
+        &[
+            "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "psd", "heic",
+            "heif", "avif",
+        ],
+    ) {
+        Some(UnsupportedKind::Image)
+    } else if ext_in(
+        ext,
+        &[
+            "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "mp4", "mkv", "avi", "mov", "webm",
+            "wmv", "flv", "opus", "mpeg", "mpg", "m4v",
+        ],
+    ) {
+        Some(UnsupportedKind::Media)
+    } else if ext_in(
+        ext,
+        &[
+            "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "iso", "dmg", "msi", "cab",
+            "jar", "apk",
+        ],
+    ) {
+        Some(UnsupportedKind::Archive)
+    } else if ext_in(
+        ext,
+        &[
+            "exe", "dll", "so", "dylib", "sys", "pdb", "obj", "lib", "o", "a", "wasm", "class",
+            "pyc", "pyo",
+        ],
+    ) {
+        Some(UnsupportedKind::Executable)
+    } else if ext_in(ext, &["sqlite", "sqlite3", "db", "mdb", "accdb"]) {
+        Some(UnsupportedKind::Database)
+    } else if ext_in(ext, &["ttf", "otf", "woff", "woff2", "ttc"]) {
+        Some(UnsupportedKind::Font)
+    } else {
+        None
     }
 }
 
@@ -247,12 +294,18 @@ pub fn sniff_bytes(path: &Path, sample: &[u8], byte_len: u64) -> Option<Unsuppor
                 {
                     return None;
                 }
-                let controls = sample
-                    .iter()
-                    .filter(|&&b| matches!(b, 1..=8 | 14..=31 | 127))
-                    .count();
-                if !sample.contains(&0) && (sample.len() < 32 || controls * 100 <= sample.len() * 8)
-                {
+                let mut controls = 0usize;
+                let mut has_nul = false;
+                for &b in sample {
+                    if b == 0 {
+                        has_nul = true;
+                        break;
+                    }
+                    if matches!(b, 1..=8 | 14..=31 | 127) {
+                        controls += 1;
+                    }
+                }
+                if !has_nul && (sample.len() < 32 || controls * 100 <= sample.len() * 8) {
                     return None;
                 }
                 container = ContainerHint::BinaryBytes;

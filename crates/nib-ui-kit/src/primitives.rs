@@ -336,3 +336,73 @@ pub fn empty_state(
                 .child(desc.into()),
         )
 }
+
+/// Thin overlay scrollbar style builder shared across sidebars, tabs, and modals.
+pub fn thin_scrollbar_styles(
+    p: Palette,
+    track_px: f32,
+    thumb_px: f32,
+    inset_px: f32,
+    min_length_px: f32,
+) -> impl FnOnce(gpui_base::ScrollbarStyles) -> gpui_base::ScrollbarStyles {
+    let thumb_idle = alpha(p.muted, if p.dark { 0.42 } else { 0.36 });
+    let thumb_hover = alpha(p.text, if p.dark { 0.58 } else { 0.48 });
+    let thumb_active = alpha(p.accent, 0.85);
+    let track_hover = alpha(p.border, if p.dark { 0.32 } else { 0.38 });
+    move |s| {
+        s.track(move |t| t.bg(transparent_black()).width(px(track_px)))
+            .track_hover(move |t| t.bg(track_hover).width(px(track_px)))
+            .track_active(move |t| t.bg(track_hover).width(px(track_px)))
+            .thumb(move |t| {
+                t.bg(thumb_idle)
+                    .width(px(thumb_px))
+                    .inset(px(inset_px))
+                    .radius(px(999.))
+                    .min_length(px(min_length_px))
+            })
+            .thumb_hover(move |t| {
+                t.bg(thumb_hover)
+                    .width(px(thumb_px))
+                    .inset(px(inset_px))
+                    .radius(px(999.))
+                    .min_length(px(min_length_px))
+            })
+            .thumb_active(move |t| {
+                t.bg(thumb_active)
+                    .width(px(thumb_px))
+                    .inset(px(inset_px))
+                    .radius(px(999.))
+                    .min_length(px(min_length_px))
+            })
+    }
+}
+
+/// Compact inline notice banner tinted with a WCAG-calibrated semantic tone (`info`, `warning`, `danger`, `success`).
+pub fn inline_banner(p: Palette, ico: Ico, tone: Hsla, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px(px(SPACE_3))
+        .py(px(6.))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(alpha(tone, if p.dark { 0.34 } else { 0.28 }))
+        .bg(alpha(tone, if p.dark { 0.14 } else { 0.10 }))
+        .text_size(px(TEXT_XS))
+        .line_height(px(LINE_XS))
+        .text_color(tone)
+        .child(glyph(ico, ICON_SM, tone))
+        .child(div().min_w_0().flex_1().child(text.into()))
+}
+
+/// Full-bleed modal scrim container centering its dialog child over `p.overlay`.
+pub fn modal_backdrop(p: Palette) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(p.overlay)
+}

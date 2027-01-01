@@ -7,7 +7,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -18,17 +18,18 @@ use gpui_component::spinner::Spinner;
 use nib_app_core::NibSettings;
 use nib_ui_kit::{
     i18n::{Key, Locale, t},
-    theme::Palette,
+    icons::{Ico, glyph},
+    theme::{ICON_SM, Palette, TEXT_2XS},
     ui_kit::*,
 };
 
 use crate::{WorkspaceView, doc_tab::DocTab};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
-// Larger slices with short yields: UI fallback slices run at ~90% CPU efficiency
-// instead of spending half their time sleeping between tiny 5 ms slices.
-const UI_SLICE: Duration = Duration::from_millis(12);
-const YIELD: Duration = Duration::from_millis(1);
+// Keep UI fallback slices under the 120Hz/144Hz frame budget while yielding
+// between slices for responsive input and painting.
+const UI_SLICE: Duration = Duration::from_millis(5);
+const YIELD: Duration = Duration::from_millis(4);
 
 /// Match gpui-base's synchronous wrap cutoffs; larger documents build off-thread
 /// with prewarmed character widths and visible progress UI.
@@ -36,8 +37,17 @@ fn small(bytes: usize, lines: usize) -> bool {
     bytes <= 32 * 1024 && lines <= 500
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PrewarmKey {
+    family: SharedString,
+    size_bits: u32,
+    scale_bits: u32,
+    weight_bits: u32,
+    style: FontStyle,
+}
+
 thread_local! {
-    static PREWARM_CACHE: RefCell<HashMap<(SharedString, u32), HashMap<char, f64>>> = RefCell::new(HashMap::new());
+    static PREWARM_CACHE: RefCell<HashMap<PrewarmKey, HashMap<char, f64>>> = RefCell::new(HashMap::new());
 }
 
 /// Common characters outside gpui-base's narrow ASCII/fullwidth CJK fast ranges
@@ -50,19 +60,27 @@ fn prewarm_snapshot(
     snapshot: &mut AsyncWrapSnapshot,
     font: Font,
     font_size: Pixels,
+    scale_bits: u32,
     ts: std::sync::Arc<gpui::TextSystem>,
 ) {
-    let map = prewarm_char_map(font, font_size, ts);
+    let map = prewarm_char_map(font, font_size, scale_bits, ts);
     snapshot.extend_known_chars(&map);
 }
 
 fn prewarm_char_map(
     font: Font,
     font_size: Pixels,
+    scale_bits: u32,
     ts: std::sync::Arc<gpui::TextSystem>,
 ) -> HashMap<char, f64> {
     let ts = gpui::WindowTextSystem::new(ts);
-    let key = (font.family.clone(), f32::from(font_size).to_bits());
+    let key = PrewarmKey {
+        family: font.family.clone(),
+        size_bits: f32::from(font_size).to_bits(),
+        scale_bits,
+        weight_bits: font.weight.0.to_bits(),
+        style: font.style,
+    };
     if let Some(cached) = PREWARM_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return cached;
     }
@@ -129,6 +147,7 @@ struct Request {
     lines: AtomicUsize,
     total: usize,
     shaped: AtomicUsize,
+    stage: AtomicU8,
 }
 
 impl Request {
@@ -138,6 +157,7 @@ impl Request {
             lines: AtomicUsize::new(0),
             total: total.max(1),
             shaped: AtomicUsize::new(0),
+            stage: AtomicU8::new(0),
         }
     }
 
@@ -148,7 +168,12 @@ impl Request {
         (lines * 80 / self.total).max(self.shaped.load(Ordering::Relaxed))
     }
 
+    fn stage(&self) -> u8 {
+        self.stage.load(Ordering::Relaxed)
+    }
+
     fn shaping(&self, start: usize, done: usize, total: usize) {
+        self.stage.store(1, Ordering::Relaxed);
         let pct = start + done.min(total) * (97 - start) / total.max(1);
         self.shaped.store(pct, Ordering::Relaxed);
     }
@@ -166,6 +191,7 @@ pub struct WrapJob {
 struct Running {
     request: Arc<Request>,
     percent: Cell<Option<usize>>,
+    stage: Cell<u8>,
     _task: Task<()>,
 }
 
@@ -382,24 +408,33 @@ fn queue(tab: &DocTab, cx: &mut Context<WorkspaceView>) {
             return;
         };
         let progress_view = ws.clone();
+        let poll_token = token.clone();
         let poll = cx.spawn(async move |cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(60))
                     .await;
-                if progress_view
-                    .update(cx, |ws, cx| {
-                        if let Some(tab) = find_tab(ws, id)
-                            && let Some(run) = tab.wrap_job.running.borrow().as_ref()
-                        {
-                            let pct = Some(run.request.percent());
-                            if run.percent.replace(pct) != pct {
-                                cx.notify();
-                            }
-                        }
-                    })
-                    .is_err()
-                {
+                if poll_token.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let keep_going = progress_view.update(cx, |ws, cx| {
+                    let Some(tab) = find_tab(ws, id) else {
+                        return false;
+                    };
+                    let running = tab.wrap_job.running.borrow();
+                    let Some(run) = running.as_ref() else {
+                        return false;
+                    };
+                    let pct = run.request.percent();
+                    let stage = run.request.stage();
+                    let pct_changed = run.percent.replace(Some(pct)) != Some(pct);
+                    let stage_changed = run.stage.replace(stage) != stage;
+                    if pct_changed || stage_changed {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
                     break;
                 }
             }
@@ -417,6 +452,7 @@ fn queue(tab: &DocTab, cx: &mut Context<WorkspaceView>) {
     tab.wrap_job.running.replace(Some(Running {
         request,
         percent,
+        stage: Cell::new(0),
         _task: task,
     }));
 }
@@ -436,7 +472,14 @@ async fn build(
             let mut snap = ed.prepare_async_wrap(width, cx);
             if snap.is_fast_monospace() {
                 let (font, font_size) = ed.wrap_font_and_size();
-                prewarm_snapshot(&mut snap, font, font_size, cx.text_system().clone());
+                let scale_bits = ed.last_scale_factor_bits();
+                prewarm_snapshot(
+                    &mut snap,
+                    font,
+                    font_size,
+                    scale_bits,
+                    cx.text_system().clone(),
+                );
             }
             snap
         })
@@ -498,6 +541,7 @@ async fn build(
     if !guard.get().needs_background_merge() {
         return Ok(guard);
     }
+    request.stage.store(2, Ordering::Relaxed);
     let worker = bg.clone();
     bg.spawn(async move {
         let built = guard
@@ -582,12 +626,17 @@ pub(crate) fn banner(
                 .bg(p.panel)
                 .border_b_1()
                 .border_color(p.hairline())
-                .text_size(px(12.))
+                .text_size(px(TEXT_2XS))
                 .text_color(p.text)
                 .child(
                     div()
                         .flex_none()
-                        .child(Spinner::new().small().color(p.accent)),
+                        .when(!cx.reduce_motion(), |d| {
+                            d.child(Spinner::new().small().color(p.accent))
+                        })
+                        .when(cx.reduce_motion(), |d| {
+                            d.child(glyph(Ico::LoaderCircle, ICON_SM, p.accent))
+                        }),
                 )
                 .child(div().flex_none().child(label))
                 .child(
@@ -601,7 +650,7 @@ pub(crate) fn banner(
                     Button::new(("nib-wrap-cancel", tab.id))
                         .ghost()
                         .small()
-                        .label(t(lang, Key::UnsavedCancel))
+                        .label(t(lang, Key::CommonCancel))
                         .on_click(cx.listener(move |ws, _, _, cx| {
                             if let Some(tab) = find_tab(ws, id)
                                 && tab.wrap_job.running.borrow().is_some()
@@ -618,19 +667,11 @@ pub(crate) fn banner(
 
     let (label, action) = match mode {
         Mode::Prompt => (
-            match lang {
-                Locale::ZhCn => "文件超过 16 MiB，默认不自动换行。".to_owned(),
-                Locale::EnUs => "Word wrap is off by default for files over 16 MiB.".to_owned(),
-            },
+            t(lang, Key::WrapPromptOverLimit).to_owned(),
             t(lang, Key::WordWrapEnable).to_owned(),
         ),
         Mode::Budget => (
-            match lang {
-                Locale::ZhCn => "换行内存超出预算，已恢复横向滚动。".to_owned(),
-                Locale::EnUs => {
-                    "Wrap memory budget exceeded. Horizontal scrolling restored.".to_owned()
-                }
-            },
+            t(lang, Key::WrapBudgetExceeded).to_owned(),
             t(lang, Key::WordWrapLabel).to_owned(),
         ),
         _ => return None,
@@ -647,7 +688,7 @@ pub(crate) fn banner(
             .bg(p.panel)
             .border_b_1()
             .border_color(p.hairline())
-            .text_size(px(12.))
+            .text_size(px(TEXT_2XS))
             .text_color(p.muted)
             .child(div().flex_1().min_w_0().truncate().child(label))
             .child(
@@ -883,7 +924,13 @@ mod tests {
                 let ed = ws.tabs[0].editor_state.clone();
                 ed.update(cx, |ed, cx| {
                     let (font, font_size) = ed.wrap_font_and_size();
-                    let map = prewarm_char_map(font.clone(), font_size, cx.text_system().clone());
+                    let scale_bits = ed.last_scale_factor_bits();
+                    let map = prewarm_char_map(
+                        font.clone(),
+                        font_size,
+                        scale_bits,
+                        cx.text_system().clone(),
+                    );
                     for ch in ['“', '”', '—', '…', '·'] {
                         assert!(
                             map.get(&ch).is_some_and(|w| *w > 0.),
@@ -894,7 +941,13 @@ mod tests {
                         "段落包含“中文引号”——破折号……省略号与间隔号·测试换行效果\n".repeat(300);
                     ed.set_value(text, window, cx);
                     let mut snap = ed.prepare_async_wrap(px(320.), cx);
-                    prewarm_snapshot(&mut snap, font, font_size, cx.text_system().clone());
+                    prewarm_snapshot(
+                        &mut snap,
+                        font,
+                        font_size,
+                        scale_bits,
+                        cx.text_system().clone(),
+                    );
                     let progress = AtomicUsize::new(0);
                     let cancel = AtomicBool::new(false);
                     let built = snap.build_checked(&progress, &cancel).ok().unwrap();
@@ -989,7 +1042,7 @@ mod tests {
                     let old_fb = old_built.fallback_remaining();
                     drop(old_built);
                     let mut snap = ed.prepare_async_wrap(px(700.), cx);
-                    prewarm_snapshot(&mut snap, font, font_size, ts);
+                    prewarm_snapshot(&mut snap, font, font_size, ed.last_scale_factor_bits(), ts);
                     let t0 = std::time::Instant::now();
                     let built = snap
                         .build_checked(&AtomicUsize::new(0), &AtomicBool::new(false))

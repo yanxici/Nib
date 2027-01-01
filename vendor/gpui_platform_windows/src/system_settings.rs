@@ -4,10 +4,13 @@ use std::{
 };
 
 use gpui_util::ResultExt;
-use windows::Win32::UI::WindowsAndMessaging::{
-    SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SPI_SETWHEELSCROLLCHARS,
-    SPI_SETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+use windows::{
+    Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES,
+        SPI_SETCLIENTAREAANIMATION, SPI_SETWHEELSCROLLCHARS, SPI_SETWHEELSCROLLLINES,
+        SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    },
+    core::BOOL,
 };
 
 /// Windows settings pulled from SystemParametersInfo
@@ -15,6 +18,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[derive(Default, Debug, Clone)]
 pub(crate) struct WindowsSystemSettings {
     pub(crate) mouse_wheel_settings: MouseWheelSettings,
+    pub(crate) animation_settings: AnimationSettings,
+}
+
+#[derive(Default, Debug, Clone)]
+pub(crate) struct AnimationSettings {
+    /// SEE: SPI_GETCLIENTAREAANIMATION
+    pub(crate) client_area_animation: Cell<bool>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -34,17 +44,40 @@ impl WindowsSystemSettings {
 
     fn init(&mut self) {
         self.mouse_wheel_settings.update();
+        self.animation_settings.update();
     }
 
     pub(crate) fn update(&self, wparam: usize) {
         match SYSTEM_PARAMETERS_INFO_ACTION(wparam as u32) {
             SPI_SETWHEELSCROLLLINES | SPI_SETWHEELSCROLLCHARS => self.update_mouse_wheel_settings(),
+            SPI_SETCLIENTAREAANIMATION => self.animation_settings.update(),
             _ => {}
         }
     }
 
     fn update_mouse_wheel_settings(&self) {
         self.mouse_wheel_settings.update();
+    }
+}
+
+impl AnimationSettings {
+    fn update(&self) {
+        let mut enabled = BOOL(1);
+        let result = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&mut enabled as *mut BOOL).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS::default(),
+            )
+        };
+
+        if result.log_err().is_some() {
+            let value = enabled.as_bool();
+            if self.client_area_animation.get() != value {
+                self.client_area_animation.set(value);
+            }
+        }
     }
 }
 

@@ -1,6 +1,8 @@
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use nib_app_core::ViewMode;
+use nib_app_core::{LargeMmapFile, ViewMode};
 use nib_markdown::{BlockKind, insert_table_template};
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
@@ -9,11 +11,153 @@ use nib_ui_kit::{
     primitives::{BadgeTone, badge_pill, surface_card},
     shortcuts::{ActionId, effective},
     theme::{
-        FONT_MONO, ICON_BTN, ICON_SM, ICON_XS, LINE_2XS, LINE_XS, Palette, RADIUS_LG, RADIUS_MD,
-        RADIUS_SM, TEXT_2XS, TEXT_3XS, TEXT_XS, TOOLBAR_H, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
+        ICON_BTN, ICON_SM, ICON_XS, LINE_2XS, LINE_XS, Palette, RADIUS_LG, RADIUS_MD, TEXT_2XS,
+        TEXT_3XS, TEXT_XS, TOOLBAR_H, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
     },
     ui_kit::*,
 };
+
+const MD_STYLE_CACHE_CAP: usize = 8;
+const LARGE_LINE_CACHE_CAP: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MdStyleKey {
+    dark: bool,
+    glass: bool,
+    base_fs_bits: u32,
+    accent: [u32; 4],
+    brand: [u32; 4],
+    surface: [u32; 4],
+    raised: [u32; 4],
+    chrome: [u32; 4],
+    border: [u32; 4],
+    text: [u32; 4],
+}
+
+impl MdStyleKey {
+    fn from_palette(p: Palette, base_fs: f32) -> Self {
+        let bits = |c: Hsla| [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()];
+        Self {
+            dark: p.dark,
+            glass: p.glass,
+            base_fs_bits: base_fs.to_bits(),
+            accent: bits(p.accent),
+            brand: bits(p.brand),
+            surface: bits(p.surface),
+            raised: bits(p.raised),
+            chrome: bits(p.chrome),
+            border: bits(p.border),
+            text: bits(p.text),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LargeLineKey {
+    tab_id: u64,
+    mmap_ptr: usize,
+    line_idx: usize,
+}
+
+struct LargeLineCache {
+    font_bits: (u32, u32),
+    entries: HashMap<LargeLineKey, (SharedString, f32)>,
+    order: VecDeque<LargeLineKey>,
+}
+
+impl LargeLineCache {
+    fn new() -> Self {
+        Self {
+            font_bits: (0, 0),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get_or_insert(
+        &mut self,
+        tab_id: u64,
+        mmap: &Arc<LargeMmapFile>,
+        line_idx: usize,
+        ascii_w: f32,
+        cjk_w: f32,
+    ) -> (SharedString, f32) {
+        let font_bits = (ascii_w.to_bits(), cjk_w.to_bits());
+        if self.font_bits != font_bits {
+            self.font_bits = font_bits;
+            self.entries.clear();
+            self.order.clear();
+        }
+        let key = LargeLineKey {
+            tab_id,
+            mmap_ptr: Arc::as_ptr(mmap) as usize,
+            line_idx,
+        };
+        if let Some(hit) = self.entries.get(&key) {
+            return (hit.0.clone(), hit.1);
+        }
+        let raw = mmap.line_text(line_idx);
+        let clean = hscroll::sanitize_display_line(&raw);
+        let width_px = hscroll::line_display_px(&clean, ascii_w, cjk_w);
+        let value: SharedString = clean.into();
+        while self.order.len() >= LARGE_LINE_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, (value.clone(), width_px));
+        (value, width_px)
+    }
+}
+
+thread_local! {
+    static MD_STYLE_CACHE: RefCell<Vec<(MdStyleKey, TextViewStyle, StyleRefinement)>> =
+        const { RefCell::new(Vec::new()) };
+    static LARGE_LINE_CACHE: RefCell<LargeLineCache> =
+        RefCell::new(LargeLineCache::new());
+}
+
+fn cached_md_style(p: Palette, base_fs: f32, cx: &App) -> (TextViewStyle, StyleRefinement) {
+    let key = MdStyleKey::from_palette(p, base_fs);
+    MD_STYLE_CACHE.with_borrow_mut(|cache| {
+        if let Some(pos) = cache.iter().position(|(k, _, _)| *k == key) {
+            let entry = cache.remove(pos);
+            let out = (entry.1.clone(), entry.2.clone());
+            cache.push(entry);
+            return out;
+        }
+        let md_style = p.markdown_style(base_fs, cx);
+        let bq_style = p.blockquote_style();
+        if cache.len() >= MD_STYLE_CACHE_CAP {
+            cache.remove(0);
+        }
+        cache.push((key, md_style.clone(), bq_style.clone()));
+        (md_style, bq_style)
+    })
+}
+
+fn cached_large_line(
+    tab_id: u64,
+    mmap: &Arc<LargeMmapFile>,
+    line_idx: usize,
+    ascii_w: f32,
+    cjk_w: f32,
+) -> (SharedString, f32) {
+    LARGE_LINE_CACHE
+        .with_borrow_mut(|cache| cache.get_or_insert(tab_id, mmap, line_idx, ascii_w, cjk_w))
+}
+
+fn loading_icon(color: Hsla, size_px: f32, reduce_motion: bool) -> AnyElement {
+    if reduce_motion {
+        glyph(Ico::LoaderCircle, size_px, color).into_any_element()
+    } else {
+        component::spinner::Spinner::new()
+            .small()
+            .color(color)
+            .into_any_element()
+    }
+}
 
 use crate::{
     doc_tab::{DocTab, ExtractedSourceMeta, TabSpecialState, resolve_markdown_image},
@@ -51,11 +195,11 @@ pub fn render_editor_stage(
         }
         TabSpecialState::None | TabSpecialState::ExtractedText(_) => {
             if is_large {
-                render_large_file_view(tab, p, lang, window).into_any_element()
+                render_large_file_view(tab, p, lang, window, cx).into_any_element()
             } else {
                 match mode {
                     ViewMode::Live if is_md => {
-                        render_live_markdown(view, tab_idx, p, lang, cx).into_any_element()
+                        render_live_markdown(view, tab_idx, p, lang, window, cx).into_any_element()
                     }
                     ViewMode::Split if is_md => {
                         render_split_markdown(view, tab_idx, p, cx).into_any_element()
@@ -218,6 +362,8 @@ fn render_stream_bar(
     };
     let tab_id = tab.id;
     if stream.active {
+        let mono_font = Palette::mono_font(cx);
+        let reduce_motion = cx.reduce_motion();
         let target = if stream.total_bytes > 0 {
             (stream.received_bytes as f64 / stream.total_bytes as f64).clamp(0.0, 1.0) as f32
         } else {
@@ -248,7 +394,7 @@ fn render_stream_bar(
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(glyph(Ico::LoaderCircle, ICON_XS, p.accent))
+                    .child(loading_icon(p.accent, ICON_XS, reduce_motion))
                     .child(
                         div()
                             .min_w_0()
@@ -263,7 +409,7 @@ fn render_stream_bar(
                     .child(
                         div()
                             .flex_none()
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font)
                             .text_size(px(TEXT_2XS))
                             .text_color(p.muted)
                             .child(format!("{pct}%")),
@@ -542,7 +688,7 @@ fn render_markdown_toolbar(
                             },
                         ))
                         .tooltip(t(lang, Key::WordWrapTip));
-                    let btn = if wrap_on { btn.primary() } else { btn.ghost() };
+                    let btn = if wrap_on { btn.outline() } else { btn.ghost() };
                     d.child(btn.on_click(cx.listener(|this, _, window, cx| {
                         if let Some(tab) = this.active_tab()
                             && !tab.is_read_only_surface()
@@ -601,7 +747,7 @@ fn render_go_to_bar(
             Button::new("go-to-submit")
                 .primary()
                 .small()
-                .label(t(lang, Key::DialogConfirmCreate))
+                .label(t(lang, Key::GoToConfirm))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.submit_go_to_line(window, cx);
                 })),
@@ -631,6 +777,8 @@ fn render_find_bar(
     lang: Locale,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
+    let mono_font = Palette::mono_font(cx);
+    let case_tip: SharedString = t(lang, Key::FindMatchCase).into();
     let count_label = if tab.find_matches.is_empty() {
         t(lang, Key::FindNoResult).to_owned()
     } else if !tab.find_count_ready() {
@@ -643,6 +791,28 @@ fn render_find_bar(
                 ("total", &tab.find_total().to_string()),
             ],
         )
+    };
+
+    let case_btn = Button::new("find-case-toggle")
+        .small()
+        .h(px(24.))
+        .px(px(7.))
+        .child(
+            div()
+                .font_family(mono_font.clone())
+                .text_size(px(TEXT_2XS))
+                .child("Aa"),
+        )
+        .accessibility_label(case_tip.clone())
+        .tooltip(case_tip)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.find_match_case = !this.find_match_case;
+            this.refresh_find_matches(cx);
+        }));
+    let case_btn = if view.find_match_case {
+        case_btn.outline().text_color(p.accent)
+    } else {
+        case_btn.ghost().text_color(p.muted)
     };
 
     div()
@@ -666,44 +836,11 @@ fn render_find_bar(
                 .w(px(170.))
                 .child(Input::new(&view.replace_input).small()),
         )
-        .child(
-            div()
-                .id("find-case-toggle")
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(24.))
-                .px(px(7.))
-                .rounded(px(RADIUS_SM))
-                .cursor_pointer()
-                .font_family(FONT_MONO)
-                .text_size(px(TEXT_2XS))
-                .border_1()
-                .border_color(if view.find_match_case {
-                    p.accent
-                } else {
-                    p.hairline()
-                })
-                .bg(if view.find_match_case {
-                    alpha(p.accent, 0.16)
-                } else {
-                    p.surface
-                })
-                .text_color(if view.find_match_case {
-                    p.accent
-                } else {
-                    p.muted
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.find_match_case = !this.find_match_case;
-                    this.refresh_find_matches(cx);
-                }))
-                .child("Aa"),
-        )
+        .child(case_btn)
         .child(
             div()
                 .min_w(px(62.))
-                .font_family(FONT_MONO)
+                .font_family(mono_font)
                 .text_size(px(TEXT_2XS))
                 .text_color(p.muted)
                 .child(count_label),
@@ -742,7 +879,7 @@ fn render_find_bar(
         )
         .child(div().flex_1())
         .child(
-            icon_button("find-close", Ico::X, t(lang, Key::SettingsClose), p.muted).on_click(
+            icon_button("find-close", Ico::X, t(lang, Key::SettingsDismiss), p.muted).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.find_open = false;
                     cx.notify();
@@ -760,14 +897,21 @@ fn render_live_markdown(
     tab_idx: usize,
     p: Palette,
     lang: Locale,
+    window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
     let tab = &view.tabs[tab_idx];
     let max_w = view.settings.reading_max_width;
     let base_fs = view.settings.reading_font_size;
-    let md_style = p.markdown_style(base_fs, cx);
+    let (md_style, bq_style) = cached_md_style(p, base_fs, cx);
+    let mono_font = Palette::mono_font(cx);
     let base_dir = tab.base_dir();
     let entity_handle = cx.entity().downgrade();
+    let edit_key = tab.active_block.map_or(0, |b| {
+        tab.id.wrapping_mul(1_000_000).wrapping_add(b as u64 + 1)
+    });
+    let (edit_opacity, edit_dy) =
+        motion::fade_in_on_key("nib-live-edit-fade", edit_key, 4.0, window, cx);
 
     let render_row = cx.processor(move |view, block_idx: usize, _, cx| {
         let tab = &view.tabs[tab_idx];
@@ -778,9 +922,11 @@ fn render_live_markdown(
         let block_el: AnyElement = if is_active && let Some(ta) = tab.block_editor.clone() {
             let kind = block.map_or(&BlockKind::Paragraph, |block| &block.kind);
             let (font_size, is_mono, is_bold) = match kind {
-                BlockKind::Heading(1) => (base_fs * 1.45, false, true),
-                BlockKind::Heading(2) => (base_fs * 1.25, false, true),
-                BlockKind::Heading(_) => (base_fs * 1.10, false, true),
+                BlockKind::Heading(1) => (base_fs * 1.80, false, true),
+                BlockKind::Heading(2) => (base_fs * 1.44, false, true),
+                BlockKind::Heading(3) => (base_fs * 1.22, false, true),
+                BlockKind::Heading(4) => (base_fs * 1.08, false, true),
+                BlockKind::Heading(_) => (base_fs, false, true),
                 BlockKind::CodeFence { .. } | BlockKind::Table | BlockKind::Frontmatter => {
                     (view.settings.editor_font_size, true, false)
                 }
@@ -788,6 +934,9 @@ fn render_live_markdown(
             };
 
             let editor = surface_card(p, RADIUS_LG)
+                .relative()
+                .top(edit_dy)
+                .opacity(0.35 + 0.65 * edit_opacity)
                 .flex()
                 .flex_col()
                 .w_full()
@@ -808,7 +957,7 @@ fn render_live_markdown(
                                 .child(badge_pill(p, BadgeTone::Accent, block_kind_tag(kind)))
                                 .child(
                                     div()
-                                        .font_family(FONT_MONO)
+                                        .font_family(mono_font.clone())
                                         .text_size(px(TEXT_3XS))
                                         .text_color(p.muted)
                                         .child(format!("L{}", tab.live_block_line(block_idx))),
@@ -885,11 +1034,11 @@ fn render_live_markdown(
                     div()
                         .w_full()
                         .text_size(px(font_size))
-                        .when(is_mono, |d| d.font_family(FONT_MONO))
+                        .when(is_mono, |d| d.font_family(mono_font.clone()))
                         .when(is_bold, |d| d.font_weight(WEIGHT_SEMIBOLD))
                         .child(Textarea::new(&ta).appearance(false).w_full()),
                 );
-            motion::rise_in(("nib-live-edit", block_idx), editor, 0).into_any_element()
+            editor.into_any_element()
         } else if let Some(block) = block
             && matches!(block.kind, BlockKind::Frontmatter)
         {
@@ -938,7 +1087,7 @@ fn render_live_markdown(
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font.clone())
                             .text_size(px(TEXT_2XS))
                             .line_height(px(LINE_2XS))
                             .child(div().text_color(p.muted).child(format!("{}:", k.trim())))
@@ -947,7 +1096,7 @@ fn render_live_markdown(
                 } else {
                     card = card.child(
                         div()
-                            .font_family(FONT_MONO)
+                            .font_family(mono_font.clone())
                             .text_size(px(TEXT_2XS))
                             .text_color(p.muted)
                             .child(line),
@@ -960,60 +1109,68 @@ fn render_live_markdown(
             let block_start = block.byte_range.start;
             let weak = entity_handle.clone();
             let dir_for_img = base_dir.clone();
+            let cached_raw = tab
+                .block_raw_cache
+                .get(block_idx)
+                .cloned()
+                .unwrap_or_else(|| SharedString::from(block.raw.clone()));
+            let stable_block_id = tab
+                .block_ids
+                .get(block_idx)
+                .copied()
+                .unwrap_or((tab.id << 32) ^ block_idx as u64);
 
-            let mut tv = TextView::markdown(
-                ("nib-md-blk", tab.id * 100_000 + block_idx as u64),
-                block.raw.clone(),
-            )
-            .style(md_style.clone())
-            .selectable(false)
-            .image_source(move |uri| resolve_markdown_image(dir_for_img.clone(), uri))
-            .on_task_toggle(move |ev, window, cx| {
-                let ev_clone = ev.clone();
-                if let Some(view) = weak.upgrade() {
-                    view.update(cx, |this, cx| {
-                        if let Some(tab) = this.active_tab_mut() {
-                            tab.toggle_task_checkbox(block_start, &ev_clone, window, cx);
-                        }
-                        cx.notify();
-                    });
-                }
-            });
+            let mut tv = TextView::markdown(("nib-md-blk", stable_block_id), cached_raw)
+                .style(md_style.clone())
+                .selectable(false)
+                .image_source(move |uri| resolve_markdown_image(dir_for_img.clone(), uri))
+                .on_task_toggle(move |ev, window, cx| {
+                    let ev_clone = ev.clone();
+                    if let Some(view) = weak.upgrade() {
+                        view.update(cx, |this, cx| {
+                            if let Some(tab) = this.active_tab_mut() {
+                                tab.toggle_task_checkbox(block_start, &ev_clone, window, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                });
 
             if matches!(block.kind, BlockKind::Blockquote) {
-                tv = tv.blockquote_style(
-                    StyleRefinement::default()
-                        .border_l(px(3.))
-                        .border_color(p.brand)
-                        .pl(px(14.))
-                        .py(px(4.))
-                        .bg(alpha(p.brand, if p.dark { 0.06 } else { 0.04 }))
-                        .rounded_r(px(RADIUS_MD)),
-                );
+                tv = tv.blockquote_style(bq_style.clone());
             }
 
             div()
                 .id(("nib-live-blk", block_idx))
+                .group("live-blk")
+                .relative()
                 .w_full()
                 .px(px(10.))
                 .py(px(4.))
                 .rounded(px(RADIUS_MD))
-                .border_l(px(2.))
-                .border_color(transparent_black())
                 .cursor_text()
                 .text_size(px(base_fs))
                 .line_height(relative(1.68))
                 .text_color(p.text)
-                .hover(move |s| {
-                    s.border_color(alpha(p.brand, 0.55))
-                        .bg(alpha(p.hover, if p.dark { 0.35 } else { 0.55 }))
-                })
+                .hover(move |s| s.bg(alpha(p.hover, if p.dark { 0.35 } else { 0.55 })))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(tab) = this.active_tab_mut() {
                         tab.activate_block(block_idx, window, cx);
                     }
                     cx.notify();
                 }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(alpha(p.brand, 0.55))
+                        .opacity(0.)
+                        .group_hover("live-blk", |s| s.opacity(1.)),
+                )
                 .child(tv)
                 .into_any_element()
         } else {
@@ -1036,6 +1193,7 @@ fn render_live_markdown(
 
     div()
         .id(("nib-live-scroll", tab.id))
+        .relative()
         .flex()
         .flex_col()
         .flex_1()
@@ -1043,6 +1201,13 @@ fn render_live_markdown(
         .min_h_0()
         .overflow_hidden()
         .child(list(tab.live_scroll.clone(), render_row).size_full())
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(&tab.live_scroll)
+                    .id(("nib-live-scrollbar", tab.id))
+                    .mode(ScrollbarMode::Always),
+            ),
+        )
 }
 
 fn render_add_block(max_w: f32, p: Palette, lang: Locale, cx: &Context<WorkspaceView>) -> Div {
@@ -1090,36 +1255,31 @@ fn render_read_markdown(
     let tab = &view.tabs[tab_idx];
     let max_w = view.settings.reading_max_width;
     let base_fs = view.settings.reading_font_size;
-    let md_style = p.markdown_style(base_fs, cx);
+    let (md_style, bq_style) = cached_md_style(p, base_fs, cx);
     let base_dir = tab.base_dir();
     let weak = cx.entity().downgrade();
 
-    let read_scroll = tab.read_scroll.clone();
+    let state_weak = tab.preview_state.downgrade();
+    let preview_for_wheel = tab.preview_state.clone();
     let tv = TextView::new(&tab.preview_state)
         .style(md_style)
         .selectable(true)
+        .scrollable(true)
         .markdown_extensions(base::text::MarkdownExtensions::default().frontmatter())
         .plugin(FrontmatterPlugin)
         .image_source(move |uri| resolve_markdown_image(base_dir.clone(), uri))
-        .on_reveal(move |line, _, _| {
-            let viewport = read_scroll.bounds();
-            let mut offset = read_scroll.offset();
-            if line.bottom() > viewport.bottom() {
-                offset.y -= line.bottom() - viewport.bottom();
-            } else if line.top() < viewport.top() {
-                offset.y += viewport.top() - line.top();
+        .on_reveal(move |line, _, cx| {
+            if let Some(st) = state_weak.upgrade() {
+                let list_state = st.read(cx).list_state();
+                let viewport = list_state.viewport_bounds();
+                if line.bottom() > viewport.bottom() {
+                    list_state.scroll_by(line.bottom() - viewport.bottom());
+                } else if line.top() < viewport.top() {
+                    list_state.scroll_by(line.top() - viewport.top());
+                }
             }
-            read_scroll.set_offset(offset);
         })
-        .blockquote_style(
-            StyleRefinement::default()
-                .border_l(px(3.))
-                .border_color(p.brand)
-                .pl(px(14.))
-                .py(px(4.))
-                .bg(alpha(p.brand, if p.dark { 0.06 } else { 0.04 }))
-                .rounded_r(px(RADIUS_MD)),
-        )
+        .blockquote_style(bq_style)
         .on_task_toggle(move |ev, window, cx| {
             let ev_clone = ev.clone();
             if let Some(view) = weak.upgrade() {
@@ -1141,13 +1301,24 @@ fn render_read_markdown(
         .flex_1()
         .w_full()
         .min_h_0()
-        .overflow_y_scroll()
+        .overflow_hidden()
+        .on_scroll(move |ev: &ScrollEvent, _, cx| {
+            let dy = f32::from(ev.delta.pixel_delta(px(40.)).y);
+            if dy.abs() > 0.01 {
+                preview_for_wheel.read(cx).list_state().scroll_by(px(-dy));
+                cx.stop_propagation();
+            }
+        })
         .child(
             div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
                 .w_full()
                 .max_w(px(max_w))
                 .px(px(40.))
-                .py(px(32.))
+                .py(px(24.))
                 .text_size(px(base_fs))
                 .line_height(relative(1.72))
                 .text_color(p.text)
@@ -1163,36 +1334,30 @@ fn render_split_markdown(
 ) -> Div {
     let tab = &view.tabs[tab_idx];
     let base_fs = view.settings.reading_font_size;
-    let md_style = p.markdown_style(base_fs, cx);
+    let (md_style, bq_style) = cached_md_style(p, base_fs, cx);
     let base_dir = tab.base_dir();
     let weak = cx.entity().downgrade();
 
-    let split_scroll = tab.split_scroll.clone();
+    let state_weak = tab.preview_state.downgrade();
     let preview = TextView::new(&tab.preview_state)
         .style(md_style)
         .selectable(true)
+        .scrollable(true)
         .markdown_extensions(base::text::MarkdownExtensions::default().frontmatter())
         .plugin(FrontmatterPlugin)
         .image_source(move |uri| resolve_markdown_image(base_dir.clone(), uri))
-        .on_reveal(move |line, _, _| {
-            let viewport = split_scroll.bounds();
-            let mut offset = split_scroll.offset();
-            if line.bottom() > viewport.bottom() {
-                offset.y -= line.bottom() - viewport.bottom();
-            } else if line.top() < viewport.top() {
-                offset.y += viewport.top() - line.top();
+        .on_reveal(move |line, _, cx| {
+            if let Some(st) = state_weak.upgrade() {
+                let list_state = st.read(cx).list_state();
+                let viewport = list_state.viewport_bounds();
+                if line.bottom() > viewport.bottom() {
+                    list_state.scroll_by(line.bottom() - viewport.bottom());
+                } else if line.top() < viewport.top() {
+                    list_state.scroll_by(line.top() - viewport.top());
+                }
             }
-            split_scroll.set_offset(offset);
         })
-        .blockquote_style(
-            StyleRefinement::default()
-                .border_l(px(3.))
-                .border_color(p.brand)
-                .pl(px(14.))
-                .py(px(4.))
-                .bg(alpha(p.brand, if p.dark { 0.06 } else { 0.04 }))
-                .rounded_r(px(RADIUS_MD)),
-        )
+        .blockquote_style(bq_style)
         .on_task_toggle(move |ev, window, cx| {
             let ev_clone = ev.clone();
             if let Some(view) = weak.upgrade() {
@@ -1237,7 +1402,8 @@ fn render_split_markdown(
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_y_scroll()
+                .min_h_0()
+                .overflow_hidden()
                 .px(px(28.))
                 .py(px(24.))
                 .text_size(px(base_fs))
@@ -1267,10 +1433,18 @@ fn render_source_editor(tab: &DocTab, _p: Palette, editor_font_size: f32) -> Div
 /// Virtualized viewer for oversized or over-budget files backed by Nib's sparse mmap index.
 /// Uses a dual-axis `uniform_list` (unconstrained horizontal sizing) with a viewport-level
 /// scrollbar so vertical wheel scrolling never leaks into horizontal drift.
-fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale, window: &mut Window) -> Div {
+fn render_large_file_view(
+    tab: &DocTab,
+    p: Palette,
+    lang: Locale,
+    window: &mut Window,
+    cx: &App,
+) -> Div {
     let Some(mmap) = tab.large_file.clone() else {
         return div();
     };
+    let tab_id = tab.id;
+    let mono_font = Palette::mono_font(cx);
     let line_count = mmap.line_count();
     let mb = mmap.byte_len() as f64 / (1024.0 * 1024.0);
     let banner_text = fill(
@@ -1302,23 +1476,24 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale, window: &mut W
         line_count,
         hscroll::VIS_PAD_LINES,
     );
-    let (ascii_w, cjk_w) = hscroll::char_metrics(window, FONT_MONO.into(), px(TEXT_XS));
+    let (ascii_w, cjk_w) = hscroll::char_metrics(window, mono_font.clone(), px(TEXT_XS));
     let mut max_line_px = 0.0f32;
     for line_idx in visible {
-        let raw = mmap.line_text(line_idx);
-        let clean = hscroll::sanitize_display_line(&raw);
-        max_line_px = max_line_px.max(hscroll::line_display_px(&clean, ascii_w, cjk_w));
+        let (_, line_px) = cached_large_line(tab_id, &mmap, line_idx, ascii_w, cjk_w);
+        max_line_px = max_line_px.max(line_px);
     }
     let width = (max_line_px + 64.0 + 12.0 + hscroll::H_PADDING_PX + 24.0).max(vp_w);
 
     let mmap_for_list = Arc::clone(&mmap);
+    let mono_for_list = mono_font.clone();
     let list_el = uniform_list(
-        ("nib-large-mmap", tab.id),
+        ("nib-large-mmap", tab_id),
         line_count,
         move |range, _window, _cx| {
             range
                 .map(|line_idx| {
-                    let text = hscroll::sanitize_display_line(&mmap_for_list.line_text(line_idx));
+                    let (text, _) =
+                        cached_large_line(tab_id, &mmap_for_list, line_idx, ascii_w, cjk_w);
                     div()
                         .flex()
                         .items_center()
@@ -1328,7 +1503,7 @@ fn render_large_file_view(tab: &DocTab, p: Palette, lang: Locale, window: &mut W
                         .pl(px(12.))
                         .pr(px(22.))
                         .gap(px(12.))
-                        .font_family(FONT_MONO)
+                        .font_family(mono_for_list.clone())
                         .text_size(px(TEXT_XS))
                         .line_height(px(LINE_XS))
                         .child(

@@ -8,13 +8,13 @@ pub fn sample_markdown(locale: Locale) -> &'static str {
 }
 
 const SAMPLE_ZH: &str = r#"---
-title: Nib v2 写作指南
+title: Nib 写作指南
 author: Nib
 ---
 
-# Nib v2 — 极简风格的原生 Markdown 工作台
+# Nib — 极简风格的原生 Markdown 工作台
 
-欢迎体验 **Nib v2**。它采用纯 Rust + GPUI 原生 GPU 渲染，结合了 **Nib 极简工作台视觉体系**（翡翠绿 / 极简黑白 / Solarized / Dracula 四套明暗主题与可选液态玻璃外壳）与 **Typora 式安静写作体验**。
+欢迎体验 **Nib**。它采用纯 Rust + GPUI 原生 GPU 渲染，结合了 **Nib 极简工作台视觉体系**（翡翠绿 / 极简黑白 / Solarized / Dracula 四套明暗主题与可选液态玻璃外壳）与 **Typora 式安静写作体验**。
 
 > 提示：当前处于 **即时渲染模式** —— 直接点击任意标题、段落、表格或代码块即可原地编辑，按 `Esc` 立即返回排版视图。
 
@@ -32,7 +32,7 @@ author: Nib
 
 ```rust
 fn main() {
-    let greeting = "你好，Nib v2！";
+    let greeting = "你好，Nib！";
     println!("{greeting} — 纯 Rust 原生 GPU 渲染");
 }
 ```
@@ -55,13 +55,13 @@ fn main() {
 "#;
 
 const SAMPLE_EN: &str = r#"---
-title: Nib v2 Writing Guide
+title: Nib Writing Guide
 author: Nib
 ---
 
-# Nib v2 — Native Markdown Workbench in Minimal Style
+# Nib — Native Markdown Workbench in Minimal Style
 
-Welcome to **Nib v2**. Built in pure Rust + GPUI, it combines **Nib's own studio-minimal aesthetic** (Emerald, Mono, Solarized, Dracula light/dark palettes + Liquid Glass shell) with a quiet, Typora-inspired Markdown writing experience.
+Welcome to **Nib**. Built in pure Rust + GPUI, it combines **Nib's own studio-minimal aesthetic** (Emerald, Mono, Solarized, Dracula light/dark palettes + Liquid Glass shell) with a quiet, Typora-inspired Markdown writing experience.
 
 > Tip: In **Live Preview** mode, click any heading, paragraph, table, or code block to edit inline, and press `Esc` to snap back to rendered typography.
 
@@ -79,7 +79,7 @@ Inline code like `cargo build --profile dist` and focus mode (`Ctrl+Shift+Z`) fo
 
 ```rust
 fn main() {
-    let greeting = "Hello, Nib v2!";
+    let greeting = "Hello, Nib!";
     println!("{greeting} — native Rust GPUI rendering");
 }
 ```
@@ -92,6 +92,13 @@ fn main() {
 | **Split** | Long articles & tables | Syntax-highlighted source beside live preview |
 | **Read** | Clean reading & review | Centered paper, selection copy, clickable tasks |
 | **Source** | Code, logs & configs | Tree-sitter highlighting; 512 KB–256 MiB streaming editor, read-only mmap above that |
+
+## Keyboard Shortcuts
+
+1. `Ctrl+N` new document, `Ctrl+O` open file, `Ctrl+S` atomic save
+2. `Ctrl+/` cycle between Live / Split / Read / Source modes
+3. `Ctrl+Shift+Z` toggle **Focus Mode**
+4. `Ctrl+F` find and replace, `Ctrl+W` close tab, `Ctrl+,` open settings; customize all bindings in **Settings → Shortcuts**
 "#;
 
 #[cfg(test)]

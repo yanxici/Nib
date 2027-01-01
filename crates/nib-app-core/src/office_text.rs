@@ -40,14 +40,28 @@ pub fn extract_office_text(
     kind: UnsupportedKind,
     progress: Option<&LoadProgress>,
 ) -> Result<Option<ExtractedDocument>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+    let file = std::fs::File::open(path)?;
     let byte_len = file.metadata()?.len();
+    extract_office_text_from_file(file, byte_len, &[], path, kind, progress)
+}
+
+pub(crate) fn extract_office_text_from_file(
+    mut file: std::fs::File,
+    byte_len: u64,
+    prefix: &[u8],
+    path: &Path,
+    kind: UnsupportedKind,
+    progress: Option<&LoadProgress>,
+) -> Result<Option<ExtractedDocument>> {
+    use std::io::Read;
     if !is_extractable_document_kind(kind) || byte_len > INPUT_LIMIT as u64 {
         return Ok(None);
     }
-    let mut data = vec![0; byte_len as usize];
-    for block in data.chunks_mut(crate::document::STREAM_CHUNK_BYTES) {
+    let total = byte_len as usize;
+    let mut data = vec![0; total];
+    let pre_len = prefix.len().min(total);
+    data[..pre_len].copy_from_slice(&prefix[..pre_len]);
+    for block in data[pre_len..].chunks_mut(crate::document::STREAM_CHUNK_BYTES) {
         if cancelled(progress) {
             return Ok(None);
         }
@@ -101,11 +115,16 @@ fn cancelled(progress: Progress<'_>) -> bool {
 }
 
 fn meaningful(text: &str) -> bool {
-    text.chars()
-        .any(|c| !c.is_whitespace() && !c.is_control() && c != '\u{fffd}')
-        && !text
-            .chars()
-            .any(|c| c == '\u{fffd}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
+    let mut has_content = false;
+    for c in text.chars() {
+        if c == '\u{fffd}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+            return false;
+        }
+        if !c.is_whitespace() {
+            has_content = true;
+        }
+    }
+    has_content
 }
 
 fn word(data: &[u8], pos: usize) -> Option<usize> {

@@ -346,7 +346,7 @@ struct ClipboardGuard;
 
 impl ClipboardGuard {
     fn open() -> Option<Self> {
-        const MAX_ATTEMPTS: usize = 20;
+        const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
         for attempt in 0..MAX_ATTEMPTS {
             match unsafe { OpenClipboard(None) } {
@@ -354,7 +354,7 @@ impl ClipboardGuard {
                 Err(e) => {
                     last_err = Some(e);
                     if attempt + 1 < MAX_ATTEMPTS {
-                        let backoff_ms = 1 + (attempt as u64) % 3;
+                        let backoff_ms = 1 + (attempt as u64) % 2;
                         std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
                     }
                 }

@@ -287,17 +287,11 @@ pub fn block_index_for_offset(blocks: &[MdBlock], byte_offset: usize) -> Option<
     if blocks.is_empty() {
         return None;
     }
-    for block in blocks {
-        if byte_offset >= block.byte_range.start && byte_offset <= block.byte_range.end {
-            return Some(block.index);
-        }
+    let pos = blocks.partition_point(|b| b.byte_range.start <= byte_offset);
+    if pos == 0 {
+        return Some(blocks[0].index);
     }
-    // Nearest preceding block
-    blocks
-        .iter()
-        .rfind(|b| b.byte_range.start <= byte_offset)
-        .map(|b| b.index)
-        .or(Some(0))
+    Some(blocks[pos - 1].index)
 }
 
 /// Splits `source` into `(byte_start, byte_end_without_eol, byte_end_with_eol, line_str)`
@@ -307,26 +301,15 @@ pub(crate) fn split_lines_with_offsets(source: &str) -> Vec<(usize, usize, usize
     let bytes = source.as_bytes();
     let n = bytes.len();
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < n {
-        match bytes[i] {
-            b'\n' => {
-                lines.push((start, i, i + 1, &source[start..i]));
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                let end_without_eol = i;
-                if i + 1 < n && bytes[i + 1] == b'\n' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                lines.push((start, end_without_eol, i, &source[start..end_without_eol]));
-                start = i;
-            }
-            _ => i += 1,
-        }
+    while let Some(rel) = memchr::memchr2(b'\n', b'\r', &bytes[start..]) {
+        let eol = start + rel;
+        let next = if bytes[eol] == b'\r' && eol + 1 < n && bytes[eol + 1] == b'\n' {
+            eol + 2
+        } else {
+            eol + 1
+        };
+        lines.push((start, eol, next, &source[start..eol]));
+        start = next;
     }
     if start < n {
         lines.push((start, n, n, &source[start..n]));
@@ -393,8 +376,25 @@ pub(crate) fn detect_atx_level(trimmed: &str) -> Option<u8> {
 }
 
 pub(crate) fn is_thematic_break(trimmed: &str) -> bool {
-    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    chars.len() >= 3 && matches!(chars[0], '-' | '*' | '_') && chars.iter().all(|&c| c == chars[0])
+    let Some(&first) = trimmed.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(first, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let marker = char::from(first);
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == marker {
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
 }
 
 fn is_table_separator(line: &str) -> bool {

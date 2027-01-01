@@ -256,10 +256,24 @@ struct WidthKey {
 struct WidthCache {
     key: Option<WidthKey>,
     viewport: Option<(RangeInclusive<usize>, f32)>,
-    rows: HashMap<usize, f32>,
+    rows: HashMap<usize, (f32, u64)>,
+    access_tick: u64,
 }
 
 impl WidthCache {
+    fn evict_oldest_half(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.rows.values().map(|&(_, tick)| tick).collect();
+        let mid = ticks.len() / 2;
+        let (_, &mut cutoff, _) = ticks.select_nth_unstable(mid);
+        self.rows.retain(|_, &mut (_, tick)| tick > cutoff);
+        if self.rows.len() >= ROW_CACHE_LIMIT {
+            self.rows.clear();
+        }
+    }
+
     fn max_width(
         &mut self,
         key: WidthKey,
@@ -269,6 +283,7 @@ impl WidthCache {
         if self.key != Some(key) {
             self.key = Some(key);
             self.rows.clear();
+            self.access_tick = 0;
             self.viewport = None;
         }
         if let Some((cached, width)) = &self.viewport
@@ -278,10 +293,19 @@ impl WidthCache {
         }
         let mut widest = 0.0_f32;
         for row in range.clone() {
-            if self.rows.len() >= ROW_CACHE_LIMIT && !self.rows.contains_key(&row) {
-                self.rows.clear();
-            }
-            widest = widest.max(*self.rows.entry(row).or_insert_with(|| measure(row)));
+            self.access_tick = self.access_tick.wrapping_add(1);
+            let width = if let Some(entry) = self.rows.get_mut(&row) {
+                entry.1 = self.access_tick;
+                entry.0
+            } else {
+                if self.rows.len() >= ROW_CACHE_LIMIT {
+                    self.evict_oldest_half();
+                }
+                let measured = measure(row);
+                self.rows.insert(row, (measured, self.access_tick));
+                measured
+            };
+            widest = widest.max(width);
         }
         self.viewport = Some((range, widest));
         widest

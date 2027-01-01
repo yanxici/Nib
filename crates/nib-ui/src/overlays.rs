@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use nib_app_core::{CURRENT_VERSION, MotionMode, PreparedUpdate, TextRendering, ViewMode};
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
@@ -6,8 +8,8 @@ use nib_ui_kit::{
     primitives::{seg_item, seg_track, surface_card},
     shortcuts::{Chord, SHORTCUTS},
     theme::{
-        FONT_MONO, ICON_MD, ICON_SM, LINE_2XS, LINE_SM, LINE_XS, Palette, RADIUS_MD, RADIUS_XL,
-        TEXT_2XS, TEXT_SM, TEXT_XS, ThemeId, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
+        ICON_MD, ICON_SM, LINE_2XS, LINE_SM, LINE_XS, Palette, RADIUS_MD, RADIUS_XL, TEXT_2XS,
+        TEXT_SM, TEXT_XS, ThemeId, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
     },
     ui_kit::*,
 };
@@ -16,6 +18,24 @@ use crate::{
     updater_ui::update_settings_presentation,
     workspace::{SettingsTab, WorkspaceView},
 };
+
+fn cached_install_dir() -> Option<&'static str> {
+    static INSTALL_DIR: OnceLock<Option<String>> = OnceLock::new();
+    INSTALL_DIR
+        .get_or_init(|| {
+            nib_app_core::current_install_dir()
+                .ok()
+                .map(|dir| dir.display().to_string())
+        })
+        .as_deref()
+}
+
+fn overlay_motion(progress: f32) -> (f32, f32, Pixels) {
+    let clamped = progress.clamp(0.0, 1.0);
+    let backdrop_opacity = (clamped * 1.35).clamp(0.0, 1.0);
+    let card_t = motion::enter_ease().sample(clamped);
+    (backdrop_opacity, card_t, px((1.0 - card_t) * 6.0))
+}
 
 fn settings_scrollbar(scroll: &ScrollHandle, p: Palette) -> Scrollbar {
     let thumb_idle = alpha(p.muted, if p.dark { 0.42 } else { 0.36 });
@@ -85,8 +105,8 @@ pub fn render_settings_modal(
 ) -> Stateful<Div> {
     let tab = view.settings_tab;
     let s = &view.settings;
-    let opacity = progress;
-    let lift = px((1.0 - progress) * 8.0);
+    let mono_font = Palette::mono_font(cx);
+    let (backdrop_opacity, card_opacity, lift) = overlay_motion(progress);
     let tab_key: u64 = match tab {
         SettingsTab::Appearance => 0,
         SettingsTab::Typography => 1,
@@ -133,594 +153,629 @@ pub fn render_settings_modal(
             .child(label)
     };
 
-    let appearance_page = {
-        let cur_theme = ThemeId::parse(&s.color_theme);
-        let theme_card =
-            |id: &'static str, tid: ThemeId, label: &'static str, desc: &'static str| {
-                let active = cur_theme == tid;
-                let tp = Palette::resolve(tid, p.dark, false, false);
-                // Keep the two preview dots distinguishable for every theme,
-                // including Mono where brand/text/accent collapse to one color.
-                let dot1 = if tp.brand == tp.text {
-                    tp.muted
-                } else {
-                    tp.brand
-                };
-                let dot2 = if tp.brand == tp.accent {
-                    tp.text
-                } else {
-                    tp.accent
-                };
-                div()
-                    .id(id)
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .p(px(10.))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.hairline() })
-                    .bg(if active {
-                        alpha(p.accent, if p.dark { 0.14 } else { 0.08 })
+    let (tab_label, tab_desc, page) = match tab {
+        SettingsTab::Appearance => {
+            let cur_theme = ThemeId::parse(&s.color_theme);
+            let theme_card =
+                |id: &'static str, tid: ThemeId, label: &'static str, desc: &'static str| {
+                    let active = cur_theme == tid;
+                    let tp = Palette::resolve(tid, p.dark, false, false);
+                    // Keep the two preview dots distinguishable for every theme,
+                    // including Mono where brand/text/accent collapse to one color.
+                    let dot1 = if tp.brand == tp.text {
+                        tp.muted
                     } else {
-                        p.surface
-                    })
-                    .cursor_pointer()
-                    .when(!active, |d| d.hover(move |st| st.bg(p.hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.settings.color_theme = tid.code().into();
-                        this.apply_and_save_settings(window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .w_full()
-                            .h(px(22.))
-                            .px(px(7.))
-                            .rounded(px(6.))
-                            .bg(tp.surface)
-                            .border_1()
-                            .border_color(tp.border)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(div().size(px(10.)).rounded_full().bg(dot1))
-                                    .child(div().size(px(10.)).rounded_full().bg(dot2)),
-                            )
-                            .child(div().w(px(18.)).h(px(7.)).rounded_full().bg(tp.brand)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(TEXT_XS))
-                                    .line_height(px(LINE_XS))
-                                    .font_weight(WEIGHT_UI_LABEL)
-                                    .text_color(p.text)
-                                    .child(label),
-                            )
-                            .when(active, |d| d.child(glyph(Ico::Check, ICON_SM, p.accent))),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_2XS))
-                            .line_height(px(LINE_2XS))
-                            .text_color(p.muted)
-                            .child(desc),
-                    )
-            };
-
-        let theme_grid = settings_card(p)
-            .child(
-                div()
-                    .text_size(px(TEXT_XS))
-                    .line_height(px(LINE_XS))
-                    .font_weight(WEIGHT_UI_LABEL)
-                    .text_color(p.text)
-                    .child(t(lang, Key::SettingsTheme)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .gap(px(10.))
-                            .child(theme_card(
-                                "st-th-em",
-                                ThemeId::Vscode,
-                                t(lang, Key::SettingsThemeEmerald),
-                                t(lang, Key::SettingsThemeEmeraldDesc),
-                            ))
-                            .child(theme_card(
-                                "st-th-mo",
-                                ThemeId::Mono,
-                                t(lang, Key::SettingsThemeMono),
-                                t(lang, Key::SettingsThemeMonoDesc),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .gap(px(10.))
-                            .child(theme_card(
-                                "st-th-so",
-                                ThemeId::Solarized,
-                                t(lang, Key::SettingsThemeSolarized),
-                                t(lang, Key::SettingsThemeSolarizedDesc),
-                            ))
-                            .child(theme_card(
-                                "st-th-dr",
-                                ThemeId::Dracula,
-                                t(lang, Key::SettingsThemeDracula),
-                                t(lang, Key::SettingsThemeDraculaDesc),
-                            )),
-                    ),
-            );
-
-        let appearance_rows = card_with_rows(
-            p,
-            vec![
-                setting_row(
-                    p,
-                    t(lang, Key::SettingsAppearance),
-                    None,
-                    seg_track(p)
-                        .child(
-                            seg_item("st-light", p, !s.dark, t(lang, Key::SettingsLight)).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.settings.dark = false;
-                                    this.apply_and_save_settings(window, cx);
-                                }),
-                            ),
-                        )
-                        .child(
-                            seg_item("st-dark", p, s.dark, t(lang, Key::SettingsDark)).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.settings.dark = true;
-                                    this.apply_and_save_settings(window, cx);
-                                }),
-                            ),
-                        ),
-                ),
-                setting_row(
-                    p,
-                    t(lang, Key::SettingsGlass),
-                    Some(t(lang, Key::SettingsGlassDesc)),
-                    seg_track(p)
-                        .child(
-                            seg_item(
-                                "st-glass-off",
-                                p,
-                                !s.glass_enabled,
-                                t(lang, Key::SettingsOff),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.settings.glass_enabled = false;
-                                    this.apply_and_save_settings(window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            seg_item("st-glass-on", p, s.glass_enabled, t(lang, Key::SettingsOn))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.settings.glass_enabled = true;
-                                    this.apply_and_save_settings(window, cx);
-                                })),
-                        ),
-                ),
-                setting_row(
-                    p,
-                    t(lang, Key::SettingsTextRendering),
-                    None,
-                    seg_track(p)
-                        .child(
-                            seg_item(
-                                "st-gray",
-                                p,
-                                s.text_rendering == TextRendering::Grayscale,
-                                t(lang, Key::SettingsGrayscale),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.settings.text_rendering = TextRendering::Grayscale;
-                                    this.apply_and_save_settings(window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            seg_item(
-                                "st-subp",
-                                p,
-                                s.text_rendering == TextRendering::Subpixel,
-                                t(lang, Key::SettingsSubpixel),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.settings.text_rendering = TextRendering::Subpixel;
-                                    this.apply_and_save_settings(window, cx);
-                                },
-                            )),
-                        ),
-                ),
-                setting_row(
-                    p,
-                    t(lang, Key::SettingsMotion),
-                    None,
-                    seg_track(p)
-                        .child(
-                            seg_item(
-                                "st-m-sys",
-                                p,
-                                s.motion_mode == MotionMode::System,
-                                t(lang, Key::SettingsMotionSystem),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.settings.motion_mode = MotionMode::System;
-                                    this.apply_and_save_settings(window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            seg_item(
-                                "st-m-allow",
-                                p,
-                                s.motion_mode == MotionMode::Allow,
-                                t(lang, Key::SettingsMotionAllow),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.settings.motion_mode = MotionMode::Allow;
-                                    this.apply_and_save_settings(window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            seg_item(
-                                "st-m-red",
-                                p,
-                                s.motion_mode == MotionMode::Reduce,
-                                t(lang, Key::SettingsMotionReduce),
-                            )
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.settings.motion_mode = MotionMode::Reduce;
-                                    this.apply_and_save_settings(window, cx);
-                                },
-                            )),
-                        ),
-                ),
-            ],
-        );
-
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(14.))
-            .child(theme_grid)
-            .child(appearance_rows)
-    };
-
-    let typography_page = card_with_rows(
-        p,
-        vec![
-            setting_row(
-                p,
-                t(lang, Key::SettingsReadingFontSize),
-                None,
-                stepper(
-                    "read-fs",
-                    p,
-                    format!("{:.0} px", s.reading_font_size),
-                    cx.listener(|this, _, window, cx| {
-                        this.settings.reading_font_size =
-                            (this.settings.reading_font_size - 1.0).clamp(12.0, 24.0);
-                        this.apply_and_save_settings(window, cx);
-                    }),
-                    cx.listener(|this, _, window, cx| {
-                        this.settings.reading_font_size =
-                            (this.settings.reading_font_size + 1.0).clamp(12.0, 24.0);
-                        this.apply_and_save_settings(window, cx);
-                    }),
-                ),
-            ),
-            setting_row(
-                p,
-                t(lang, Key::SettingsEditorFontSize),
-                None,
-                stepper(
-                    "edit-fs",
-                    p,
-                    format!("{:.1} px", s.editor_font_size),
-                    cx.listener(|this, _, window, cx| {
-                        this.settings.editor_font_size =
-                            (this.settings.editor_font_size - 0.5).clamp(11.0, 26.0);
-                        this.apply_and_save_settings(window, cx);
-                    }),
-                    cx.listener(|this, _, window, cx| {
-                        this.settings.editor_font_size =
-                            (this.settings.editor_font_size + 0.5).clamp(11.0, 26.0);
-                        this.apply_and_save_settings(window, cx);
-                    }),
-                ),
-            ),
-            setting_row(
-                p,
-                t(lang, Key::SettingsReadingWidth),
-                None,
-                stepper(
-                    "read-w",
-                    p,
-                    format!("{:.0} px", s.reading_max_width),
-                    cx.listener(|this, _, window, cx| {
-                        this.settings.reading_max_width =
-                            (this.settings.reading_max_width - 40.0).clamp(580.0, 1200.0);
-                        this.apply_and_save_settings(window, cx);
-                    }),
-                    cx.listener(|this, _, window, cx| {
-                        this.settings.reading_max_width =
-                            (this.settings.reading_max_width + 40.0).clamp(580.0, 1200.0);
-                        this.apply_and_save_settings(window, cx);
-                    }),
-                ),
-            ),
-            setting_row(
-                p,
-                t(lang, Key::SettingsDefaultMdMode),
-                None,
-                seg_track(p)
-                    .child(
-                        seg_item(
-                            "st-md-live",
-                            p,
-                            s.default_md_mode == ViewMode::Live,
-                            t(lang, Key::ModeLive),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings.default_md_mode = ViewMode::Live;
-                            this.apply_and_save_settings(window, cx);
-                        })),
-                    )
-                    .child(
-                        seg_item(
-                            "st-md-split",
-                            p,
-                            s.default_md_mode == ViewMode::Split,
-                            t(lang, Key::ModeSplit),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings.default_md_mode = ViewMode::Split;
-                            this.apply_and_save_settings(window, cx);
-                        })),
-                    )
-                    .child(
-                        seg_item(
-                            "st-md-read",
-                            p,
-                            s.default_md_mode == ViewMode::Read,
-                            t(lang, Key::ModeRead),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings.default_md_mode = ViewMode::Read;
-                            this.apply_and_save_settings(window, cx);
-                        })),
-                    )
-                    .child(
-                        seg_item(
-                            "st-md-src",
-                            p,
-                            s.default_md_mode == ViewMode::Source,
-                            t(lang, Key::ModeSource),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings.default_md_mode = ViewMode::Source;
-                            this.apply_and_save_settings(window, cx);
-                        })),
-                    ),
-            ),
-            setting_row(
-                p,
-                t(lang, Key::SettingsWordWrap),
-                None,
-                seg_track(p)
-                    .child(
-                        seg_item("st-wrap-off", p, !s.word_wrap, t(lang, Key::SettingsOff))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.settings.word_wrap = false;
-                                this.apply_and_save_settings(window, cx);
-                            })),
-                    )
-                    .child(
-                        seg_item("st-wrap-on", p, s.word_wrap, t(lang, Key::SettingsOn)).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.settings.word_wrap = true;
-                                this.apply_and_save_settings(window, cx);
-                            }),
-                        ),
-                    ),
-            ),
-            setting_row(
-                p,
-                t(lang, Key::SettingsLineNumbers),
-                None,
-                seg_track(p)
-                    .child(
-                        seg_item(
-                            "st-lineno-off",
-                            p,
-                            !s.show_line_numbers,
-                            t(lang, Key::SettingsOff),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings.show_line_numbers = false;
-                            this.apply_and_save_settings(window, cx);
-                        })),
-                    )
-                    .child(
-                        seg_item(
-                            "st-lineno-on",
-                            p,
-                            s.show_line_numbers,
-                            t(lang, Key::SettingsOn),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings.show_line_numbers = true;
-                            this.apply_and_save_settings(window, cx);
-                        })),
-                    ),
-            ),
-        ],
-    );
-
-    let shortcuts_page = {
-        let mut rows: Vec<Div> = Vec::with_capacity(SHORTCUTS.len());
-        for (idx, def) in SHORTCUTS.iter().enumerate() {
-            let Some(input) = view.settings_ui.inputs.get(def.code).cloned() else {
-                continue;
-            };
-            let code = def.code;
-            let overridden = s.shortcuts.contains_key(code);
-            let row = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
+                        tp.brand
+                    };
+                    let dot2 = if tp.brand == tp.accent {
+                        tp.text
+                    } else {
+                        tp.accent
+                    };
                     div()
+                        .id(id)
+                        .flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .whitespace_nowrap()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.hairline() })
+                        .bg(if active {
+                            alpha(p.accent, if p.dark { 0.14 } else { 0.08 })
+                        } else {
+                            p.surface
+                        })
+                        .cursor_pointer()
+                        .when(!active, |d| d.hover(move |st| st.bg(p.hover)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.settings.color_theme = tid.code().into();
+                            this.apply_and_save_settings(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .w_full()
+                                .h(px(22.))
+                                .px(px(7.))
+                                .rounded(px(6.))
+                                .bg(tp.surface)
+                                .border_1()
+                                .border_color(tp.border)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .child(div().size(px(10.)).rounded_full().bg(dot1))
+                                        .child(div().size(px(10.)).rounded_full().bg(dot2)),
+                                )
+                                .child(div().w(px(18.)).h(px(7.)).rounded_full().bg(tp.brand)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .w_full()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(TEXT_XS))
+                                        .line_height(px(LINE_XS))
+                                        .font_weight(WEIGHT_UI_LABEL)
+                                        .text_color(p.text)
+                                        .child(label),
+                                )
+                                .when(active, |d| d.child(glyph(Ico::Check, ICON_SM, p.accent))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_2XS))
+                                .line_height(px(LINE_2XS))
+                                .text_color(p.muted)
+                                .child(desc),
+                        )
+                };
+
+            let theme_grid = settings_card(p)
+                .child(
+                    div()
                         .text_size(px(TEXT_XS))
                         .line_height(px(LINE_XS))
                         .font_weight(WEIGHT_UI_LABEL)
                         .text_color(p.text)
-                        .child(t(lang, def.label)),
+                        .child(t(lang, Key::SettingsTheme)),
                 )
                 .child(
                     div()
                         .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .when(overridden, |d| {
-                            d.child(
-                                Button::new(("st-sh-reset", idx))
-                                    .ghost()
-                                    .xsmall()
-                                    .label(t(lang, Key::SettingsResetOne))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.reset_shortcut(code, window, cx);
-                                    })),
-                            )
-                        })
+                        .flex_col()
+                        .w_full()
+                        .gap(px(10.))
                         .child(
                             div()
-                                .w(px(164.))
-                                .font_family(FONT_MONO)
-                                .capture_key_down(cx.listener(
-                                    move |this, ev: &KeyDownEvent, window, cx| {
-                                        if ev.prefer_character_input {
-                                            return;
-                                        }
-                                        let m = ev.keystroke.modifiers;
-                                        let is_fn_key =
-                                            Chord::new(false, false, false, &ev.keystroke.key)
-                                                .recorded()
-                                                .is_some();
-                                        if m.control || m.platform || m.alt || is_fn_key {
-                                            let chord = Chord::new(
-                                                m.control || m.platform,
-                                                m.shift,
-                                                m.alt,
-                                                &ev.keystroke.key,
-                                            );
-                                            if chord.reserved() {
-                                                return;
-                                            }
-                                            window.prevent_default();
-                                            cx.stop_propagation();
-                                            if let Some(recorded) = chord.recorded() {
-                                                this.record_shortcut(code, recorded, window, cx);
-                                            }
-                                        }
-                                    },
+                                .flex()
+                                .w_full()
+                                .gap(px(10.))
+                                .child(theme_card(
+                                    "st-th-em",
+                                    ThemeId::Vscode,
+                                    t(lang, Key::SettingsThemeEmerald),
+                                    t(lang, Key::SettingsThemeEmeraldDesc),
                                 ))
-                                .child(Input::new(&input).small()),
+                                .child(theme_card(
+                                    "st-th-mo",
+                                    ThemeId::Mono,
+                                    t(lang, Key::SettingsThemeMono),
+                                    t(lang, Key::SettingsThemeMonoDesc),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .gap(px(10.))
+                                .child(theme_card(
+                                    "st-th-so",
+                                    ThemeId::Solarized,
+                                    t(lang, Key::SettingsThemeSolarized),
+                                    t(lang, Key::SettingsThemeSolarizedDesc),
+                                ))
+                                .child(theme_card(
+                                    "st-th-dr",
+                                    ThemeId::Dracula,
+                                    t(lang, Key::SettingsThemeDracula),
+                                    t(lang, Key::SettingsThemeDraculaDesc),
+                                )),
                         ),
                 );
-            rows.push(row);
-        }
 
-        let error_banner = view.settings_ui.error.clone().map(|msg| {
-            div()
+            let appearance_rows = card_with_rows(
+                p,
+                vec![
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsAppearance),
+                        None,
+                        seg_track(p)
+                            .child(
+                                seg_item("st-light", p, !s.dark, t(lang, Key::SettingsLight))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings.dark = false;
+                                        this.apply_and_save_settings(window, cx);
+                                    })),
+                            )
+                            .child(
+                                seg_item("st-dark", p, s.dark, t(lang, Key::SettingsDark))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings.dark = true;
+                                        this.apply_and_save_settings(window, cx);
+                                    })),
+                            ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsGlass),
+                        Some(t(lang, Key::SettingsGlassDesc)),
+                        seg_track(p)
+                            .child(
+                                seg_item(
+                                    "st-glass-off",
+                                    p,
+                                    !s.glass_enabled,
+                                    t(lang, Key::SettingsOff),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.glass_enabled = false;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-glass-on",
+                                    p,
+                                    s.glass_enabled,
+                                    t(lang, Key::SettingsOn),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.glass_enabled = true;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsTextRendering),
+                        None,
+                        seg_track(p)
+                            .child(
+                                seg_item(
+                                    "st-gray",
+                                    p,
+                                    s.text_rendering == TextRendering::Grayscale,
+                                    t(lang, Key::SettingsGrayscale),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.text_rendering = TextRendering::Grayscale;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-subp",
+                                    p,
+                                    s.text_rendering == TextRendering::Subpixel,
+                                    t(lang, Key::SettingsSubpixel),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.text_rendering = TextRendering::Subpixel;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsMotion),
+                        None,
+                        seg_track(p)
+                            .child(
+                                seg_item(
+                                    "st-m-sys",
+                                    p,
+                                    s.motion_mode == MotionMode::System,
+                                    t(lang, Key::SettingsMotionSystem),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.motion_mode = MotionMode::System;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-m-allow",
+                                    p,
+                                    s.motion_mode == MotionMode::Allow,
+                                    t(lang, Key::SettingsMotionAllow),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.motion_mode = MotionMode::Allow;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-m-red",
+                                    p,
+                                    s.motion_mode == MotionMode::Reduce,
+                                    t(lang, Key::SettingsMotionReduce),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.motion_mode = MotionMode::Reduce;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+                ],
+            );
+
+            let appearance_page = div()
                 .flex()
-                .items_center()
-                .gap(px(8.))
+                .flex_col()
                 .w_full()
-                .px(px(10.))
-                .py(px(8.))
-                .rounded(px(RADIUS_MD))
-                .bg(p.danger_soft)
-                .border_1()
-                .border_color(alpha(p.danger, 0.45))
-                .child(glyph(Ico::CircleAlert, ICON_SM, p.danger))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .text_size(px(TEXT_XS))
-                        .line_height(px(LINE_XS))
-                        .text_color(p.text)
-                        .child(msg),
-                )
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(12.))
-            .when_some(error_banner, |d, banner| d.child(banner))
-            .child(card_with_rows(p, rows))
-            .child(
-                div().flex().justify_end().w_full().child(
-                    Button::new("st-shortcuts-restore")
-                        .ghost()
-                        .small()
-                        .label(t(lang, Key::SettingsRestoreDefaults))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.restore_default_shortcuts(window, cx);
-                        })),
-                ),
+                .gap(px(14.))
+                .child(theme_grid)
+                .child(appearance_rows);
+            (
+                Key::SettingsTabAppearance,
+                Key::SettingsTabAppearanceDesc,
+                appearance_page,
             )
-    };
+        }
+        SettingsTab::Typography => {
+            let typography_page = card_with_rows(
+                p,
+                vec![
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsReadingFontSize),
+                        None,
+                        stepper(
+                            "read-fs",
+                            p,
+                            mono_font.clone(),
+                            format!("{:.0} px", s.reading_font_size),
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.reading_font_size =
+                                    (this.settings.reading_font_size - 1.0).clamp(12.0, 24.0);
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.reading_font_size =
+                                    (this.settings.reading_font_size + 1.0).clamp(12.0, 24.0);
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsEditorFontSize),
+                        None,
+                        stepper(
+                            "edit-fs",
+                            p,
+                            mono_font.clone(),
+                            format!("{:.1} px", s.editor_font_size),
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.editor_font_size =
+                                    (this.settings.editor_font_size - 0.5).clamp(11.0, 26.0);
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.editor_font_size =
+                                    (this.settings.editor_font_size + 0.5).clamp(11.0, 26.0);
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsReadingWidth),
+                        None,
+                        stepper(
+                            "read-w",
+                            p,
+                            mono_font.clone(),
+                            format!("{:.0} px", s.reading_max_width),
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.reading_max_width =
+                                    (this.settings.reading_max_width - 40.0).clamp(580.0, 1200.0);
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                            cx.listener(|this, _, window, cx| {
+                                this.settings.reading_max_width =
+                                    (this.settings.reading_max_width + 40.0).clamp(580.0, 1200.0);
+                                this.apply_and_save_settings(window, cx);
+                            }),
+                        ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsDefaultMdMode),
+                        None,
+                        seg_track(p)
+                            .child(
+                                seg_item(
+                                    "st-md-live",
+                                    p,
+                                    s.default_md_mode == ViewMode::Live,
+                                    t(lang, Key::ModeLive),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.default_md_mode = ViewMode::Live;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-md-split",
+                                    p,
+                                    s.default_md_mode == ViewMode::Split,
+                                    t(lang, Key::ModeSplit),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.default_md_mode = ViewMode::Split;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-md-read",
+                                    p,
+                                    s.default_md_mode == ViewMode::Read,
+                                    t(lang, Key::ModeRead),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.default_md_mode = ViewMode::Read;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-md-src",
+                                    p,
+                                    s.default_md_mode == ViewMode::Source,
+                                    t(lang, Key::ModeSource),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.default_md_mode = ViewMode::Source;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsWordWrap),
+                        None,
+                        seg_track(p)
+                            .child(
+                                seg_item("st-wrap-off", p, !s.word_wrap, t(lang, Key::SettingsOff))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings.word_wrap = false;
+                                        this.apply_and_save_settings(window, cx);
+                                    })),
+                            )
+                            .child(
+                                seg_item("st-wrap-on", p, s.word_wrap, t(lang, Key::SettingsOn))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.settings.word_wrap = true;
+                                        this.apply_and_save_settings(window, cx);
+                                    })),
+                            ),
+                    ),
+                    setting_row(
+                        p,
+                        t(lang, Key::SettingsLineNumbers),
+                        None,
+                        seg_track(p)
+                            .child(
+                                seg_item(
+                                    "st-lineno-off",
+                                    p,
+                                    !s.show_line_numbers,
+                                    t(lang, Key::SettingsOff),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.show_line_numbers = false;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_item(
+                                    "st-lineno-on",
+                                    p,
+                                    s.show_line_numbers,
+                                    t(lang, Key::SettingsOn),
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.settings.show_line_numbers = true;
+                                        this.apply_and_save_settings(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+                ],
+            );
+            (
+                Key::SettingsTabTypography,
+                Key::SettingsTabTypographyDesc,
+                typography_page,
+            )
+        }
+        SettingsTab::Shortcuts => {
+            let mut rows: Vec<Div> = Vec::with_capacity(SHORTCUTS.len());
+            for (idx, def) in SHORTCUTS.iter().enumerate() {
+                let Some(input) = view.settings_ui.inputs.get(def.code).cloned() else {
+                    continue;
+                };
+                let code = def.code;
+                let overridden = s.shortcuts.contains_key(code);
+                let row = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .whitespace_nowrap()
+                            .text_size(px(TEXT_XS))
+                            .line_height(px(LINE_XS))
+                            .font_weight(WEIGHT_UI_LABEL)
+                            .text_color(p.text)
+                            .child(t(lang, def.label)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(overridden, |d| {
+                                d.child(
+                                    Button::new(("st-sh-reset", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t(lang, Key::SettingsResetOne))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.reset_shortcut(code, window, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w(px(164.))
+                                    .font_family(mono_font.clone())
+                                    .capture_key_down(cx.listener(
+                                        move |this, ev: &KeyDownEvent, window, cx| {
+                                            if ev.prefer_character_input {
+                                                return;
+                                            }
+                                            let m = ev.keystroke.modifiers;
+                                            let is_fn_key =
+                                                Chord::new(false, false, false, &ev.keystroke.key)
+                                                    .recorded()
+                                                    .is_some();
+                                            if m.control || m.platform || m.alt || is_fn_key {
+                                                let chord = Chord::new(
+                                                    m.control || m.platform,
+                                                    m.shift,
+                                                    m.alt,
+                                                    &ev.keystroke.key,
+                                                );
+                                                if chord.reserved() {
+                                                    return;
+                                                }
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                if let Some(recorded) = chord.recorded() {
+                                                    this.record_shortcut(
+                                                        code, recorded, window, cx,
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    ))
+                                    .child(Input::new(&input).small()),
+                            ),
+                    );
+                rows.push(row);
+            }
 
-    let general_page =
-        {
+            let error_banner = view.settings_ui.error.clone().map(|msg| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(RADIUS_MD))
+                    .bg(p.danger_soft)
+                    .border_1()
+                    .border_color(alpha(p.danger, 0.45))
+                    .child(glyph(Ico::CircleAlert, ICON_SM, p.danger))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(TEXT_XS))
+                            .line_height(px(LINE_XS))
+                            .text_color(p.text)
+                            .child(msg),
+                    )
+            });
+
+            let shortcuts_page = div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .gap(px(12.))
+                .when_some(error_banner, |d, banner| d.child(banner))
+                .child(card_with_rows(p, rows))
+                .child(
+                    div().flex().justify_end().w_full().child(
+                        Button::new("st-shortcuts-restore")
+                            .ghost()
+                            .small()
+                            .label(t(lang, Key::SettingsRestoreDefaults))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.restore_default_shortcuts(window, cx);
+                            })),
+                    ),
+                );
+            (
+                Key::SettingsTabShortcuts,
+                Key::ShortcutCaptureHint,
+                shortcuts_page,
+            )
+        }
+        SettingsTab::General => {
             let lang_card =
                 card_with_rows(
                     p,
@@ -796,7 +851,7 @@ pub fn render_settings_modal(
                                 )
                                 .child(
                                     div()
-                                        .font_family(FONT_MONO)
+                                        .font_family(mono_font.clone())
                                         .text_size(px(TEXT_2XS))
                                         .line_height(px(LINE_2XS))
                                         .text_color(p.muted)
@@ -848,9 +903,16 @@ pub fn render_settings_modal(
             let update_card = card_with_rows(p, vec![update_status_row, auto_check_row]);
 
             let shell_on = view.shell_integration_enabled();
-            let shell_card = card_with_rows(
-                p,
-                vec![setting_row(
+            let shell_card = settings_card(p)
+                .child(
+                    div()
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(LINE_XS))
+                        .font_weight(WEIGHT_UI_LABEL)
+                        .text_color(p.text)
+                        .child(t(lang, Key::SettingsShellSection)),
+                )
+                .child(setting_row(
                     p,
                     t(lang, Key::SettingsShellContextMenu),
                     Some(t(lang, Key::SettingsShellContextMenuDesc)),
@@ -867,40 +929,37 @@ pub fn render_settings_modal(
                                     this.toggle_shell_integration(true, cx);
                                 })),
                         ),
-                )],
-            );
+                ))
+                .child(div().flex_none().w_full().h(px(1.)).bg(p.soft))
+                .child(
+                    div()
+                        .text_size(px(TEXT_2XS))
+                        .line_height(px(LINE_2XS + 2.))
+                        .text_color(if shell_on { p.accent } else { p.muted })
+                        .child(t(
+                            lang,
+                            if shell_on {
+                                Key::SettingsShellStatusOn
+                            } else {
+                                Key::SettingsShellStatusOff
+                            },
+                        )),
+                );
 
-            div()
+            let general_page = div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .gap(px(14.))
                 .child(lang_card)
                 .child(update_card)
-                .child(shell_card)
-        };
-
-    let (tab_label, tab_desc, page) = match tab {
-        SettingsTab::Appearance => (
-            Key::SettingsTabAppearance,
-            Key::SettingsTabAppearanceDesc,
-            appearance_page,
-        ),
-        SettingsTab::Typography => (
-            Key::SettingsTabTypography,
-            Key::SettingsTabTypographyDesc,
-            typography_page,
-        ),
-        SettingsTab::Shortcuts => (
-            Key::SettingsTabShortcuts,
-            Key::ShortcutCaptureHint,
-            shortcuts_page,
-        ),
-        SettingsTab::General => (
-            Key::SettingsTabGeneral,
-            Key::SettingsTabGeneralDesc,
-            general_page,
-        ),
+                .child(shell_card);
+            (
+                Key::SettingsTabGeneral,
+                Key::SettingsTabGeneralDesc,
+                general_page,
+            )
+        }
     };
 
     let content = div()
@@ -941,8 +1000,7 @@ pub fn render_settings_modal(
         .flex()
         .items_center()
         .justify_center()
-        .bg(p.overlay)
-        .opacity(opacity)
+        .bg(alpha(p.overlay, p.overlay.a * backdrop_opacity))
         .when(interactive, |d| {
             d.occlude()
                 .on_mouse_down(
@@ -959,12 +1017,16 @@ pub fn render_settings_modal(
         })
         .child(
             surface_card(p, RADIUS_XL)
+                .bg(p.raised)
                 .flex()
                 .flex_col()
                 .w(px(740.))
+                .max_w(relative(0.92))
                 .h(px(540.))
+                .max_h(relative(0.88))
                 .relative()
                 .top(lift)
+                .opacity(card_opacity)
                 .shadow(p.shadow_elevated())
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1118,17 +1180,11 @@ pub fn render_update_confirm_dialog(
         Key::UpdateDialogModeInstaller
     };
     let current_dir_line = if !prepared.portable {
-        nib_app_core::current_install_dir().ok().map(|dir| {
-            fill(
-                t(lang, Key::UpdateDialogCurrentDir),
-                &[("dir", &dir.display().to_string())],
-            )
-        })
+        cached_install_dir().map(|dir| fill(t(lang, Key::UpdateDialogCurrentDir), &[("dir", dir)]))
     } else {
         None
     };
-    let opacity = progress;
-    let lift = px((1.0 - progress) * 8.0);
+    let (backdrop_opacity, card_opacity, lift) = overlay_motion(progress);
 
     div()
         .id("nib-update-confirm-backdrop")
@@ -1137,8 +1193,7 @@ pub fn render_update_confirm_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .bg(p.overlay)
-        .opacity(opacity)
+        .bg(alpha(p.overlay, p.overlay.a * backdrop_opacity))
         .when(interactive, |d| {
             d.occlude()
                 .on_mouse_down(
@@ -1154,13 +1209,16 @@ pub fn render_update_confirm_dialog(
         })
         .child(
             surface_card(p, RADIUS_XL)
+                .bg(p.raised)
                 .flex()
                 .flex_col()
                 .w(px(430.))
+                .max_w(relative(0.92))
                 .p(px(18.))
                 .gap(px(14.))
                 .relative()
                 .top(lift)
+                .opacity(card_opacity)
                 .shadow(p.shadow_elevated())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -1307,8 +1365,7 @@ pub fn render_unsaved_dialog(
         .map(|t| t.title.clone())
         .unwrap_or_default();
     let desc = fill(t(lang, Key::UnsavedDesc), &[("name", &name)]);
-    let opacity = progress;
-    let lift = px((1.0 - progress) * 8.0);
+    let (backdrop_opacity, card_opacity, lift) = overlay_motion(progress);
 
     div()
         .id("nib-unsaved-backdrop")
@@ -1317,8 +1374,7 @@ pub fn render_unsaved_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .bg(p.overlay)
-        .opacity(opacity)
+        .bg(alpha(p.overlay, p.overlay.a * backdrop_opacity))
         .when(interactive, |d| {
             d.occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1328,13 +1384,16 @@ pub fn render_unsaved_dialog(
         })
         .child(
             surface_card(p, RADIUS_XL)
+                .bg(p.raised)
                 .flex()
                 .flex_col()
                 .w(px(400.))
+                .max_w(relative(0.92))
                 .p(px(18.))
                 .gap(px(14.))
                 .relative()
                 .top(lift)
+                .opacity(card_opacity)
                 .shadow(p.shadow_elevated())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -1431,6 +1490,7 @@ pub fn render_toast(
             .opacity(progress)
             .child(
                 surface_card(p, RADIUS_MD + 2.)
+                    .bg(p.raised)
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -1501,6 +1561,7 @@ fn setting_row(
 fn stepper(
     id: &'static str,
     p: Palette,
+    mono_font: SharedString,
     value: String,
     on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -1520,7 +1581,7 @@ fn stepper(
             div()
                 .min_w(px(58.))
                 .text_center()
-                .font_family(FONT_MONO)
+                .font_family(mono_font)
                 .text_size(px(TEXT_XS))
                 .line_height(px(LINE_XS))
                 .text_color(p.text)

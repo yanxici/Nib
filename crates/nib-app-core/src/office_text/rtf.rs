@@ -7,8 +7,32 @@ struct State {
     codec: Option<&'static encoding_rs::Encoding>,
 }
 
-fn flush(raw: &mut Vec<u8>, units: &mut Vec<u16>, state: State) -> Option<()> {
+fn push_utf16_unit(out: &mut String, pending_high: &mut Option<u16>, unit: u16) -> Option<()> {
+    if let Some(high) = pending_high.take() {
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            let ch = char::decode_utf16([high, unit]).next()?.ok()?;
+            return append(out, ch.encode_utf8(&mut [0; 4]));
+        }
+        return None;
+    }
+    if (0xD800..=0xDBFF).contains(&unit) {
+        *pending_high = Some(unit);
+        return Some(());
+    }
+    let ch = char::from_u32(unit as u32)?;
+    append(out, ch.encode_utf8(&mut [0; 4]))
+}
+
+fn flush(
+    raw: &mut Vec<u8>,
+    out: &mut String,
+    pending_high: &mut Option<u16>,
+    state: State,
+) -> Option<()> {
     if !raw.is_empty() {
+        if pending_high.is_some() {
+            return None;
+        }
         let text = if let Some(codec) = state.codec {
             legacy(raw, codec)?
         } else if let Some(text) = legacy(raw, encoding_rs::UTF_8) {
@@ -20,7 +44,7 @@ fn flush(raw: &mut Vec<u8>, units: &mut Vec<u16>, state: State) -> Option<()> {
         } else {
             legacy(raw, encoding_rs::WINDOWS_1252)?
         };
-        units.extend(text.encode_utf16());
+        append(out, &text)?;
         raw.clear();
     }
     Some(())
@@ -35,17 +59,18 @@ pub(super) fn extract(data: &[u8], p: Progress<'_>) -> Option<String> {
     let mut stack = Vec::new();
     let mut skip = 0;
     let mut raw = Vec::new();
-    let mut units = Vec::new();
+    let mut out = String::new();
+    let mut pending_high: Option<u16> = None;
     let mut i = 0;
     while i < data.len() {
-        if cancelled(p) || stack.len() > 512 || units.len() + raw.len() > LIMIT {
+        if cancelled(p) || stack.len() > 512 || out.len() + raw.len() > LIMIT {
             return None;
         }
         let byte = data[i];
         i += 1;
         match byte {
             b'{' | b'}' => {
-                flush(&mut raw, &mut units, state)?;
+                flush(&mut raw, &mut out, &mut pending_high, state)?;
                 skip = 0;
                 if byte == b'{' {
                     stack.push(state)
@@ -84,7 +109,7 @@ pub(super) fn extract(data: &[u8], p: Progress<'_>) -> Option<String> {
                     }
                     continue;
                 }
-                flush(&mut raw, &mut units, state)?;
+                flush(&mut raw, &mut out, &mut pending_high, state)?;
                 let start = i - 1;
                 while data.get(i).is_some_and(u8::is_ascii_alphabetic) {
                     i += 1;
@@ -128,11 +153,21 @@ pub(super) fn extract(data: &[u8], p: Progress<'_>) -> Option<String> {
                     }
                     b"uc" => state.fallback = usize::try_from(arg).ok()?,
                     b"u" => {
-                        units.push(arg as u16);
+                        push_utf16_unit(&mut out, &mut pending_high, arg as u16)?;
                         skip = state.fallback;
                     }
-                    b"par" | b"line" => units.push(10),
-                    b"tab" => units.push(9),
+                    b"par" | b"line" => {
+                        if pending_high.is_some() {
+                            return None;
+                        }
+                        append(&mut out, "\n")?;
+                    }
+                    b"tab" => {
+                        if pending_high.is_some() {
+                            return None;
+                        }
+                        append(&mut out, "\t")?;
+                    }
                     _ => (),
                 }
             }
@@ -141,8 +176,8 @@ pub(super) fn extract(data: &[u8], p: Progress<'_>) -> Option<String> {
             _ => (),
         }
     }
-    if !stack.is_empty() {
+    if !stack.is_empty() || pending_high.is_some() {
         return None;
     }
-    String::from_utf16(&units).ok()
+    Some(out)
 }

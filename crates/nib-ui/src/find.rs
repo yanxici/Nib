@@ -19,6 +19,7 @@ use nib_ui_kit::{
 use crate::{doc_tab::DocTab, workspace::WorkspaceView};
 
 const BACKGROUND_BYTES: usize = 1024 * 1024;
+const SYNC_STEP_BUDGET_BYTES: usize = 256 * 1024;
 
 fn range_start_for_selection(op: &Operation, end: usize) -> usize {
     if let Operation::ReplaceCurrent { replacement, .. } = op {
@@ -48,6 +49,8 @@ pub struct FindIndex {
     open_anchor: Option<usize>,
     count_job: Option<Arc<Job>>,
     counting: bool,
+    step_job: Option<Arc<StepJob>>,
+    step_seq: u64,
 }
 
 impl FindIndex {
@@ -56,7 +59,25 @@ impl FindIndex {
         self.nav_range = None;
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        self.query.is_some()
+            || self.catalog.is_some()
+            || self.pending.is_some()
+            || self.count_job.is_some()
+            || self.step_job.is_some()
+            || self.counting
+    }
+
+    fn cancel_step(&mut self) -> u64 {
+        self.step_seq = self.step_seq.wrapping_add(1);
+        if let Some(job) = self.step_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.step_seq
+    }
+
     fn cancel(&mut self) {
+        self.cancel_step();
         if let Some(job) = self.pending.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -75,7 +96,10 @@ impl Drop for FindIndex {
 
 impl DocTab {
     fn clear_find(&mut self) {
-        self.find_index = FindIndex::default();
+        let next_seq = self.find_index.step_seq.wrapping_add(1);
+        let mut next = FindIndex::default();
+        next.step_seq = next_seq;
+        self.find_index = next;
         self.find_matches.clear();
         self.find_current = 0;
     }
@@ -149,6 +173,83 @@ enum Operation {
 enum Outcome {
     Search(Option<scan::Hits>),
     Replace(Result<Option<(Rope, usize)>, scan::TooLarge>),
+}
+
+struct StepJob {
+    query: Query,
+    editor_revision: u64,
+    seq: u64,
+    forward: bool,
+    from: usize,
+    known_hit: Option<Range<usize>>,
+    catalog: Option<Arc<scan::Catalog>>,
+    reveal_on_finish: bool,
+    start_count_after: bool,
+    cancel: AtomicBool,
+}
+
+struct StepOutcome {
+    range: Option<Range<usize>>,
+    hits: Option<scan::Hits>,
+}
+
+impl StepJob {
+    fn run(&self, text: &Rope) -> StepOutcome {
+        if self.cancel.load(Ordering::Relaxed) {
+            return StepOutcome {
+                range: None,
+                hits: None,
+            };
+        }
+        let range = match self.known_hit.clone() {
+            Some(hit) => Some(hit),
+            None => {
+                if self.forward {
+                    scan::next_from(
+                        text.into(),
+                        &self.query.text,
+                        self.query.match_case,
+                        self.from,
+                        &self.cancel,
+                    )
+                } else {
+                    scan::prev_from(
+                        text.into(),
+                        &self.query.text,
+                        self.query.match_case,
+                        self.from,
+                        &self.cancel,
+                    )
+                }
+            }
+        };
+        let hits = if let Some(ref hit) = range
+            && let Some(ref catalog) = self.catalog
+            && !self.cancel.load(Ordering::Relaxed)
+        {
+            scan::ordinal_for_hit(
+                text.into(),
+                &self.query.text,
+                self.query.match_case,
+                catalog,
+                hit,
+                &self.cancel,
+            )
+            .and_then(|ord| {
+                scan::search(
+                    text.into(),
+                    &self.query.text,
+                    self.query.match_case,
+                    Some(catalog.clone()),
+                    ord as isize,
+                    &self.cancel,
+                )
+            })
+        } else {
+            None
+        };
+        StepOutcome { range, hits }
+    }
 }
 
 struct Job {
@@ -275,9 +376,9 @@ impl WorkspaceView {
             return;
         }
 
-        // Large documents: jump immediately to the match at/after the cursor on the
-        // current thread, then count total hits in the background without moving it again.
-        self.apply_step_range(&query, text.clone(), anchor, true, window, cx);
+        // Large documents: jump immediately when a match is nearby, otherwise
+        // hand off to a cancellable background step job; count hits off-thread.
+        self.apply_step_range(&query, text.clone(), anchor, true, true, window, cx);
         if self
             .active_tab()
             .is_some_and(|t| !t.find_matches.is_empty())
@@ -338,10 +439,11 @@ impl WorkspaceView {
             text: query_text,
             match_case,
         };
-        // Cancel any in-flight reveal search (so it cannot move our cursor later), never a count job.
+        // Cancel any in-flight reveal or step search (so it cannot move our cursor later), never a count job.
         if let Some(pending) = tab.find_index.pending.take() {
             pending.cancel.store(true, Ordering::Relaxed);
         }
+        tab.find_index.cancel_step();
         if tab.find_index.query.as_ref() != Some(&key) {
             tab.find_index.catalog = None;
             tab.find_index.counting = false;
@@ -352,52 +454,169 @@ impl WorkspaceView {
         let from = if delta > 0 { sel.end } else { sel.start };
         let text_snapshot = tab.editor_state.read(cx).text().clone();
         let _ = tab;
-        self.apply_step_range(&key, text_snapshot, from, delta > 0, window, cx);
+        self.apply_step_range(&key, text_snapshot, from, delta > 0, false, window, cx);
     }
 
+    /// Always-async directional step entry point for large documents (`>= BACKGROUND_BYTES`)
+    /// without running even the synchronous nearby-match probe.
+    #[allow(dead_code)]
+    pub(crate) fn step_find_match_async(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if delta == 0 || delta.abs() != 1 {
+            self.step_find_match(delta, window, cx);
+            return;
+        }
+        let query_text = self.find_input.read(cx).value().to_string();
+        let match_case = self.find_match_case;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        tab.commit_active_block(window, cx);
+        tab.pull_from_editor(cx);
+        if query_text.is_empty() || tab.is_read_only_surface() {
+            tab.clear_find();
+            cx.notify();
+            return;
+        }
+        let text = tab.editor_state.read(cx).text().clone();
+        if !tab.rope_only() && text.len() < BACKGROUND_BYTES {
+            let _ = tab;
+            self.step_find_match(delta, window, cx);
+            return;
+        }
+        let key = Query {
+            tab_id: tab.id,
+            revision: tab.revision,
+            text: query_text,
+            match_case,
+        };
+        if let Some(pending) = tab.find_index.pending.take() {
+            pending.cancel.store(true, Ordering::Relaxed);
+        }
+        tab.find_index.cancel_step();
+        if tab.find_index.query.as_ref() != Some(&key) {
+            tab.find_index.catalog = None;
+            tab.find_index.counting = false;
+            tab.find_index.query = Some(key.clone());
+        }
+        let sel = tab.editor_state.read(cx).selected_range();
+        let from = if delta > 0 { sel.end } else { sel.start };
+        let catalog = tab.find_index.catalog.clone();
+        let _ = tab;
+        self.start_step_job(
+            key,
+            text,
+            from,
+            delta > 0,
+            None,
+            catalog,
+            true,
+            false,
+            Some(window),
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply_step_range(
         &mut self,
         query: &Query,
         text: Rope,
         from: usize,
         forward: bool,
+        start_count_after: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        let is_large = tab.rope_only() || text.len() >= BACKGROUND_BYTES;
         let no_cancel = AtomicBool::new(false);
-        let found = if forward {
-            scan::next_from(
-                (&text).into(),
-                &query.text,
-                query.match_case,
-                from,
-                &no_cancel,
-            )
+        let range = if is_large {
+            let probed = if forward {
+                scan::next_from_limited(
+                    (&text).into(),
+                    &query.text,
+                    query.match_case,
+                    from,
+                    SYNC_STEP_BUDGET_BYTES,
+                    &no_cancel,
+                )
+            } else {
+                scan::prev_from_limited(
+                    (&text).into(),
+                    &query.text,
+                    query.match_case,
+                    from,
+                    SYNC_STEP_BUDGET_BYTES,
+                    &no_cancel,
+                )
+            };
+            match probed {
+                scan::StepScan::Found(range) => range,
+                scan::StepScan::NotFound => {
+                    tab.clear_find();
+                    cx.notify();
+                    return;
+                }
+                scan::StepScan::ExhaustedBudget => {
+                    let catalog = tab.find_index.catalog.clone();
+                    let _ = tab;
+                    self.start_step_job(
+                        query.clone(),
+                        text,
+                        from,
+                        forward,
+                        None,
+                        catalog,
+                        true,
+                        start_count_after,
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+            }
         } else {
-            scan::prev_from(
-                (&text).into(),
-                &query.text,
-                query.match_case,
-                from,
-                &no_cancel,
-            )
-        };
-        let Some(range) = found else {
-            tab.clear_find();
-            cx.notify();
-            return;
+            let found = if forward {
+                scan::next_from(
+                    (&text).into(),
+                    &query.text,
+                    query.match_case,
+                    from,
+                    &no_cancel,
+                )
+            } else {
+                scan::prev_from(
+                    (&text).into(),
+                    &query.text,
+                    query.match_case,
+                    from,
+                    &no_cancel,
+                )
+            };
+            let Some(range) = found else {
+                tab.clear_find();
+                cx.notify();
+                return;
+            };
+            range
         };
 
         let mut placed_with_catalog = false;
-        if let Some(catalog) = tab.find_index.catalog.clone()
+        let catalog = tab.find_index.catalog.clone();
+        if !is_large
+            && let Some(ref catalog) = catalog
             && let Some(ord) = scan::ordinal_for_hit(
                 (&text).into(),
                 &query.text,
                 query.match_case,
-                &catalog,
+                catalog,
                 &range,
                 &no_cancel,
             )
@@ -421,11 +640,152 @@ impl WorkspaceView {
             tab.find_matches = vec![range.clone()];
             tab.find_index.open_anchor = None;
         }
+        let _ = tab;
 
         if let Some(window) = window {
+            self.reveal_range_in_editor(range.clone(), window, cx);
+        } else {
+            cx.notify();
+        }
+        if is_large && let Some(catalog) = catalog {
+            self.start_step_job(
+                query.clone(),
+                text,
+                from,
+                forward,
+                Some(range),
+                Some(catalog),
+                false,
+                false,
+                None,
+                cx,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_step_job(
+        &mut self,
+        query: Query,
+        text: Rope,
+        from: usize,
+        forward: bool,
+        known_hit: Option<Range<usize>>,
+        catalog: Option<Arc<scan::Catalog>>,
+        reveal_on_finish: bool,
+        start_count_after: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let editor_revision = tab.editor_state.read(cx).document_revision();
+        let seq = tab.find_index.cancel_step();
+        let job = Arc::new(StepJob {
+            query,
+            editor_revision,
+            seq,
+            forward,
+            from,
+            known_hit,
+            catalog,
+            reveal_on_finish,
+            start_count_after,
+            cancel: AtomicBool::new(false),
+        });
+        tab.find_index.step_job = Some(job.clone());
+        let worker = job.clone();
+        let task_text = text.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { worker.run(&task_text) });
+        if let Some(window) = window {
+            cx.spawn_in(window, async move |weak, cx| {
+                let outcome = task.await;
+                let _ = weak.update_in(cx, |this, window, cx| {
+                    this.finish_step_job(&job, outcome, text, Some(window), cx)
+                });
+            })
+            .detach();
+        } else {
+            cx.spawn(async move |weak, cx| {
+                let outcome = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.finish_step_job(&job, outcome, text, None, cx)
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn finish_step_job(
+        &mut self,
+        job: &Arc<StepJob>,
+        outcome: StepOutcome,
+        text_snapshot: Rope,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if job.cancel.load(Ordering::Relaxed)
+            || self.find_match_case != job.query.match_case
+            || self.find_input.read(cx).value().as_ref() != job.query.text
+        {
+            return;
+        }
+        let Some(idx) = self.tabs.iter().position(|t| t.id == job.query.tab_id) else {
+            return;
+        };
+        if job.reveal_on_finish && self.active_tab != Some(idx) {
+            return;
+        }
+        let tab = &mut self.tabs[idx];
+        let same_job = tab
+            .find_index
+            .step_job
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, job));
+        if !same_job
+            || tab.find_index.step_seq != job.seq
+            || tab.revision != job.query.revision
+            || tab.editor_state.read(cx).document_revision() != job.editor_revision
+            || tab.is_read_only_surface()
+        {
+            return;
+        }
+        tab.find_index.step_job = None;
+        if window.is_some() && tab.block_editor.is_some() {
+            return;
+        }
+        let mut should_start_count = false;
+        if let Some(hits) = outcome.hits {
+            tab.install_hits(job.query.clone(), hits);
+        } else if let Some(ref range) = outcome.range {
+            tab.find_index.query = Some(job.query.clone());
+            tab.find_index.nav_range = Some(range.clone());
+            tab.find_index.start = 0;
+            tab.find_current = 0;
+            tab.find_matches = vec![range.clone()];
+            tab.find_index.open_anchor = None;
+            should_start_count = job.start_count_after && tab.find_index.catalog.is_none();
+        } else if job.known_hit.is_none() {
+            tab.clear_find();
+            cx.notify();
+            return;
+        }
+        let _ = tab;
+
+        if job.reveal_on_finish
+            && let Some(range) = outcome.range
+            && let Some(window) = window
+        {
             self.reveal_range_in_editor(range, window, cx);
         } else {
             cx.notify();
+        }
+        if should_start_count {
+            self.start_count_job(job.query.clone(), text_snapshot, cx);
         }
     }
 

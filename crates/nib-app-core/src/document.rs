@@ -1,10 +1,9 @@
 use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result};
 use encoding_rs::GB18030;
@@ -12,9 +11,8 @@ use memchr::memchr;
 
 use crate::format::{
     ContainerHint, SNIFF_BYTES_LEN, UnsupportedFileInfo, UnsupportedKind, format_header_hex,
-    inspect_file,
 };
-use crate::office_text::{ExtractedDocument, extract_office_text, is_extractable_document_kind};
+use crate::office_text::{ExtractedDocument, is_extractable_document_kind};
 
 /// Files above 512 KB load asynchronously / stream on a background thread with a progress indicator.
 pub const ASYNC_LOAD_THRESHOLD_BYTES: usize = 512 * 1024;
@@ -276,6 +274,107 @@ pub fn normalize_stream_chunk<'a>(
     (Cow::Owned(out), saw_crlf)
 }
 
+/// Normalizes line breaks (`\r\n` and lone `\r` -> `\n`) in place across streaming chunks,
+/// avoiding a second `String` allocation on Windows CRLF files.
+/// Returns `true` if any `\r\n` pair was observed in this chunk (including across `carry`).
+pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) -> bool {
+    let bytes = text.as_bytes();
+    let first_cr = memchr(b'\r', bytes);
+    if !*carry && first_cr.is_none() {
+        return false;
+    }
+    if bytes.is_empty() {
+        if last {
+            *carry = false;
+            text.push('\n');
+        }
+        return false;
+    }
+    let prev_carry = std::mem::take(carry);
+    let mut saw_crlf = false;
+    let start_scan = if prev_carry {
+        if bytes[0] == b'\n' {
+            saw_crlf = true;
+            1
+        } else {
+            let mut out = String::with_capacity(text.len() + 1);
+            out.push('\n');
+            let mut start = 0usize;
+            while let Some(rel) = memchr(b'\r', &bytes[start..]) {
+                let cr = start + rel;
+                out.push_str(&text[start..cr]);
+                if cr + 1 < bytes.len() {
+                    out.push('\n');
+                    if bytes[cr + 1] == b'\n' {
+                        saw_crlf = true;
+                        start = cr + 2;
+                    } else {
+                        start = cr + 1;
+                    }
+                } else {
+                    if last {
+                        out.push('\n');
+                    } else {
+                        *carry = true;
+                    }
+                    *text = out;
+                    return saw_crlf;
+                }
+            }
+            out.push_str(&text[start..]);
+            *text = out;
+            return saw_crlf;
+        }
+    } else {
+        0
+    };
+    let Some(first_cr) = (if start_scan == 0 {
+        first_cr
+    } else {
+        memchr(b'\r', &bytes[start_scan..]).map(|rel| start_scan + rel)
+    }) else {
+        return saw_crlf;
+    };
+    // SAFETY: Only ASCII `\r` (0x0D) and `\r\n` (0x0D 0x0A) are rewritten to
+    // ASCII `\n` (0x0A) or dropped at chunk end when carrying `\r`. Neither byte
+    // can appear inside a multi-byte UTF-8 sequence, so UTF-8 validity is preserved.
+    let vec = unsafe { text.as_mut_vec() };
+    let len = vec.len();
+    let mut dst = first_cr;
+    let mut src = first_cr;
+    while src < len {
+        let next_cr = memchr(b'\r', &vec[src..]).map(|rel| src + rel);
+        let copy_end = next_cr.unwrap_or(len);
+        if dst != src && copy_end > src {
+            vec.copy_within(src..copy_end, dst);
+        }
+        dst += copy_end - src;
+        let Some(cr) = next_cr else {
+            break;
+        };
+        if cr + 1 < len {
+            vec[dst] = b'\n';
+            dst += 1;
+            if vec[cr + 1] == b'\n' {
+                saw_crlf = true;
+                src = cr + 2;
+            } else {
+                src = cr + 1;
+            }
+        } else {
+            if last {
+                vec[dst] = b'\n';
+                dst += 1;
+            } else {
+                *carry = true;
+            }
+            break;
+        }
+    }
+    vec.truncate(dst);
+    saw_crlf
+}
+
 /// Sends the first decoded block as soon as it is available.
 pub fn spawn_file_stream(
     path: PathBuf,
@@ -311,16 +410,24 @@ fn stream_file(
     tx: &mpsc::SyncSender<StreamEvent>,
     editable_limit: usize,
 ) -> Result<Option<StreamEvent>> {
-    let size = match prepare_file(path, Some(progress), editable_limit)? {
-        Prepared::Text(size) => size,
+    let (mut file, size, prefix) = match prepare_file_inner(path, Some(progress), editable_limit)? {
+        Prepared::Text {
+            file,
+            byte_len,
+            prefix,
+        } => (file, byte_len, prefix),
         Prepared::Extracted(doc) => return Ok(Some(StreamEvent::ExtractedText(doc))),
         Prepared::Unsupported(info) => return Ok(Some(StreamEvent::Unsupported(info))),
         Prepared::Large(file) => return Ok(Some(StreamEvent::LargeReadOnly(file))),
         Prepared::Cancelled => return Ok(Some(StreamEvent::Cancelled)),
     };
-    let mut file = File::open(path)?;
-    let mut block = vec![0; size.min(STREAM_CHUNK_BYTES)];
-    file.read_exact(&mut block)?;
+    let first_len = size.min(STREAM_CHUNK_BYTES);
+    let mut block = vec![0; first_len];
+    let pre_len = prefix.len().min(first_len);
+    block[..pre_len].copy_from_slice(&prefix[..pre_len]);
+    if first_len > pre_len {
+        file.read_exact(&mut block[pre_len..])?;
+    }
     let (mut encoding, skip) = detect_encoding(&block, size == block.len());
     let header = block[..block.len().min(16)].to_vec();
     // encoding_rs keeps odd UTF-16 bytes and pending high surrogates across calls.
@@ -379,13 +486,11 @@ fn stream_file(
                 }
             }
         }
-        let (decoded, errors) = decode_block(&mut decoder, input, done);
+        let (mut decoded, errors) = decode_block(&mut decoder, input, done);
         lossy |= errors;
         let ending = first.then(|| detect_line_ending(&decoded));
-        let text = match normalize_stream_chunk(&decoded, &mut carry, done).0 {
-            Cow::Borrowed(_) => decoded,
-            Cow::Owned(text) => text,
-        };
+        normalize_crlf_in_place(&mut decoded, &mut carry, done);
+        let text = decoded;
         if progress.is_cancelled() {
             return Ok(Some(StreamEvent::Cancelled));
         }
@@ -435,13 +540,25 @@ fn contains_binary_data(bytes: &[u8], encoding: Encoding) -> bool {
         return false;
     }
     bytes.chunks(1024).any(|sample| {
-        // 0xff is invalid in both UTF-8 and GB18030.
-        let suspicious = sample
-            .iter()
-            .filter(|&&b| matches!(b, 1..=8 | 14..=31 | 127 | 0xff))
-            .count();
-        (suspicious >= 4 && suspicious * 100 > sample.len() * 8)
-            || (suspicious >= 2 && sample.contains(&0))
+        let mut suspicious = 0usize;
+        let mut has_nul = false;
+        let threshold = sample.len() * 8;
+        for &b in sample {
+            if b == 0 {
+                has_nul = true;
+                if suspicious >= 2 {
+                    return true;
+                }
+            } else if matches!(b, 1..=8 | 14..=31 | 127 | 0xff) {
+                // 0xff is invalid in both UTF-8 and GB18030.
+                suspicious += 1;
+                if (suspicious >= 2 && has_nul) || (suspicious >= 4 && suspicious * 100 > threshold)
+                {
+                    return true;
+                }
+            }
+        }
+        false
     })
 }
 
@@ -475,6 +592,7 @@ pub struct LargeMmapFile {
     bom_len: usize,
     line_ending: LineEnding,
     max_line_bytes: usize,
+    last_cursor: Mutex<Option<(usize, usize)>>,
 }
 
 impl LargeMmapFile {
@@ -493,10 +611,36 @@ impl LargeMmapFile {
             }
             p.set_phase(LoadPhase::Indexing);
         }
+        let file = open_shared_read(path)?;
+        let raw_len = file.metadata()?.len();
+        Self::open_from_file(file, raw_len, path, progress)
+    }
+
+    fn open_from_file(
+        file: File,
+        raw_len: u64,
+        path: &Path,
+        progress: Option<&LoadProgress>,
+    ) -> Result<Option<Self>> {
+        if let Some(p) = progress {
+            if p.is_cancelled() {
+                return Ok(None);
+            }
+            p.set_phase(LoadPhase::Indexing);
+        }
         #[cfg(target_os = "windows")]
-        let mapping = WindowsMmap::open(path)?;
+        let mapping = WindowsMmap::from_file(file, raw_len, path)?;
         #[cfg(not(target_os = "windows"))]
-        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let bytes = {
+            use std::io::Seek;
+            let _ = raw_len;
+            let mut file = file;
+            file.seek(io::SeekFrom::Start(0))?;
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .with_context(|| format!("read {}", path.display()))?;
+            buf
+        };
 
         #[cfg(target_os = "windows")]
         let slice = mapping.as_bytes();
@@ -599,6 +743,7 @@ impl LargeMmapFile {
             bom_len,
             line_ending,
             max_line_bytes,
+            last_cursor: Mutex::new(None),
         }))
     }
 
@@ -646,6 +791,15 @@ impl LargeMmapFile {
             .copied()
             .unwrap_or(self.bom_len)
             .min(data.len());
+        if let Ok(guard) = self.last_cursor.lock()
+            && let Some((cached_line, cached_pos)) = *guard
+            && cached_line >= cur_line
+            && cached_line <= line
+            && cached_pos <= data.len()
+        {
+            cur_line = cached_line;
+            pos = cached_pos;
+        }
         while cur_line < line {
             let Some((_, next_pos)) = find_next_newline(data, pos, self.encoding, self.bom_len)
             else {
@@ -654,8 +808,14 @@ impl LargeMmapFile {
             pos = next_pos;
             cur_line += 1;
         }
-        let end = find_next_newline(data, pos, self.encoding, self.bom_len)
-            .map_or(data.len(), |(nl, _)| nl);
+        let next_nl = find_next_newline(data, pos, self.encoding, self.bom_len);
+        let end = next_nl.map_or(data.len(), |(nl, _)| nl);
+        if let Ok(mut guard) = self.last_cursor.lock() {
+            *guard = Some(match next_nl {
+                Some((_, next_pos)) => (line + 1, next_pos),
+                None => (line, pos),
+            });
+        }
         let slice = strip_trailing_cr(&data[pos..end], self.encoding);
 
         // Cap single pathological minified lines so UI layout never stalls.
@@ -691,6 +851,7 @@ impl LargeMmapFile {
                         }
                     }
                     let (mut out, _) = decode_utf16_bytes(&slice[..cut], be);
+                    trim_dangling_joiner(&mut out);
                     out.push_str(" ...");
                     return out;
                 }
@@ -704,8 +865,26 @@ impl LargeMmapFile {
                 };
                 if slice.len() > MAX_LINE_BYTES {
                     let mut dec = enc.new_decoder_without_bom_handling();
-                    let mut out = String::with_capacity(MAX_LINE_BYTES + 4);
-                    let _ = dec.decode_to_string(&slice[..MAX_LINE_BYTES], &mut out, false);
+                    let cap = dec
+                        .max_utf8_buffer_length(MAX_LINE_BYTES)
+                        .unwrap_or(MAX_LINE_BYTES * 3);
+                    let mut out = String::with_capacity(cap.saturating_add(4));
+                    let mut offset = 0usize;
+                    while offset < MAX_LINE_BYTES {
+                        let (res, read, _) =
+                            dec.decode_to_string(&slice[offset..MAX_LINE_BYTES], &mut out, false);
+                        offset += read;
+                        match res {
+                            encoding_rs::CoderResult::InputEmpty => break,
+                            encoding_rs::CoderResult::OutputFull => {
+                                if read == 0 && out.capacity() - out.len() >= 16 {
+                                    break;
+                                }
+                                out.reserve(1024);
+                            }
+                        }
+                    }
+                    trim_dangling_joiner(&mut out);
                     out.push_str(" ...");
                     return out;
                 }
@@ -783,9 +962,23 @@ fn is_valid_utf8_prefix(sample: &[u8], is_eof: bool) -> bool {
 
 fn is_valid_gb18030_prefix(sample: &[u8], is_eof: bool) -> bool {
     let mut dec = GB18030.new_decoder_without_bom_handling();
-    let mut dst = String::with_capacity(dec.max_utf8_buffer_length(sample.len()).unwrap());
-    let (_, _, had_errors) = dec.decode_to_string(sample, &mut dst, is_eof);
-    !had_errors
+    let mut dst = [0u8; 4096];
+    let mut src = sample;
+    loop {
+        let (result, read, _written, had_errors) = dec.decode_to_utf8(src, &mut dst, is_eof);
+        if had_errors {
+            return false;
+        }
+        src = &src[read..];
+        match result {
+            encoding_rs::CoderResult::InputEmpty => return true,
+            encoding_rs::CoderResult::OutputFull => {
+                if read == 0 {
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 fn find_next_newline(
@@ -852,24 +1045,39 @@ unsafe impl Send for WindowsMmap {}
 #[cfg(target_os = "windows")]
 unsafe impl Sync for WindowsMmap {}
 
+fn open_shared_read(path: &Path) -> Result<File> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Keep standard Windows read+write+delete sharing so active log files remain viewable.
+        const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ_WRITE_DELETE)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        File::open(path).with_context(|| format!("open {}", path.display()))
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl WindowsMmap {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        use std::os::windows::fs::OpenOptionsExt;
+        let file = open_shared_read(path)?;
+        let raw_len = file.metadata()?.len();
+        Self::from_file(file, raw_len, path)
+    }
+
+    pub(crate) fn from_file(file: File, raw_len: u64, path: &Path) -> Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
         };
 
-        // Keep standard Windows read+write+delete sharing so active log files remain viewable.
-        const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ_WRITE_DELETE)
-            .open(path)
-            .with_context(|| format!("open {}", path.display()))?;
-        let raw_len = file.metadata()?.len();
         let len = usize::try_from(raw_len).with_context(|| {
             format!(
                 "file too large to map ({raw_len} bytes): {}",
@@ -947,14 +1155,18 @@ pub fn load_file(path: &Path) -> Result<LoadedFile> {
 }
 
 enum Prepared {
-    Text(usize),
+    Text {
+        file: File,
+        byte_len: usize,
+        prefix: Vec<u8>,
+    },
     Large(LargeMmapFile),
     Extracted(ExtractedDocument),
     Unsupported(UnsupportedFileInfo),
     Cancelled,
 }
 
-fn prepare_file(
+fn prepare_file_inner(
     path: &Path,
     progress: Option<&LoadProgress>,
     editable_limit: usize,
@@ -965,12 +1177,16 @@ fn prepare_file(
         }
         p.set_phase(LoadPhase::Inspecting);
     }
-    let meta = fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
-    let raw_len = meta.len();
+    let mut file = open_shared_read(path)?;
+    let raw_len = file.metadata()?.len();
     if let Some(p) = progress {
         p.set_total(raw_len);
     }
-    if let Some(info) = inspect_file(path)? {
+    let mut prefix = Vec::with_capacity(raw_len.min(SNIFF_BYTES_LEN as u64) as usize);
+    std::io::Read::by_ref(&mut file)
+        .take(SNIFF_BYTES_LEN as u64)
+        .read_to_end(&mut prefix)?;
+    if let Some(info) = crate::format::sniff_bytes(path, &prefix, raw_len) {
         if is_extractable_document_kind(info.kind) {
             if let Some(p) = progress {
                 if p.is_cancelled() {
@@ -978,7 +1194,9 @@ fn prepare_file(
                 }
                 p.set_phase(LoadPhase::Decoding);
             }
-            if let Some(extracted) = extract_office_text(path, info.kind, progress)? {
+            if let Some(extracted) = crate::office_text::extract_office_text_from_file(
+                file, raw_len, &prefix, path, info.kind, progress,
+            )? {
                 if let Some(p) = progress {
                     p.set_processed(raw_len);
                     p.set_phase(LoadPhase::Done);
@@ -997,7 +1215,7 @@ fn prepare_file(
     }
     let byte_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
     if editable_limit == 0 || byte_len > editable_limit.min(LARGE_FILE_READ_ONLY_BYTES) {
-        return match LargeMmapFile::open_with_progress(path, progress)? {
+        return match LargeMmapFile::open_from_file(file, raw_len, path, progress)? {
             Some(mmap) => Ok(Prepared::Large(mmap)),
             None => Ok(Prepared::Cancelled),
         };
@@ -1008,29 +1226,43 @@ fn prepare_file(
         }
         p.set_phase(LoadPhase::Reading);
     }
-    Ok(Prepared::Text(byte_len))
+    Ok(Prepared::Text {
+        file,
+        byte_len,
+        prefix,
+    })
 }
 
 pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> Result<LoadedFile> {
-    let byte_len = match prepare_file(path, progress, LARGE_FILE_READ_ONLY_BYTES)? {
-        Prepared::Text(size) => size,
-        Prepared::Extracted(doc) => return Ok(LoadedFile::ExtractedText(doc)),
-        Prepared::Unsupported(info) => return Ok(LoadedFile::Unsupported(info)),
-        Prepared::Large(file) => return Ok(LoadedFile::LargeReadOnly(file)),
-        Prepared::Cancelled => return Ok(LoadedFile::Cancelled),
-    };
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let (mut file, byte_len, prefix) =
+        match prepare_file_inner(path, progress, LARGE_FILE_READ_ONLY_BYTES)? {
+            Prepared::Text {
+                file,
+                byte_len,
+                prefix,
+            } => (file, byte_len, prefix),
+            Prepared::Extracted(doc) => return Ok(LoadedFile::ExtractedText(doc)),
+            Prepared::Unsupported(info) => return Ok(LoadedFile::Unsupported(info)),
+            Prepared::Large(file) => return Ok(LoadedFile::LargeReadOnly(file)),
+            Prepared::Cancelled => return Ok(LoadedFile::Cancelled),
+        };
     let mut raw = Vec::with_capacity(byte_len);
+    raw.extend_from_slice(&prefix);
     const CHUNK: usize = 256 * 1024;
     loop {
+        let take_len = if raw.len() < CHUNK {
+            CHUNK - raw.len()
+        } else {
+            CHUNK
+        };
         let count = Read::by_ref(&mut file)
-            .take(CHUNK as u64)
+            .take(take_len as u64)
             .read_to_end(&mut raw)
             .with_context(|| format!("read {}", path.display()))?;
         if report_cancelled(progress, raw.len()) {
             return Ok(LoadedFile::Cancelled);
         }
-        if count < CHUNK {
+        if count < take_len {
             break;
         }
     }
@@ -1054,12 +1286,10 @@ pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> 
             encoding = detect_narrow(&raw[start..end], end == raw.len());
         }
     }
-    let (decoded, lossy) = decode_block(&mut stream_decoder(encoding), &raw[skip..], true);
+    let (mut decoded, lossy) = decode_block(&mut stream_decoder(encoding), &raw[skip..], true);
     let line_ending = detect_line_ending(&decoded);
-    let normalized = match normalize_stream_chunk(&decoded, &mut false, true).0 {
-        Cow::Borrowed(_) => decoded,
-        Cow::Owned(text) => text,
-    };
+    normalize_crlf_in_place(&mut decoded, &mut false, true);
+    let normalized = decoded;
     if let Some(p) = progress {
         if p.is_cancelled() {
             return Ok(LoadedFile::Cancelled);
@@ -1203,14 +1433,55 @@ pub(crate) fn detect_bomless_utf16(raw: &[u8], partial: bool) -> Option<Encoding
 /// cannot be represented in the selected legacy encoding (GBK / GB18030).
 pub const ENCODING_UNREPRESENTABLE_TAG: &str = "nib-encoding-unrepresentable";
 
+/// Streaming check whether all borrowed text chunks (e.g. `Rope::chunks()`)
+/// can be encoded in `encoding` without losing or altering any character.
+/// Uses a 4 KiB stack buffer with zero heap allocation and exits on first error.
+pub fn text_chunks_are_representable_in<'a>(
+    chunks: impl IntoIterator<Item = &'a str>,
+    encoding: Encoding,
+) -> bool {
+    let enc = match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Utf16Le | Encoding::Utf16Be => {
+            return true;
+        }
+        Encoding::Gb18030 => GB18030,
+        Encoding::Gbk => encoding_rs::GBK,
+    };
+    let mut encoder = enc.new_encoder();
+    let mut dst = [0u8; 4096];
+    let mut iter = chunks.into_iter();
+    let Some(mut cur) = iter.next() else {
+        return true;
+    };
+    loop {
+        let next = iter.next();
+        let last = next.is_none();
+        let mut src = cur;
+        loop {
+            let (result, read, written) =
+                encoder.encode_from_utf8_without_replacement(src, &mut dst, last);
+            src = &src[read..];
+            match result {
+                encoding_rs::EncoderResult::InputEmpty => break,
+                encoding_rs::EncoderResult::OutputFull => {
+                    if read == 0 && written == 0 {
+                        return false;
+                    }
+                }
+                encoding_rs::EncoderResult::Unmappable(_) => return false,
+            }
+        }
+        match next {
+            Some(n) => cur = n,
+            None => return true,
+        }
+    }
+}
+
 /// Whether `text` can be encoded in `encoding` without losing or altering any
 /// character (used to protect files from silent data loss on encoding switch).
 pub fn text_is_representable_in(text: &str, encoding: Encoding) -> bool {
-    match encoding {
-        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Utf16Le | Encoding::Utf16Be => true,
-        Encoding::Gb18030 => !GB18030.encode(text).2,
-        Encoding::Gbk => !encoding_rs::GBK.encode(text).2,
-    }
+    text_chunks_are_representable_in([text], encoding)
 }
 
 pub fn encode_bytes(text: &str, encoding: Encoding, line_ending: LineEnding) -> Vec<u8> {
@@ -1236,7 +1507,7 @@ fn write_encoded_chunks<'a>(
     // Coalesce small Rope leaves but also cap a single arbitrarily large &str.
     // Keep a trailing CR until the next block: only CRLF, not lone CR, is rewritten.
     const BLOCK: usize = 64 * 1024;
-    let mut buf = String::new();
+    let mut buf = String::with_capacity(BLOCK);
     for mut chunk in chunks {
         while !chunk.is_empty() {
             let n = chunk.floor_char_boundary(BLOCK - buf.len());
@@ -1252,18 +1523,17 @@ fn write_encoded_chunks<'a>(
     write_encoded_block(out, &buf, encoding, line_ending)
 }
 
-fn write_legacy_encoding_strict(
+fn encode_legacy_segment(
+    encoder: &mut encoding_rs::Encoder,
     out: &mut impl Write,
-    text: &str,
-    enc: &'static encoding_rs::Encoding,
+    mut src: &str,
+    dst: &mut [u8; 4096],
+    last: bool,
     label: Encoding,
 ) -> io::Result<()> {
-    let mut encoder = enc.new_encoder();
-    let mut src = text;
-    let mut dst = [0u8; 4096];
     loop {
         let (result, read, written) =
-            encoder.encode_from_utf8_without_replacement(src, &mut dst[..], true);
+            encoder.encode_from_utf8_without_replacement(src, &mut dst[..], last);
         src = &src[read..];
         if written > 0 {
             out.write_all(&dst[..written])?;
@@ -1287,32 +1557,87 @@ fn write_legacy_encoding_strict(
     }
 }
 
+fn for_each_normalized_segment(
+    text: &str,
+    line_ending: LineEnding,
+    mut emit: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut search = 0usize;
+    match line_ending {
+        LineEnding::Lf => {
+            while let Some(rel) = memchr(b'\r', &bytes[search..]) {
+                let cr = search + rel;
+                if bytes.get(cr + 1) == Some(&b'\n') {
+                    if cr > start {
+                        emit(&text[start..cr])?;
+                    }
+                    emit("\n")?;
+                    start = cr + 2;
+                    search = start;
+                } else {
+                    search = cr + 1;
+                }
+            }
+        }
+        LineEnding::CrLf => {
+            while let Some(rel) = memchr(b'\n', &bytes[search..]) {
+                let lf = search + rel;
+                if lf > 0 && bytes[lf - 1] == b'\r' {
+                    search = lf + 1;
+                } else {
+                    if lf > start {
+                        emit(&text[start..lf])?;
+                    }
+                    emit("\r\n")?;
+                    start = lf + 1;
+                    search = start;
+                }
+            }
+        }
+    }
+    if start < bytes.len() {
+        emit(&text[start..])?;
+    }
+    Ok(())
+}
+
 fn write_encoded_block(
     out: &mut impl Write,
     text: &str,
     encoding: Encoding,
     line_ending: LineEnding,
 ) -> io::Result<()> {
-    let mut text = Cow::Borrowed(text);
-    if memchr(b'\r', text.as_bytes()).is_some() {
-        text = Cow::Owned(text.replace("\r\n", "\n"));
-    }
-    if line_ending == LineEnding::CrLf && memchr(b'\n', text.as_bytes()).is_some() {
-        text = Cow::Owned(text.replace('\n', "\r\n"));
-    }
     match encoding {
-        Encoding::Utf8 | Encoding::Utf8Bom => out.write_all(text.as_bytes()),
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            for_each_normalized_segment(text, line_ending, |seg| out.write_all(seg.as_bytes()))
+        }
         Encoding::Utf16Le | Encoding::Utf16Be => {
-            let mut bytes = Vec::with_capacity(text.len() * 2);
-            for unit in text.encode_utf16() {
-                let pair = if encoding == Encoding::Utf16Le {
-                    unit.to_le_bytes()
-                } else {
-                    unit.to_be_bytes()
-                };
-                bytes.extend_from_slice(&pair);
+            let mut buf = [0u8; 4096];
+            let mut pos = 0usize;
+            let be = encoding == Encoding::Utf16Be;
+            for_each_normalized_segment(text, line_ending, |seg| {
+                for unit in seg.encode_utf16() {
+                    let pair = if be {
+                        unit.to_be_bytes()
+                    } else {
+                        unit.to_le_bytes()
+                    };
+                    buf[pos] = pair[0];
+                    buf[pos + 1] = pair[1];
+                    pos += 2;
+                    if pos == buf.len() {
+                        out.write_all(&buf)?;
+                        pos = 0;
+                    }
+                }
+                Ok(())
+            })?;
+            if pos > 0 {
+                out.write_all(&buf[..pos])?;
             }
-            out.write_all(&bytes)
+            Ok(())
         }
         Encoding::Gb18030 | Encoding::Gbk => {
             let enc = if encoding == Encoding::Gbk {
@@ -1320,7 +1645,12 @@ fn write_encoded_block(
             } else {
                 GB18030
             };
-            write_legacy_encoding_strict(out, &text, enc, encoding)
+            let mut encoder = enc.new_encoder();
+            let mut dst = [0u8; 4096];
+            for_each_normalized_segment(text, line_ending, |seg| {
+                encode_legacy_segment(&mut encoder, out, seg, &mut dst, false, encoding)
+            })?;
+            encode_legacy_segment(&mut encoder, out, "", &mut dst, true, encoding)
         }
     }
 }
@@ -1366,7 +1696,7 @@ fn write_atomic(
     path: &Path,
     tag: &str,
     expected: Option<(u64, std::time::SystemTime)>,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
+    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> Result<()> {
     let target = match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path)
@@ -1408,10 +1738,13 @@ fn write_atomic(
     }
 
     let tmp = tmp_path.context("exhausted unique temporary filenames")?;
-    let mut file = tmp_file.context("missing temporary file handle")?;
+    let file = tmp_file.context("missing temporary file handle")?;
 
     let write_res = (|| -> Result<()> {
-        write(&mut file)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        write(&mut writer)?;
+        writer.flush()?;
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
         if let Some(stamp) = expected {
@@ -1444,43 +1777,59 @@ fn detect_line_ending(text: &str) -> LineEnding {
     }
 }
 
+fn ext_in(ext: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| ext.eq_ignore_ascii_case(c))
+}
+
 pub fn is_markdown_path(path: Option<&Path>) -> bool {
     let Some(path) = path else {
         return true;
     };
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("md" | "markdown" | "mdown" | "mkd" | "mdx")
-    )
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext_in(ext, &["md", "markdown", "mdown", "mkd", "mdx"]))
 }
 
 pub fn detect_language(path: &Path) -> &'static str {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    match ext.as_deref() {
-        Some("md" | "markdown" | "mdown" | "mkd" | "mdx") => "markdown",
-        Some("rs") => "rust",
-        Some("js" | "mjs" | "cjs") => "javascript",
-        Some("ts" | "mts" | "cts") => "typescript",
-        Some("tsx" | "jsx") => "tsx",
-        Some("py") => "python",
-        Some("json" | "jsonc") => "json",
-        Some("toml") => "toml",
-        Some("yaml" | "yml") => "yaml",
-        Some("c" | "h") => "c",
-        Some("cpp" | "cc" | "cxx" | "hpp" | "hxx") => "cpp",
-        Some("sh" | "bash" | "zsh") => "bash",
-        Some("html" | "htm") => "html",
-        Some("css" | "scss") => "css",
-        Some("sql") => "sql",
-        Some("go") => "go",
-        Some("diff" | "patch") => "diff",
-        _ => "plain",
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "plain";
+    };
+    if ext_in(ext, &["md", "markdown", "mdown", "mkd", "mdx"]) {
+        "markdown"
+    } else if ext.eq_ignore_ascii_case("rs") {
+        "rust"
+    } else if ext_in(ext, &["js", "mjs", "cjs"]) {
+        "javascript"
+    } else if ext_in(ext, &["ts", "mts", "cts"]) {
+        "typescript"
+    } else if ext_in(ext, &["tsx", "jsx"]) {
+        "tsx"
+    } else if ext.eq_ignore_ascii_case("py") {
+        "python"
+    } else if ext_in(ext, &["json", "jsonc"]) {
+        "json"
+    } else if ext.eq_ignore_ascii_case("toml") {
+        "toml"
+    } else if ext_in(ext, &["yaml", "yml"]) {
+        "yaml"
+    } else if ext_in(ext, &["c", "h"]) {
+        "c"
+    } else if ext_in(ext, &["cpp", "cc", "cxx", "hpp", "hxx"]) {
+        "cpp"
+    } else if ext_in(ext, &["sh", "bash", "zsh"]) {
+        "bash"
+    } else if ext_in(ext, &["html", "htm"]) {
+        "html"
+    } else if ext_in(ext, &["css", "scss"]) {
+        "css"
+    } else if ext.eq_ignore_ascii_case("sql") {
+        "sql"
+    } else if ext.eq_ignore_ascii_case("go") {
+        "go"
+    } else if ext_in(ext, &["diff", "patch"]) {
+        "diff"
+    } else {
+        "plain"
     }
 }
 
@@ -1590,7 +1939,7 @@ mod tests {
         let mut prefix = vec![b'a'; SNIFF_BYTES_LEN];
         prefix.push(0);
         fs::write(&path, &prefix).unwrap();
-        assert!(inspect_file(&path).unwrap().is_none());
+        assert!(crate::format::inspect_file(&path).unwrap().is_none());
         assert!(sniff_bytes(&path, &prefix, prefix.len() as u64).is_none());
         for enc in [
             Encoding::Utf8,
@@ -2329,5 +2678,36 @@ mod tests {
         // Leading 0xFF becomes U+FFFD (3 UTF-8 bytes), followed by 8191 'x', plus " ..."
         assert_eq!(text.chars().count(), 1 + 8191 + 4);
         assert!(mmap_long.max_line_bytes() >= 8193);
+    }
+
+    #[test]
+    fn large_mmap_gbk_long_cjk_line_and_chunk_encoding_check() {
+        let dir = TempDir::new("gbk_long_cjk");
+        let pad_len = 2 * 1024 * 1024 + 1024;
+        let path = dir.path().join("gbk_cjk.txt");
+        {
+            let mut f = File::create(&path).unwrap();
+            let cjk = "汉".repeat(5000); // 10,000 GB18030 bytes (> MAX_LINE_BYTES = 8192)
+            let bytes = encode_bytes(&cjk, Encoding::Gb18030, LineEnding::Lf);
+            assert_eq!(bytes.len(), 10_000);
+            f.write_all(&bytes).unwrap();
+            f.seek(SeekFrom::Start(pad_len as u64)).unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        let mmap = LargeMmapFile::open(&path).unwrap();
+        assert_eq!(mmap.encoding(), Encoding::Gb18030);
+        let text = mmap.line_text(0);
+        assert!(text.ends_with(" ..."));
+        // 8192 GBK bytes = 4096 complete CJK chars (previously silently truncated around ~2730)
+        assert_eq!(text.chars().filter(|&c| c == '汉').count(), 4096);
+
+        assert!(text_chunks_are_representable_in(
+            ["你好", "世界", "，测试！"],
+            Encoding::Gbk
+        ));
+        assert!(!text_chunks_are_representable_in(
+            ["你好", "😀", "世界"],
+            Encoding::Gbk
+        ));
     }
 }

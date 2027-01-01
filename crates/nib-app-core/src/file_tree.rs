@@ -1,10 +1,11 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::document::{decode_bytes, is_markdown_path};
-use crate::format::{is_likely_unsupported_path, sniff_bytes};
+use crate::format::{SNIFF_BYTES_LEN, is_likely_unsupported_path, sniff_bytes};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileEntry {
@@ -35,6 +36,15 @@ const SKIP_DIRS: &[&str] = &[
     "__pycache__",
 ];
 
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn is_skipped_dir_name(name: &std::ffi::OsStr) -> bool {
+    let Some(s) = name.to_str() else {
+        return false;
+    };
+    SKIP_DIRS.iter().any(|skip| skip.eq_ignore_ascii_case(s))
+}
+
 pub fn list_directory(dir: &Path) -> Vec<FileEntry> {
     list_directory_cancellable(dir, &AtomicBool::new(false))
 }
@@ -49,15 +59,19 @@ fn list_directory_cancellable(dir: &Path, cancel: &AtomicBool) -> Vec<FileEntry>
             return Vec::new();
         }
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
+        let raw_name = entry.file_name();
+        if raw_name == ".git" {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_dir() && is_skipped_dir_name(&raw_name) {
+            continue;
+        }
         // Follow symlinks and Windows NTFS directory junctions (reparse points).
-        let meta = if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
+        let is_reparse = ft.is_symlink() || (!ft.is_dir() && !ft.is_file());
+        let meta = if is_reparse {
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
@@ -69,7 +83,8 @@ fn list_directory_cancellable(dir: &Path, cancel: &AtomicBool) -> Vec<FileEntry>
             meta
         };
         let is_dir = meta.is_dir();
-        if is_dir && SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+        let name = raw_name.to_string_lossy().into_owned();
+        if is_dir && is_reparse && SKIP_DIRS.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
             continue;
         }
         out.push(FileEntry {
@@ -89,6 +104,69 @@ pub fn search_folder(root: &Path, query: &str, max_hits: usize) -> Vec<SearchHit
     search_folder_cancellable(root, query, max_hits, &AtomicBool::new(false))
 }
 
+enum SearchMatcher<'a> {
+    AsciiCaseInsensitive {
+        needle: &'a [u8],
+        first_lower: u8,
+        first_upper: u8,
+    },
+    ExactUtf8 {
+        finder: Box<memchr::memmem::Finder<'a>>,
+    },
+    UnicodeCaseInsensitive {
+        needle: &'a str,
+    },
+}
+
+impl<'a> SearchMatcher<'a> {
+    fn new(needle: &'a str) -> Self {
+        if needle.is_ascii() {
+            let bytes = needle.as_bytes();
+            let first_lower = bytes[0];
+            Self::AsciiCaseInsensitive {
+                needle: bytes,
+                first_lower,
+                first_upper: first_lower.to_ascii_uppercase(),
+            }
+        } else if !needle
+            .chars()
+            .any(|c| c.to_uppercase().ne(c.to_lowercase()))
+        {
+            Self::ExactUtf8 {
+                finder: Box::new(memchr::memmem::Finder::new(needle.as_bytes())),
+            }
+        } else {
+            Self::UnicodeCaseInsensitive { needle }
+        }
+    }
+
+    fn find_next(&self, haystack: &[u8], from: usize) -> Option<usize> {
+        match self {
+            Self::AsciiCaseInsensitive {
+                needle,
+                first_lower,
+                first_upper,
+            } => {
+                let mut pos = from;
+                while let Some(rel) = memchr::memchr2(*first_lower, *first_upper, &haystack[pos..])
+                {
+                    let idx = pos + rel;
+                    if haystack
+                        .get(idx..idx + needle.len())
+                        .is_some_and(|w| w.eq_ignore_ascii_case(needle))
+                    {
+                        return Some(idx);
+                    }
+                    pos = idx + 1;
+                }
+                None
+            }
+            Self::ExactUtf8 { finder } => finder.find(&haystack[from..]).map(|rel| from + rel),
+            Self::UnicodeCaseInsensitive { .. } => None,
+        }
+    }
+}
+
 pub fn search_folder_cancellable(
     root: &Path,
     query: &str,
@@ -99,18 +177,31 @@ pub fn search_folder_cancellable(
     if needle.is_empty() || max_hits == 0 || cancel.load(Ordering::Relaxed) {
         return Vec::new();
     }
+    let matcher = SearchMatcher::new(&needle);
     let mut visited = HashSet::new();
-    if let Ok(canon) = fs::canonicalize(root) {
-        visited.insert(canon);
+    let canon_root = fs::canonicalize(root).ok();
+    if let Some(ref canon) = canon_root {
+        visited.insert(canon.clone());
     }
     let mut hits = Vec::new();
-    search_recursive(root, &needle, max_hits, 0, &mut visited, &mut hits, cancel);
+    search_recursive(
+        root,
+        canon_root.as_deref(),
+        &matcher,
+        max_hits,
+        0,
+        &mut visited,
+        &mut hits,
+        cancel,
+    );
     hits
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_recursive(
     dir: &Path,
-    needle: &str,
+    canon_dir: Option<&Path>,
+    matcher: &SearchMatcher<'_>,
     max_hits: usize,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
@@ -120,55 +211,207 @@ fn search_recursive(
     if depth > 6 || hits.len() >= max_hits || cancel.load(Ordering::Relaxed) {
         return;
     }
-    let needle_is_ascii = needle.is_ascii();
-    let needle_bytes = needle.as_bytes();
-    for entry in list_directory_cancellable(dir, cancel) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut prefix = [0u8; SNIFF_BYTES_LEN];
+    for entry in entries.flatten() {
         if hits.len() >= max_hits || cancel.load(Ordering::Relaxed) {
             break;
         }
-        if entry.is_dir {
-            let Ok(canon) = fs::canonicalize(&entry.path) else {
+        let raw_name = entry.file_name();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // Skip excluded directories before calling metadata() or canonicalize().
+        if ft.is_dir() && is_skipped_dir_name(&raw_name) {
+            continue;
+        }
+        let path = entry.path();
+        let is_reparse = ft.is_symlink() || (!ft.is_dir() && !ft.is_file());
+        if is_reparse {
+            let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
-            if !visited.insert(canon) {
+            if meta.is_dir() {
+                if is_skipped_dir_name(&raw_name) {
+                    continue;
+                }
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !visited.insert(canon.clone()) {
+                    continue;
+                }
+                search_recursive(
+                    &path,
+                    Some(&canon),
+                    matcher,
+                    max_hits,
+                    depth + 1,
+                    visited,
+                    hits,
+                    cancel,
+                );
+                continue;
+            }
+            if is_likely_unsupported_path(&path) || meta.len() > MAX_SEARCH_FILE_BYTES {
+                continue;
+            }
+            search_file(
+                &path,
+                &raw_name,
+                meta.len(),
+                &mut prefix,
+                matcher,
+                max_hits,
+                hits,
+                cancel,
+            );
+        } else if ft.is_dir() {
+            let child_canon = canon_dir.map(|cd| cd.join(&raw_name));
+            if let Some(ref canon) = child_canon
+                && !visited.insert(canon.clone())
+            {
                 continue;
             }
             search_recursive(
-                &entry.path,
-                needle,
+                &path,
+                child_canon.as_deref(),
+                matcher,
                 max_hits,
                 depth + 1,
                 visited,
                 hits,
                 cancel,
             );
-        } else if !entry.is_unsupported && entry.size <= 2 * 1024 * 1024 {
-            let Ok(raw) = fs::read(&entry.path) else {
+        } else if ft.is_file() && !is_likely_unsupported_path(&path) {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if sniff_bytes(&entry.path, &raw, raw.len() as u64).is_some() {
+            let len = meta.len();
+            if len > MAX_SEARCH_FILE_BYTES {
                 continue;
             }
-            let (text, _) = decode_bytes(&raw);
+            search_file(
+                &path,
+                &raw_name,
+                len,
+                &mut prefix,
+                matcher,
+                max_hits,
+                hits,
+                cancel,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_file(
+    path: &Path,
+    raw_name: &std::ffi::OsStr,
+    file_len: u64,
+    prefix: &mut [u8; SNIFF_BYTES_LEN],
+    matcher: &SearchMatcher<'_>,
+    max_hits: usize,
+    hits: &mut Vec<SearchHit>,
+    cancel: &AtomicBool,
+) {
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let mut pre_len = 0usize;
+    while pre_len < prefix.len() {
+        match file.read(&mut prefix[pre_len..]) {
+            Ok(0) => break,
+            Ok(n) => pre_len += n,
+            Err(_) => return,
+        }
+    }
+    let sniff_len = file_len.max(pre_len as u64);
+    if sniff_bytes(path, &prefix[..pre_len], sniff_len).is_some() {
+        return;
+    }
+    let mut raw = Vec::with_capacity((file_len as usize).max(pre_len));
+    raw.extend_from_slice(&prefix[..pre_len]);
+    if pre_len == prefix.len() {
+        let remaining_cap = MAX_SEARCH_FILE_BYTES.saturating_sub(pre_len as u64);
+        if file.take(remaining_cap).read_to_end(&mut raw).is_err() {
+            return;
+        }
+    }
+    let decoded_owned;
+    let text = if memchr::memchr(0, &raw).is_none()
+        && let Ok(s) = std::str::from_utf8(&raw)
+    {
+        s.strip_prefix('\u{feff}').unwrap_or(s)
+    } else {
+        decoded_owned = decode_bytes(&raw).0;
+        decoded_owned.as_str()
+    };
+
+    let mut file_name_cache: Option<String> = None;
+    match matcher {
+        SearchMatcher::AsciiCaseInsensitive { .. } | SearchMatcher::ExactUtf8 { .. } => {
+            let bytes = text.as_bytes();
+            let mut cur_line_no = 1usize;
+            let mut cur_line_start = 0usize;
+            let mut search_from = 0usize;
+            let mut checks = 0usize;
+            while search_from < bytes.len() {
+                checks += 1;
+                if checks.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let Some(pos) = matcher.find_next(bytes, search_from) else {
+                    break;
+                };
+                let line_start = memchr::memrchr(b'\n', &bytes[cur_line_start..pos])
+                    .map_or(cur_line_start, |rel| cur_line_start + rel + 1);
+                cur_line_no +=
+                    memchr::memchr_iter(b'\n', &bytes[cur_line_start..line_start]).count();
+                cur_line_start = line_start;
+                let raw_line_end =
+                    memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |rel| pos + rel);
+                let line_end = if raw_line_end > line_start && bytes[raw_line_end - 1] == b'\r' {
+                    raw_line_end - 1
+                } else {
+                    raw_line_end
+                };
+                let preview: String = text[line_start..line_end]
+                    .trim()
+                    .chars()
+                    .take(120)
+                    .collect();
+                let file_name = file_name_cache
+                    .get_or_insert_with(|| raw_name.to_string_lossy().into_owned())
+                    .clone();
+                hits.push(SearchHit {
+                    path: path.to_path_buf(),
+                    file_name,
+                    line: cur_line_no,
+                    preview,
+                });
+                if hits.len() >= max_hits {
+                    break;
+                }
+                search_from = raw_line_end.saturating_add(1);
+            }
+        }
+        SearchMatcher::UnicodeCaseInsensitive { needle } => {
             for (idx, line) in text.lines().enumerate() {
                 if idx.is_multiple_of(256) && cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let matched = if needle_is_ascii && line.is_ascii() {
-                    line.len() >= needle_bytes.len()
-                        && line
-                            .as_bytes()
-                            .windows(needle_bytes.len())
-                            .any(|w| w.eq_ignore_ascii_case(needle_bytes))
-                } else {
-                    line.to_lowercase().contains(needle)
-                };
-                if matched {
-                    let trimmed = line.trim();
-                    let preview: String = trimmed.chars().take(120).collect();
+                if line.to_lowercase().contains(needle) {
+                    let preview: String = line.trim().chars().take(120).collect();
+                    let file_name = file_name_cache
+                        .get_or_insert_with(|| raw_name.to_string_lossy().into_owned())
+                        .clone();
                     hits.push(SearchHit {
-                        path: entry.path.clone(),
-                        file_name: entry.name.clone(),
+                        path: path.to_path_buf(),
+                        file_name,
                         line: idx + 1,
                         preview,
                     });

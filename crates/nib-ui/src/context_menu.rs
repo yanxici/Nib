@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph},
+    motion,
     primitives::surface_card,
     theme::{
         ICON_MD, ICON_SM, LINE_XS, Palette, RADIUS_MD, RADIUS_XL, TEXT_2XS, TEXT_SM, TEXT_XS,
@@ -420,6 +421,7 @@ pub fn render_context_menu(
     let offset_y = px((1.0 - opacity) * 4.0);
 
     let mut card = surface_card(p, RADIUS_MD + 2.)
+        .bg(p.raised)
         .id("nib-context-menu")
         .relative()
         .top(offset_y)
@@ -593,15 +595,20 @@ pub fn render_file_dialog(
     _window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Stateful<Div> {
-    let opacity = progress;
-    let lift = px((1.0 - progress) * 8.0);
+    let clamped = progress.clamp(0.0, 1.0);
+    let backdrop_opacity = (clamped * 1.35).clamp(0.0, 1.0);
+    let card_opacity = motion::enter_ease().sample(clamped);
+    let lift = px((1.0 - card_opacity) * 6.0);
+    let mono_font = Palette::mono_font(cx);
 
     let card: Div = match dialog {
         FileDialogState::CreateFile { input, error, .. } => {
             let mut card = surface_card(p, RADIUS_XL)
+                .bg(p.raised)
                 .flex()
                 .flex_col()
                 .w(px(420.))
+                .max_w(relative(0.92))
                 .p(px(18.))
                 .gap(px(12.))
                 .shadow(p.shadow_elevated())
@@ -636,9 +643,11 @@ pub fn render_file_dialog(
         }
         FileDialogState::CreateFolder { input, error, .. } => {
             let mut card = surface_card(p, RADIUS_XL)
+                .bg(p.raised)
                 .flex()
                 .flex_col()
                 .w(px(420.))
+                .max_w(relative(0.92))
                 .p(px(18.))
                 .gap(px(12.))
                 .shadow(p.shadow_elevated())
@@ -673,9 +682,11 @@ pub fn render_file_dialog(
         }
         FileDialogState::Rename { input, error, .. } => {
             let mut card = surface_card(p, RADIUS_XL)
+                .bg(p.raised)
                 .flex()
                 .flex_col()
                 .w(px(420.))
+                .max_w(relative(0.92))
                 .p(px(18.))
                 .gap(px(12.))
                 .shadow(p.shadow_elevated())
@@ -722,9 +733,11 @@ pub fn render_file_dialog(
             let desc = fill(t(lang, desc_key), &[("name", name)]);
             let path = path.clone();
             let mut card = surface_card(p, RADIUS_XL)
+                .bg(p.raised)
                 .flex()
                 .flex_col()
                 .w(px(420.))
+                .max_w(relative(0.92))
                 .p(px(18.))
                 .gap(px(12.))
                 .shadow(p.shadow_elevated())
@@ -746,7 +759,7 @@ pub fn render_file_dialog(
                 )
                 .child(
                     div()
-                        .font_family(nib_ui_kit::theme::FONT_MONO)
+                        .font_family(mono_font)
                         .text_size(px(TEXT_XS))
                         .line_height(px(LINE_XS))
                         .text_color(p.text)
@@ -803,8 +816,7 @@ pub fn render_file_dialog(
         .flex()
         .items_center()
         .justify_center()
-        .bg(p.overlay)
-        .opacity(opacity);
+        .bg(alpha(p.overlay, p.overlay.a * backdrop_opacity));
     if interactive {
         backdrop = backdrop
             .occlude()
@@ -816,5 +828,5 @@ pub fn render_file_dialog(
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation());
     }
-    backdrop.child(card.relative().top(lift))
+    backdrop.child(card.relative().top(lift).opacity(card_opacity))
 }

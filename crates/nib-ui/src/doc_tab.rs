@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nib_app_core::{
     ContainerHint, DISABLE_SYNTAX_HIGHLIGHT_BYTES, Encoding, ExtractedDocument, HexInspector,
@@ -49,6 +51,71 @@ pub enum TabSpecialState {
     },
 }
 
+static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
+
+const IMAGE_CACHE_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct ImageResolveCache {
+    entries: HashMap<(PathBuf, String), (Option<PathBuf>, u64)>,
+    tick: u64,
+}
+
+impl ImageResolveCache {
+    fn evict_oldest_half(&mut self) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut ticks: Vec<u64> = self.entries.values().map(|&(_, tick)| tick).collect();
+        let mid = ticks.len() / 2;
+        let (_, &mut cutoff, _) = ticks.select_nth_unstable(mid);
+        self.entries.retain(|_, &mut (_, tick)| tick > cutoff);
+        if self.entries.len() >= IMAGE_CACHE_LIMIT {
+            self.entries.clear();
+        }
+    }
+
+    fn get(&mut self, key: &(PathBuf, String)) -> Option<Option<PathBuf>> {
+        self.tick = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        entry.1 = self.tick;
+        Some(entry.0.clone())
+    }
+
+    fn insert(&mut self, key: (PathBuf, String), value: Option<PathBuf>) {
+        if self.entries.len() >= IMAGE_CACHE_LIMIT && !self.entries.contains_key(&key) {
+            self.evict_oldest_half();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (value, self.tick));
+    }
+}
+
+fn image_resolve_cache() -> &'static Mutex<ImageResolveCache> {
+    static CACHE: OnceLock<Mutex<ImageResolveCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ImageResolveCache::default()))
+}
+
+pub fn normalize_path_key(path: &Path) -> String {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = target.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(windows)]
+    {
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
 pub type FileStamp = (u64, std::time::SystemTime);
 
 pub fn file_stamp(path: &Path) -> Option<FileStamp> {
@@ -59,6 +126,7 @@ pub fn file_stamp(path: &Path) -> Option<FileStamp> {
 pub struct DocTab {
     pub id: u64,
     pub path: Option<PathBuf>,
+    pub normalized_path_key: Option<String>,
     pub title: String,
     pub dirty: bool,
     pub decode_lossy: bool,
@@ -83,6 +151,9 @@ pub struct DocTab {
     pub editor_state: Entity<EditorState>,
     pub preview_state: Entity<TextViewState>,
     pub blocks: Vec<MdBlock>,
+    pub block_raw_cache: Vec<SharedString>,
+    pub block_ids: Vec<u64>,
+    next_block_id: u64,
     pub outline: Vec<HeadingItem>,
     pub stats: DocStats,
     pub active_block: Option<usize>,
@@ -127,10 +198,12 @@ impl DocTab {
                 .selectable(true)
                 .hit_testable(true)
         });
+        let normalized_path_key = path.as_deref().map(normalize_path_key);
         Self {
             id,
             disk_stamp: path.as_deref().and_then(file_stamp),
             path,
+            normalized_path_key,
             title,
             dirty: false,
             decode_lossy: false,
@@ -151,6 +224,9 @@ impl DocTab {
             editor_state,
             preview_state,
             blocks: Vec::new(),
+            block_raw_cache: Vec::new(),
+            block_ids: Vec::new(),
+            next_block_id: 0,
             outline: Vec::new(),
             stats: DocStats::default(),
             active_block: None,
@@ -307,6 +383,21 @@ impl DocTab {
         self.rope_only
     }
 
+    fn alloc_block_id(&mut self) -> u64 {
+        let id = NEXT_BLOCK_ID.fetch_add(1, Ordering::Relaxed);
+        self.next_block_id = id;
+        id
+    }
+
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.normalized_path_key = path.as_deref().map(normalize_path_key);
+        self.path = path;
+    }
+
+    pub fn refresh_normalized_path_key(&mut self) {
+        self.normalized_path_key = self.path.as_deref().map(normalize_path_key);
+    }
+
     fn invalidate_content(&mut self) {
         self.pending_sync = None;
         self.revision = self.revision.wrapping_add(1);
@@ -351,7 +442,19 @@ impl DocTab {
         if !self.rope_only {
             self.content.push_str(chunk);
         }
-        self.invalidate_content();
+        // Stream appends arrive in bursts while in Source mode: advance the
+        // revision and cancel active find jobs only when present, without
+        // tearing down unrelated sync/block state on every chunk.
+        self.revision = self.revision.wrapping_add(1);
+        if self.find_index.is_active() {
+            self.find_index = Default::default();
+        }
+        if !self.find_matches.is_empty() {
+            self.find_matches.clear();
+        }
+        if self.find_current != 0 {
+            self.find_current = 0;
+        }
     }
 
     pub fn set_rope_content(&mut self, text: Rope, window: &mut Window, cx: &mut App) {
@@ -465,6 +568,9 @@ impl DocTab {
             };
             self.outline.clear();
             self.blocks.clear();
+            self.block_raw_cache.clear();
+            self.block_ids.clear();
+            self.blocks_synced_revision = u64::MAX;
             self.derived_revision = self.revision;
             return;
         }
@@ -480,12 +586,67 @@ impl DocTab {
         }
         match self.view_mode {
             ViewMode::Live if self.blocks_synced_revision != self.revision => {
-                let anchor = self.live_scroll.logical_scroll_top();
-                self.blocks = split_blocks(&self.content);
-                // Include the add-block row. Replace the height estimate as each row is laid out.
-                self.live_scroll
-                    .reset_with_uniform_height(self.blocks.len() + 1, px(48.));
-                self.live_scroll.scroll_to(anchor);
+                let new_blocks = split_blocks(&self.content);
+                let old_len = self.blocks.len();
+                let new_len = new_blocks.len();
+                let can_splice = self.blocks_synced_revision != u64::MAX
+                    && self.live_scroll.item_count() == old_len + 1
+                    && self.block_ids.len() == old_len
+                    && self.block_raw_cache.len() == old_len
+                    && old_len > 0
+                    && new_len > 0;
+                let (prefix, suffix) = if can_splice {
+                    let common_min = old_len.min(new_len);
+                    let mut prefix = 0;
+                    while prefix < common_min && self.blocks[prefix].raw == new_blocks[prefix].raw {
+                        prefix += 1;
+                    }
+                    let mut suffix = 0;
+                    while suffix < (common_min - prefix)
+                        && self.blocks[old_len - 1 - suffix].raw
+                            == new_blocks[new_len - 1 - suffix].raw
+                    {
+                        suffix += 1;
+                    }
+                    (prefix, suffix)
+                } else {
+                    (0, 0)
+                };
+                let reuse = can_splice && (prefix > 0 || suffix > 0);
+                let mut new_ids = Vec::with_capacity(new_len);
+                let mut new_raw_cache = Vec::with_capacity(new_len);
+                if reuse {
+                    new_ids.extend_from_slice(&self.block_ids[..prefix]);
+                    new_raw_cache.extend(self.block_raw_cache[..prefix].iter().cloned());
+                    for block in &new_blocks[prefix..new_len - suffix] {
+                        new_ids.push(self.alloc_block_id());
+                        new_raw_cache.push(SharedString::from(block.raw.clone()));
+                    }
+                    if suffix > 0 {
+                        new_ids.extend_from_slice(&self.block_ids[old_len - suffix..]);
+                        new_raw_cache
+                            .extend(self.block_raw_cache[old_len - suffix..].iter().cloned());
+                    }
+                    let old_start = prefix;
+                    let old_end = old_len - suffix;
+                    let new_count = new_len - prefix - suffix;
+                    if old_start != old_end || new_count > 0 {
+                        self.live_scroll.splice(old_start..old_end, new_count);
+                    }
+                } else {
+                    let anchor = self.live_scroll.logical_scroll_top();
+                    for block in &new_blocks {
+                        new_ids.push(self.alloc_block_id());
+                        new_raw_cache.push(SharedString::from(block.raw.clone()));
+                    }
+                    // Include the add-block row. Replace the height estimate as each row is laid out.
+                    self.live_scroll
+                        .reset_with_uniform_height(new_len + 1, px(48.));
+                    self.live_scroll.scroll_to(anchor);
+                }
+                self.blocks = new_blocks;
+                self.block_ids = new_ids;
+                self.block_raw_cache = new_raw_cache;
                 self.blocks_synced_revision = self.revision;
             }
             ViewMode::Read | ViewMode::Split if self.preview_synced_revision != self.revision => {
@@ -828,9 +989,25 @@ pub fn resolve_markdown_image(base_dir: Option<PathBuf>, uri: &SharedUri) -> Ima
         return ImageSource::from(path.to_path_buf());
     }
     if let Some(dir) = base_dir {
+        let key = (dir.clone(), raw.to_owned());
+        if let Some(cached) = image_resolve_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return match cached {
+                Some(resolved) => ImageSource::from(resolved),
+                None => ImageSource::from(uri.clone()),
+            };
+        }
         let joined = dir.join(path);
-        if joined.is_file() {
-            return ImageSource::from(joined);
+        let resolved = joined.is_file().then_some(joined);
+        image_resolve_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, resolved.clone());
+        if let Some(found) = resolved {
+            return ImageSource::from(found);
         }
     }
     ImageSource::from(uri.clone())

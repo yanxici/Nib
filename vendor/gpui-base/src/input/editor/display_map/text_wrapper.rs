@@ -970,7 +970,7 @@ impl TextWrapper {
             .as_ref()
             .map(|m| m.ascii_advance())
             .unwrap_or_else(|| f64::from(f32::from(shaped("0"))).max(1.0));
-        let cjk = async_wrap::cached_cjk_advances(&font, font_size, glyph_starts, cx);
+        let cjk = async_wrap::cached_cjk_advances(&font, font_size, scale_bits, glyph_starts, cx);
 
         let mut guarded_ranges: Vec<Range<usize>> =
             Vec::with_capacity(self.inline_metrics.len() + self.font_spans.len());
@@ -1093,7 +1093,7 @@ impl TextWrapper {
                 starts.push(laid.width);
                 starts
             };
-            async_wrap::cached_cjk_advances(&font, font_size, glyph_starts, cx)
+            async_wrap::cached_cjk_advances(&font, font_size, built.scale_bits(), glyph_starts, cx)
         };
 
         let mut step_err: Option<WrapBuildError> = None;

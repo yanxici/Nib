@@ -66,14 +66,21 @@ New-Item -ItemType Directory -Force -Path $snapshotDir | Out-Null
 
 $exportedRegFiles = @()
 foreach ($key in $uninstallKeys) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     & reg.exe query $key 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    $queryExit = $LASTEXITCODE
+    if ($queryExit -eq 0) {
         $regFile = Join-Path $snapshotDir ("key-{0}.reg" -f $exportedRegFiles.Count)
         & reg.exe export $key $regFile /y 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $regFile)) {
+        $exportExit = $LASTEXITCODE
+        $ErrorActionPreference = $prevEap
+        if ($exportExit -ne 0 -or -not (Test-Path -LiteralPath $regFile)) {
             throw "failed to back up registry key $key"
         }
         $exportedRegFiles += $regFile
+    } else {
+        $ErrorActionPreference = $prevEap
     }
 }
 
@@ -171,15 +178,20 @@ try {
             -Wait -ErrorAction SilentlyContinue
     }
 
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     foreach ($key in $uninstallKeys) {
         & reg.exe delete $key /f 2>&1 | Out-Null
     }
     foreach ($regFile in $exportedRegFiles) {
         & reg.exe import $regFile 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) {
+        $importExit = $LASTEXITCODE
+        if ($importExit -ne 0) {
+            $ErrorActionPreference = $prevEap
             throw "failed to restore registry snapshot $regFile"
         }
     }
+    $ErrorActionPreference = $prevEap
 
     foreach ($scPath in $shortcutPaths) {
         if (Test-Path -LiteralPath $scPath) {

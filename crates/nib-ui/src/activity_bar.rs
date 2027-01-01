@@ -86,7 +86,7 @@ fn indicator_bar(p: Palette, top_y: f32, opacity: f32) -> Div {
         .absolute()
         .left(px(1.))
         .top(px(top_y))
-        .w(px(2.5))
+        .w(px(2.))
         .h(px(INDICATOR_H))
         .rounded_full()
         .bg(p.brand)

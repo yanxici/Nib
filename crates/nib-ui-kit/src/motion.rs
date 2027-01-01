@@ -17,6 +17,7 @@ pub const SPRING_DRAWER: Spring = Spring::new(Duration::from_millis(220))
     .with_damping(0.95)
     .with_epsilon(0.5);
 
+/// Spring curve for modals, popovers, and control overlays (`theme.motion.spring_control`).
 pub const SPRING_OVERLAY: Spring = Spring::new(Duration::from_millis(180))
     .with_damping(0.92)
     .with_epsilon(0.005);
@@ -50,6 +51,10 @@ pub fn transition_exit() -> Transition {
 }
 
 /// One-shot entrance, with the final layout reserved from the first frame.
+///
+/// `gpui::AnimationExt::with_animation` enforces `App::reduce_motion()` during
+/// layout (jumping oneshot animations to `delta = 1.0` with no scheduled frames).
+/// Prefer [`rise_in_checked`] when `cx` is available to skip the animation wrapper altogether.
 pub fn rise_in(id: impl Into<ElementId>, element: Div, delay_ms: u64) -> impl IntoElement {
     let duration = NORMAL_MS + delay_ms;
     let animation = Animation::new(Duration::from_millis(duration));
@@ -60,6 +65,41 @@ pub fn rise_in(id: impl Into<ElementId>, element: Div, delay_ms: u64) -> impl In
             .top(px(7. * (1. - t)))
             .opacity(0.25 + 0.75 * t)
     })
+}
+
+/// Like [`rise_in`], but returns the element directly without wrapping an animation node when reduced motion is active.
+pub fn rise_in_checked(
+    id: impl Into<ElementId>,
+    element: Div,
+    delay_ms: u64,
+    cx: &App,
+) -> AnyElement {
+    if cx.reduce_motion() {
+        return element.into_any_element();
+    }
+    rise_in(id, element, delay_ms).into_any_element()
+}
+
+/// Renders `icon` spinning smoothly while `active` is true and reduced motion is off; otherwise renders it statically.
+pub fn spinner_or_static(
+    id: impl Into<ElementId>,
+    icon: Icon,
+    active: bool,
+    cx: &App,
+) -> AnyElement {
+    if !active || cx.reduce_motion() {
+        return icon.into_any_element();
+    }
+    icon.with_animation(
+        id,
+        Animation::new(Duration::from_millis(800)).repeat(),
+        |el, delta| {
+            el.transform(gpui::Transformation::rotate(gpui::percentage(
+                delta.clamp(0.0, 1.0),
+            )))
+        },
+    )
+    .into_any_element()
 }
 
 pub fn presence_fade(

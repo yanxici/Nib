@@ -2,7 +2,7 @@
 
 **极简、克制的 Markdown 与大文本工作台**
 
-`v0.3.4` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
+`v0.3.5` · `Rust` · `GPUI` · `Windows 11` · `MIT / Apache-2.0`
 
 简体中文 · [English](README.en.md)
 

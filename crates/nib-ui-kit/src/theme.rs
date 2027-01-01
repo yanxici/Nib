@@ -105,6 +105,10 @@ pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     out
 }
 
+pub fn mono_font_family(cx: &App) -> SharedString {
+    Palette::mono_font(cx)
+}
+
 fn mix_u32(fg: u32, bg: u32, fg_weight: f32) -> u32 {
     let ch = |shift: u32| -> u32 {
         let a = ((fg >> shift) & 0xff) as f32;
@@ -311,7 +315,7 @@ impl Palette {
             p.glass_frame = glass_frame;
             p.glass_chrome = alpha(chrome, if dark { 0.70 } else { 0.72 });
             p.glass_rail = alpha(panel, if dark { 0.62 } else { 0.66 });
-            p.glass_card = alpha(raised, if dark { 0.86 } else { 0.88 });
+            p.glass_card = alpha(raised, if dark { 0.95 } else { 0.97 });
             p.glass_edge = if dark {
                 hsla(0., 0., 1., 0.09)
             } else {
@@ -351,13 +355,13 @@ impl Palette {
     /// Portix-tuned Typora Markdown typography style for `gpui_component::text::TextView`.
     pub fn markdown_style(&self, base_px: f32, cx: &App) -> TextViewStyle {
         TextViewStyle {
-            paragraph_gap: rems(0.85),
+            paragraph_gap: rems(0.88),
             heading_base_font_size: px(base_px),
             heading_font_size: Some(Arc::new(|level, base| {
                 let mult = match level {
-                    1 => 1.80,
-                    2 => 1.44,
-                    3 => 1.22,
+                    1 => 1.86,
+                    2 => 1.48,
+                    3 => 1.24,
                     4 => 1.08,
                     _ => 1.00,
                 };
@@ -373,18 +377,29 @@ impl Palette {
             code_block: StyleRefinement::default()
                 .bg(if self.dark { self.raised } else { self.chrome })
                 .border_1()
-                .border_color(alpha(self.border, 0.85))
+                .border_color(alpha(self.border, if self.dark { 0.90 } else { 0.92 }))
                 .rounded(px(RADIUS_LG))
                 .p(px(14.)),
             table: StyleRefinement::default()
                 .border_1()
-                .border_color(alpha(self.border, 0.85))
+                .border_color(alpha(self.border, if self.dark { 0.90 } else { 0.92 }))
                 .rounded(px(RADIUS_MD)),
             table_head: StyleRefinement::default()
                 .bg(if self.dark { self.raised } else { self.chrome })
                 .text_color(self.text),
             ..Default::default()
         }
+    }
+
+    /// Accent-tinted blockquote container style matching live and read views.
+    pub fn blockquote_style(&self) -> StyleRefinement {
+        StyleRefinement::default()
+            .border_l(px(3.))
+            .border_color(self.brand)
+            .pl(px(14.))
+            .py(px(4.))
+            .bg(alpha(self.brand, if self.dark { 0.08 } else { 0.05 }))
+            .rounded_r(px(RADIUS_MD))
     }
 
     pub fn apply(settings: &NibSettings, window: &mut Window, cx: &mut App) {
@@ -485,6 +500,12 @@ impl Palette {
             }
             theme.mono_font_family = mono_font;
             crate::motion::sync_theme_motion(theme);
+            let active_line = alpha(p.hover, if dark { 0.68 } else { 0.78 });
+            if theme.highlight_theme.style.editor_active_line != Some(active_line) {
+                Arc::make_mut(&mut theme.highlight_theme)
+                    .style
+                    .editor_active_line = Some(active_line);
+            }
             let c = &mut theme.colors;
             c.background = p.surface;
             c.sidebar = p.glass_rail;
@@ -518,6 +539,7 @@ impl Palette {
             c.accent_foreground = p.text;
             c.link = p.accent;
             c.link_hover = alpha(p.accent, 0.82);
+            c.link_active = p.accent;
             c.list_hover = p.hover;
             c.list_active = p.selected;
             c.selection = alpha(p.accent, if dark { 0.24 } else { 0.16 });
@@ -526,11 +548,18 @@ impl Palette {
             c.secondary = p.raised;
             c.secondary_hover = p.hover;
             c.overlay = p.overlay;
+            c.drag_border = alpha(p.accent, 0.65);
+            c.scrollbar = transparent_black();
+            c.scrollbar_thumb = alpha(p.muted, if dark { 0.42 } else { 0.36 });
+            c.scrollbar_thumb_hover = alpha(p.text, if dark { 0.58 } else { 0.48 });
             c.danger = p.danger;
+            c.danger_hover = alpha(p.danger, 0.9);
+            c.danger_active = p.danger;
             c.danger_foreground = p.on_danger;
             c.warning = p.warning;
             c.success = p.success;
             c.info = p.info;
+            c.tab_bar = p.glass_chrome;
             c.table_head = if dark { p.raised } else { p.chrome };
             c.table_head_foreground = p.text;
             c.table_hover = p.hover;

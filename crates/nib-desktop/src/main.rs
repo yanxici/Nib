@@ -15,16 +15,74 @@ use nib_ui::WorkspaceView;
 
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
+struct LogState {
+    file: Option<fs::File>,
+    len: u64,
+}
+
+struct CountingWriter<'a> {
+    file: &'a mut fs::File,
+    written: u64,
+}
+
+impl Write for CountingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 struct RotatingFileLogger {
     path: PathBuf,
-    lock: Mutex<()>,
+    state: Mutex<LogState>,
 }
 
 impl RotatingFileLogger {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            lock: Mutex::new(()),
+            state: Mutex::new(LogState { file: None, len: 0 }),
+        }
+    }
+
+    fn rotate(&self, state: &mut LogState) {
+        state.file = None;
+        state.len = 0;
+        let rotated = self.path.with_extension("log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&self.path, &rotated);
+    }
+
+    fn ensure_file(&self, state: &mut LogState) {
+        if state.file.is_some() && state.len < MAX_LOG_BYTES {
+            return;
+        }
+        if state.file.is_some() && state.len >= MAX_LOG_BYTES {
+            self.rotate(state);
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let open = |path: &PathBuf| OpenOptions::new().create(true).append(true).open(path);
+        let Ok(file) = open(&self.path) else {
+            return;
+        };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len >= MAX_LOG_BYTES {
+            drop(file);
+            self.rotate(state);
+            if let Ok(fresh) = open(&self.path) {
+                state.len = fresh.metadata().map(|m| m.len()).unwrap_or(0);
+                state.file = Some(fresh);
+            }
+        } else {
+            state.len = len;
+            state.file = Some(file);
         }
     }
 }
@@ -38,39 +96,41 @@ impl log::Log for RotatingFileLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        let Ok(_guard) = self.lock.lock() else {
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(meta) = fs::metadata(&self.path)
-            && meta.len() >= MAX_LOG_BYTES
-        {
-            let rotated = self.path.with_extension("log.1");
-            let _ = fs::remove_file(&rotated);
-            let _ = fs::rename(&self.path, &rotated);
-        }
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = writeln!(
-                file,
-                "[{secs}] [{}] [{}] {}",
-                record.level(),
-                record.target(),
-                record.args()
-            );
+        self.ensure_file(&mut state);
+        let Some(file) = state.file.as_mut() else {
+            return;
+        };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut writer = CountingWriter { file, written: 0 };
+        let res = writeln!(
+            writer,
+            "[{secs}] [{}] [{}] {}",
+            record.level(),
+            record.target(),
+            record.args()
+        );
+        let written = writer.written;
+        if res.is_ok() {
+            state.len = state.len.saturating_add(written);
+        } else {
+            state.file = None;
+            state.len = 0;
         }
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(file) = state.file.as_mut()
+        {
+            let _ = file.flush();
+        }
+    }
 }
 
 fn init_file_logger() {

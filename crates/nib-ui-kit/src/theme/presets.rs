@@ -82,10 +82,10 @@ pub struct Variant {
 #[rustfmt::skip]
 const VSCODE_LIGHT: Variant = Variant {
     chrome: 0xf7f8fa, app: 0xffffff, panel: 0xedf1f6, raised: 0xffffff, hover: 0xecf7f3,
-    edge: 0xdde3eb, edge_soft: 0xe9eef4, ink: 0x0f172a, ink2: 0x334155, ink3: 0x566478,
-    faint: Some(0x78869a), brand: 0x059669, on_brand: 0xffffff, select: 0xe6f7f0,
-    accent: 0x047857, on_accent: 0xffffff, success: 0x059669, warning: 0xb45309, danger: 0xdc2626,
-    on_danger: 0xffffff, info: 0x1d4ed8,
+    edge: 0xdde3eb, edge_soft: 0xe9eef4, ink: 0x0f172a, ink2: 0x334155, ink3: 0x4a586c,
+    faint: Some(0x5e6c80), brand: 0x04694c, on_brand: 0xffffff, select: 0xe6f7f0,
+    accent: 0x046649, on_accent: 0xffffff, success: 0x04694c, warning: 0x92400e, danger: 0xb31919,
+    on_danger: 0xffffff, info: 0x1e40af,
     glow: GlowPreset {
         left: 0x059669, right: 0x0d9488,
         stage_a: 0.044, glass_welcome_a: 0.026, backdrop_left_a: 0.048, backdrop_right_a: 0.038,
@@ -95,8 +95,8 @@ const VSCODE_LIGHT: Variant = Variant {
 #[rustfmt::skip]
 const VSCODE_DARK: Variant = Variant {
     chrome: 0x0c0e12, app: 0x090b0f, panel: 0x101318, raised: 0x161b22, hover: 0x182621,
-    edge: 0x262d38, edge_soft: 0x1d232c, ink: 0xf1f5f9, ink2: 0xcbd5e1, ink3: 0x8d99ab,
-    faint: Some(0x647082), brand: 0x2ed39a, on_brand: 0x031912, select: 0x0e3327,
+    edge: 0x262d38, edge_soft: 0x1d232c, ink: 0xf1f5f9, ink2: 0xcbd5e1, ink3: 0x9ca8ba,
+    faint: Some(0x8896a9), brand: 0x2ed39a, on_brand: 0x031912, select: 0x0e3327,
     accent: 0x2ed39a, on_accent: 0x031912, success: 0x2ed39a, warning: 0xfacc15, danger: 0xf87171,
     on_danger: 0x090b0f, info: 0x60a5fa,
     glow: GlowPreset {
@@ -108,10 +108,10 @@ const VSCODE_DARK: Variant = Variant {
 #[rustfmt::skip]
 const MONO_LIGHT: Variant = Variant {
     chrome: 0xf8f9fa, app: 0xffffff, panel: 0xeeeff2, raised: 0xffffff, hover: 0xf1f2f5,
-    edge: 0xe0e2e7, edge_soft: 0xecedf0, ink: 0x09090b, ink2: 0x27272a, ink3: 0x52525b,
-    faint: Some(0x71717a), brand: 0x000000, on_brand: 0xffffff, select: 0xeaecef,
-    accent: 0x000000, on_accent: 0xffffff, success: 0x16a34a, warning: 0xb45309, danger: 0xdc2626,
-    on_danger: 0xffffff, info: 0x1d4ed8,
+    edge: 0xe0e2e7, edge_soft: 0xecedf0, ink: 0x09090b, ink2: 0x27272a, ink3: 0x4a4a53,
+    faint: Some(0x62626c), brand: 0x000000, on_brand: 0xffffff, select: 0xeaecef,
+    accent: 0x000000, on_accent: 0xffffff, success: 0x116d33, warning: 0x92400e, danger: 0xb31919,
+    on_danger: 0xffffff, info: 0x1e40af,
     glow: GlowPreset {
         left: 0x18181b, right: 0x52525b,
         stage_a: 0.060, glass_welcome_a: 0.036, backdrop_left_a: 0.056, backdrop_right_a: 0.044,
@@ -121,8 +121,8 @@ const MONO_LIGHT: Variant = Variant {
 #[rustfmt::skip]
 const MONO_DARK: Variant = Variant {
     chrome: 0x0b0b0d, app: 0x08080a, panel: 0x111114, raised: 0x18181c, hover: 0x202026,
-    edge: 0x28282f, edge_soft: 0x1d1d22, ink: 0xfafafa, ink2: 0xd4d4d8, ink3: 0x8f8f99,
-    faint: Some(0x63636e), brand: 0xffffff, on_brand: 0x000000, select: 0x24242b,
+    edge: 0x28282f, edge_soft: 0x1d1d22, ink: 0xfafafa, ink2: 0xd4d4d8, ink3: 0xa1a1ab,
+    faint: Some(0x8b8b96), brand: 0xffffff, on_brand: 0x000000, select: 0x24242b,
     accent: 0xffffff, on_accent: 0x000000, success: 0x4ade80, warning: 0xfacc15, danger: 0xf87171,
     on_danger: 0x08080a, info: 0x60a5fa,
     glow: GlowPreset {
@@ -134,10 +134,10 @@ const MONO_DARK: Variant = Variant {
 #[rustfmt::skip]
 const SOLARIZED_LIGHT: Variant = Variant {
     chrome: 0xe7e0cb, app: 0xfdf6e3, panel: 0xf0ead8, raised: 0xfbf7ea, hover: 0xe9e2cd,
-    edge: 0xd3cbb5, edge_soft: 0xe4ddc8, ink: 0x002b36, ink2: 0x4d6269, ink3: 0x51666b,
-    faint: None, brand: 0x2aa198, on_brand: 0x001e1c, select: 0xdee9e7,
-    accent: 0x126299, on_accent: 0xffffff, success: 0x657b00, warning: 0x967100, danger: 0xcb2b28,
-    on_danger: 0xffffff, info: 0x268bd2,
+    edge: 0xd3cbb5, edge_soft: 0xe4ddc8, ink: 0x002b36, ink2: 0x2c474f, ink3: 0x3f585e,
+    faint: Some(0x506569), brand: 0x14655f, on_brand: 0xffffff, select: 0xdee9e7,
+    accent: 0x0d5282, on_accent: 0xffffff, success: 0x465600, warning: 0x735200, danger: 0xa31f1c,
+    on_danger: 0xffffff, info: 0x10598f,
     glow: GlowPreset {
         left: 0x2aa198, right: 0x2589e5,
         stage_a: 0.115, glass_welcome_a: 0.060, backdrop_left_a: 0.105, backdrop_right_a: 0.090,
@@ -146,11 +146,11 @@ const SOLARIZED_LIGHT: Variant = Variant {
 
 #[rustfmt::skip]
 const SOLARIZED_DARK: Variant = Variant {
-    chrome: 0x00222c, app: 0x002b36, panel: 0x073642, raised: 0x0e3f4c, hover: 0x144a58,
-    edge: 0x235866, edge_soft: 0x0e3f4c, ink: 0xfdf6e3, ink2: 0xa0acac, ink3: 0x95a8a8,
-    faint: None, brand: 0x2aa198, on_brand: 0x001e1c, select: 0x125460,
-    accent: 0x63abe5, on_accent: 0x001c2a, success: 0x859900, warning: 0xb58900, danger: 0xdc322f,
-    on_danger: 0xffffff, info: 0x268bd2,
+    chrome: 0x00222c, app: 0x002b36, panel: 0x073642, raised: 0x0e3f4c, hover: 0x114553,
+    edge: 0x235866, edge_soft: 0x0e3f4c, ink: 0xfdf6e3, ink2: 0xc8d2cf, ink3: 0xb4c2c0,
+    faint: Some(0xa2b3b2), brand: 0x59d2c8, on_brand: 0x001e1c, select: 0x0f4956,
+    accent: 0x86c5f5, on_accent: 0x001c2a, success: 0xaecc34, warning: 0xe5b82e, danger: 0xfd9f9c,
+    on_danger: 0x240606, info: 0x80c5f5,
     glow: GlowPreset {
         left: 0x4fc2b8, right: 0x60a8e3,
         stage_a: 0.18, glass_welcome_a: 0.090, backdrop_left_a: 0.22, backdrop_right_a: 0.18,
@@ -160,10 +160,10 @@ const SOLARIZED_DARK: Variant = Variant {
 #[rustfmt::skip]
 const DRACULA_LIGHT: Variant = Variant {
     chrome: 0xece9f5, app: 0xf9f8fc, panel: 0xf4f2fa, raised: 0xffffff, hover: 0xeae7f5,
-    edge: 0xd8d4e8, edge_soft: 0xe9e6f3, ink: 0x282a36, ink2: 0x626476, ink3: 0x65677a,
-    faint: None, brand: 0xbd93f9, on_brand: 0x200e38, select: 0xe8e2f8,
-    accent: 0xa82878, on_accent: 0xffffff, success: 0x148c3e, warning: 0x9c7400, danger: 0xc82832,
-    on_danger: 0xffffff, info: 0x7c4dc7,
+    edge: 0xd8d4e8, edge_soft: 0xe9e6f3, ink: 0x282a36, ink2: 0x444658, ink3: 0x515467,
+    faint: Some(0x5f6275), brand: 0x6b3fc0, on_brand: 0xffffff, select: 0xe8e2f8,
+    accent: 0x961c69, on_accent: 0xffffff, success: 0x0d6a30, warning: 0x765600, danger: 0xad1e28,
+    on_danger: 0xffffff, info: 0x5d34a8,
     glow: GlowPreset {
         left: 0x7c4dc7, right: 0xd9468f,
         stage_a: 0.095, glass_welcome_a: 0.052, backdrop_left_a: 0.095, backdrop_right_a: 0.082,
@@ -173,10 +173,10 @@ const DRACULA_LIGHT: Variant = Variant {
 #[rustfmt::skip]
 const DRACULA_DARK: Variant = Variant {
     chrome: 0x181922, app: 0x1e1f29, panel: 0x282a36, raised: 0x343646, hover: 0x3c3e50,
-    edge: 0x44475a, edge_soft: 0x343746, ink: 0xf8f8f2, ink2: 0xb1b4c4, ink3: 0x9ca0b6,
-    faint: None, brand: 0xbd93f9, on_brand: 0x200e38, select: 0x3e2c60,
-    accent: 0xff79c6, on_accent: 0x240a1c, success: 0x50fa7b, warning: 0xf1fa8c, danger: 0xff5555,
-    on_danger: 0x000000, info: 0x8be9fd,
+    edge: 0x44475a, edge_soft: 0x343746, ink: 0xf8f8f2, ink2: 0xd2d5e3, ink3: 0xb6bacd,
+    faint: Some(0xa6abc1), brand: 0xcaa9fc, on_brand: 0x200e38, select: 0x3e2c60,
+    accent: 0xff96d4, on_accent: 0x240a1c, success: 0x50fa7b, warning: 0xf1fa8c, danger: 0xff9e9e,
+    on_danger: 0x1a0404, info: 0x8be9fd,
     glow: GlowPreset {
         left: 0xbd93f9, right: 0xff79c6,
         stage_a: 0.17, glass_welcome_a: 0.085, backdrop_left_a: 0.20, backdrop_right_a: 0.16,
@@ -186,6 +186,15 @@ const DRACULA_DARK: Variant = Variant {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mix_rgb(fg: u32, bg: u32, fg_weight: f32) -> u32 {
+        let ch = |shift: u32| -> u32 {
+            let a = ((fg >> shift) & 0xff) as f32;
+            let b = ((bg >> shift) & 0xff) as f32;
+            ((a * fg_weight + b * (1.0 - fg_weight)).round() as u32).min(255)
+        };
+        (ch(16) << 16) | (ch(8) << 8) | ch(0)
+    }
 
     fn relative_luminance(rgb: u32) -> f64 {
         let linear = |shift: u32| -> f64 {
@@ -211,17 +220,26 @@ mod tests {
         for id in ThemeId::ALL {
             for dark in [false, true] {
                 let v = id.variant(dark);
+                let faint = v.faint.unwrap_or_else(|| mix_rgb(v.ink3, v.app, 0.6));
                 let surfaces = [
                     ("chrome", v.chrome),
                     ("panel", v.panel),
                     ("app", v.app),
                     ("raised", v.raised),
+                    ("select", v.select),
+                    ("hover", v.hover),
                 ];
                 let foregrounds = [
                     ("ink", v.ink),
                     ("ink2", v.ink2),
                     ("ink3", v.ink3),
+                    ("faint", faint),
+                    ("brand", v.brand),
                     ("accent", v.accent),
+                    ("success", v.success),
+                    ("warning", v.warning),
+                    ("danger", v.danger),
+                    ("info", v.info),
                 ];
                 for (fg_name, fg) in foregrounds {
                     for (bg_name, bg) in surfaces {
@@ -233,13 +251,48 @@ mod tests {
                         );
                     }
                 }
-                let on_accent_ratio = contrast_ratio(v.on_accent, v.accent);
+                let semantic_fgs = [
+                    ("brand", v.brand),
+                    ("accent", v.accent),
+                    ("success", v.success),
+                    ("warning", v.warning),
+                    ("danger", v.danger),
+                    ("info", v.info),
+                ];
+                let pill_bases = [("app", v.app), ("panel", v.panel), ("raised", v.raised)];
+                for (fg_name, fg) in semantic_fgs {
+                    for (bg_name, bg) in pill_bases {
+                        for weight in [0.10_f32, 0.14_f32] {
+                            let pill_bg = mix_rgb(fg, bg, weight);
+                            let ratio = contrast_ratio(fg, pill_bg);
+                            assert!(
+                                ratio >= 4.5,
+                                "{:?} (dark={dark}) {fg_name} (#{fg:06x}) on {weight:.2} pill over {bg_name} (#{pill_bg:06x}) has contrast {ratio:.2}:1 (< 4.5:1)",
+                                id,
+                            );
+                        }
+                    }
+                }
+                for (label, fg, bg) in [
+                    ("on_brand/brand", v.on_brand, v.brand),
+                    ("on_accent/accent", v.on_accent, v.accent),
+                    ("on_danger/danger", v.on_danger, v.danger),
+                ] {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?} (dark={dark}) {label} (#{fg:06x} on #{bg:06x}) has contrast {ratio:.2}:1 (< 4.5:1)",
+                        id,
+                    );
+                }
+                let c_ink = contrast_ratio(v.ink, v.app);
+                let c_ink2 = contrast_ratio(v.ink2, v.app);
+                let c_ink3 = contrast_ratio(v.ink3, v.app);
+                let c_faint = contrast_ratio(faint, v.app);
                 assert!(
-                    on_accent_ratio >= 4.5,
-                    "{:?} (dark={dark}) on_accent (#{:06x}) on accent (#{:06x}) has contrast {on_accent_ratio:.2}:1 (< 4.5:1)",
+                    c_ink > c_ink2 && c_ink2 > c_ink3 && c_ink3 > c_faint,
+                    "{:?} (dark={dark}) ink ladder out of order: ink={c_ink:.2}, ink2={c_ink2:.2}, ink3={c_ink3:.2}, faint={c_faint:.2}",
                     id,
-                    v.on_accent,
-                    v.accent,
                 );
             }
         }

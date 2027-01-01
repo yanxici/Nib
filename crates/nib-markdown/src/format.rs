@@ -18,10 +18,14 @@ pub fn compute_stats(text: &str) -> DocStats {
     let mut latin_words = 0usize;
     let mut in_word = false;
     let mut total_chars = 0usize;
+    let mut newlines = 0usize;
 
     for ch in text.chars() {
         total_chars += 1;
-        if is_cjk(ch) {
+        if ch == '\n' {
+            newlines += 1;
+            in_word = false;
+        } else if is_cjk(ch) {
             cjk_chars += 1;
             in_word = false;
         } else if ch.is_alphanumeric() || ch == '_' {
@@ -34,11 +38,7 @@ pub fn compute_stats(text: &str) -> DocStats {
         }
     }
 
-    let lines = if text.is_empty() {
-        1
-    } else {
-        text.bytes().filter(|&b| b == b'\n').count() + 1
-    };
+    let lines = if text.is_empty() { 1 } else { newlines + 1 };
 
     let minutes_float = (cjk_chars as f64 / 400.0) + (latin_words as f64 / 220.0);
     let reading_minutes = if cjk_chars + latin_words == 0 {
@@ -144,11 +144,27 @@ a {{ color: {accent}; }}
     )
 }
 
+fn write_escaped_html(out: &mut String, s: &str) {
+    let mut last = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&s[last..idx]);
+        out.push_str(esc);
+        last = idx + 1;
+    }
+    out.push_str(&s[last..]);
+}
+
 fn escape_html(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let mut out = String::with_capacity(s.len());
+    write_escaped_html(&mut out, s);
+    out
 }
 
 fn parse_table_cells(line: &str) -> Vec<&str> {
@@ -170,16 +186,20 @@ fn strip_ordered_marker(t: &str) -> Option<&str> {
 }
 
 fn render_basic_html(src: &str) -> String {
-    let mut out = String::new();
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(src.len());
     for block in crate::blocks::split_blocks(src) {
         match block.kind {
             crate::blocks::BlockKind::Heading(lvl) => {
                 let text = block.raw.trim_start().trim_start_matches('#').trim();
-                out.push_str(&format!("<h{lvl}>{}</h{lvl}>\n", escape_html(text)));
+                let _ = write!(&mut out, "<h{lvl}>");
+                write_escaped_html(&mut out, text);
+                let _ = writeln!(&mut out, "</h{lvl}>");
             }
             crate::blocks::BlockKind::CodeFence { .. } => {
                 let lines = crate::blocks::split_lines_with_offsets(&block.raw);
-                let code = if lines.len() >= 2 {
+                out.push_str("<pre><code>");
+                if lines.len() >= 2 {
                     let has_closing =
                         crate::blocks::detect_fence_open(lines[0].3).is_some_and(|(fc, flen)| {
                             crate::blocks::is_fence_close(lines[lines.len() - 1].3, fc, flen)
@@ -189,26 +209,28 @@ fn render_basic_html(src: &str) -> String {
                     } else {
                         lines.len()
                     };
-                    lines[1..end]
-                        .iter()
-                        .map(|l| l.3)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!("<pre><code>{}</code></pre>\n", escape_html(&code)));
+                    for (idx, l) in lines[1..end].iter().enumerate() {
+                        if idx > 0 {
+                            out.push('\n');
+                        }
+                        write_escaped_html(&mut out, l.3);
+                    }
+                }
+                out.push_str("</code></pre>\n");
             }
             crate::blocks::BlockKind::Blockquote => {
-                let text: String = crate::blocks::split_lines_with_offsets(&block.raw)
+                out.push_str("<blockquote>");
+                for (idx, (_, _, _, l)) in crate::blocks::split_lines_with_offsets(&block.raw)
                     .into_iter()
-                    .map(|(_, _, _, l)| {
-                        let content = l.trim_start().trim_start_matches('>').trim_start();
-                        escape_html(content)
-                    })
-                    .collect::<Vec<_>>()
-                    .join("<br>");
-                out.push_str(&format!("<blockquote>{text}</blockquote>\n"));
+                    .enumerate()
+                {
+                    if idx > 0 {
+                        out.push_str("<br>");
+                    }
+                    let content = l.trim_start().trim_start_matches('>').trim_start();
+                    write_escaped_html(&mut out, content);
+                }
+                out.push_str("</blockquote>\n");
             }
             crate::blocks::BlockKind::ThematicBreak => out.push_str("<hr>\n"),
             crate::blocks::BlockKind::Table => {
@@ -216,19 +238,25 @@ fn render_basic_html(src: &str) -> String {
                 if lines.len() >= 2 {
                     out.push_str("<table>\n<thead><tr>");
                     for cell in parse_table_cells(lines[0].3) {
-                        out.push_str(&format!("<th>{}</th>", escape_html(cell)));
+                        out.push_str("<th>");
+                        write_escaped_html(&mut out, cell);
+                        out.push_str("</th>");
                     }
                     out.push_str("</tr></thead>\n<tbody>\n");
                     for (_, _, _, row) in &lines[2..] {
                         out.push_str("<tr>");
                         for cell in parse_table_cells(row) {
-                            out.push_str(&format!("<td>{}</td>", escape_html(cell)));
+                            out.push_str("<td>");
+                            write_escaped_html(&mut out, cell);
+                            out.push_str("</td>");
                         }
                         out.push_str("</tr>\n");
                     }
                     out.push_str("</tbody>\n</table>\n");
                 } else {
-                    out.push_str(&format!("<p>{}</p>\n", escape_html(&block.raw)));
+                    out.push_str("<p>");
+                    write_escaped_html(&mut out, &block.raw);
+                    out.push_str("</p>\n");
                 }
             }
             crate::blocks::BlockKind::List => {
@@ -237,7 +265,7 @@ fn render_basic_html(src: &str) -> String {
                     .first()
                     .is_some_and(|l| strip_ordered_marker(l.3.trim_start()).is_some());
                 let tag = if is_ordered { "ol" } else { "ul" };
-                out.push_str(&format!("<{tag}>\n"));
+                let _ = writeln!(&mut out, "<{tag}>");
                 for (_, _, _, line) in lines {
                     let t = line.trim_start();
                     let item = t
@@ -246,13 +274,17 @@ fn render_basic_html(src: &str) -> String {
                         .or_else(|| t.strip_prefix("+ "))
                         .or_else(|| strip_ordered_marker(t))
                         .unwrap_or(t);
-                    out.push_str(&format!("<li>{}</li>\n", escape_html(item)));
+                    out.push_str("<li>");
+                    write_escaped_html(&mut out, item);
+                    out.push_str("</li>\n");
                 }
-                out.push_str(&format!("</{tag}>\n"));
+                let _ = writeln!(&mut out, "</{tag}>");
             }
             crate::blocks::BlockKind::Frontmatter => {}
             crate::blocks::BlockKind::Paragraph => {
-                out.push_str(&format!("<p>{}</p>\n", escape_html(&block.raw)));
+                out.push_str("<p>");
+                write_escaped_html(&mut out, &block.raw);
+                out.push_str("</p>\n");
             }
         }
     }

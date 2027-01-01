@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use memchr::memmem::Finder;
+use memchr::memmem::{Finder, FinderRev};
 use ropey::{Rope, RopeBuilder, RopeSlice};
 
 pub(super) const CHUNK_BYTES: usize = 128 * 1024;
@@ -47,12 +47,33 @@ fn lowercase(raw: &str, folded: &mut String, offsets: &mut Vec<usize>) {
         folded.make_ascii_lowercase();
         return;
     }
+    if folded.capacity() < raw.len() {
+        folded.reserve(raw.len() - folded.capacity());
+    }
     for (offset, ch) in raw.char_indices() {
+        if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+            if !offsets.is_empty() {
+                offsets.push(offset);
+            }
+            continue;
+        }
+        // CJK unified ideographs are caseless and dominate non-ASCII logs/prose;
+        // skipping `char::to_lowercase` avoids building a case iterator per glyph.
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            folded.push(ch);
+            if !offsets.is_empty() {
+                offsets.push(offset);
+                offsets.resize(folded.len(), usize::MAX);
+            }
+            continue;
+        }
         folded.extend(fold_char(ch));
         if offsets.is_empty() && folded.len() == offset + ch.len_utf8() {
             continue;
         }
         if offsets.is_empty() {
+            offsets.reserve(raw.len() + 1);
             offsets.extend(0..offset);
         }
         offsets.push(offset);
@@ -270,6 +291,12 @@ pub(super) fn search_from(
     search(text, query, match_case, Some(catalog), target, cancel)
 }
 
+pub(super) enum StepScan {
+    Found(Range<usize>),
+    NotFound,
+    ExhaustedBudget,
+}
+
 /// Pure cursor-anchored forward step: first match starting at or after
 /// `from_byte`, wrapping to the very first match in the document if none exists
 /// below. Stops scanning at the first hit — never scans the whole file up front.
@@ -280,28 +307,166 @@ pub(super) fn next_from(
     from_byte: usize,
     cancel: &AtomicBool,
 ) -> Option<Range<usize>> {
+    match next_from_limited(text, query, match_case, from_byte, usize::MAX, cancel) {
+        StepScan::Found(hit) => Some(hit),
+        StepScan::NotFound | StepScan::ExhaustedBudget => None,
+    }
+}
+
+/// Budgeted variant of `next_from` so large-document UI clicks can probe nearby
+/// matches synchronously and hand off long gaps to a cancellable background job.
+pub(super) fn next_from_limited(
+    text: RopeSlice<'_>,
+    query: &str,
+    match_case: bool,
+    from_byte: usize,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> StepScan {
     if query.is_empty() || cancel.load(Ordering::Relaxed) {
-        return None;
+        return StepScan::NotFound;
     }
     let start = boundary(text, from_byte);
+    let mut visited = 0usize;
     let mut found = None;
-    scan(text, start, query, match_case, cancel, |_, hit| {
-        if let Some(hit) = hit {
-            found = Some(hit);
-            return false;
+    let mut exhausted = false;
+    let probe = |base: usize,
+                 budget: usize,
+                 found: &mut Option<Range<usize>>,
+                 visited: &mut usize,
+                 exhausted: &mut bool| {
+        if budget == 0 {
+            *exhausted = true;
+            return;
         }
-        true
-    });
-    if found.is_none() && start > 0 && !cancel.load(Ordering::Relaxed) {
-        scan(text, 0, query, match_case, cancel, |_, hit| {
+        let mut local_visited = 0usize;
+        scan(text, base, query, match_case, cancel, |gap, hit| {
+            local_visited = local_visited.saturating_add(gap.len());
             if let Some(hit) = hit {
-                found = Some(hit);
+                local_visited = local_visited.saturating_add(hit.len());
+                *found = Some(hit);
+                return false;
+            }
+            if local_visited >= budget {
+                *exhausted = true;
                 return false;
             }
             true
         });
+        *visited = visited.saturating_add(local_visited);
+    };
+    probe(start, max_bytes, &mut found, &mut visited, &mut exhausted);
+    if let Some(hit) = found {
+        return StepScan::Found(hit);
     }
-    found
+    if cancel.load(Ordering::Relaxed) {
+        return StepScan::NotFound;
+    }
+    if exhausted {
+        return StepScan::ExhaustedBudget;
+    }
+    if start > 0 {
+        let remaining = max_bytes.saturating_sub(visited);
+        probe(0, remaining, &mut found, &mut visited, &mut exhausted);
+        if let Some(hit) = found {
+            return StepScan::Found(hit);
+        }
+        if exhausted && !cancel.load(Ordering::Relaxed) {
+            return StepScan::ExhaustedBudget;
+        }
+    }
+    StepScan::NotFound
+}
+
+/// Reverse chunked literal search ending at or before `limit_end` (char boundary).
+/// Uses `memchr::memmem::FinderRev` on 128 KiB chunks with overlap `span - 1`
+/// so cross-chunk matches and Unicode case-folding boundaries stay exact.
+fn rfind_before_limited(
+    text: RopeSlice<'_>,
+    query: &str,
+    match_case: bool,
+    limit_end: usize,
+    budget: &mut usize,
+    cancel: &AtomicBool,
+) -> StepScan {
+    let lower;
+    let (needle, span) = if match_case {
+        (query, query.len())
+    } else {
+        lower = query.chars().flat_map(fold_char).collect::<String>();
+        // Each folded scalar can have consumed at most four source bytes.
+        (lower.as_str(), lower.chars().count().saturating_mul(4))
+    };
+    if needle.is_empty() {
+        return StepScan::NotFound;
+    }
+    let rev = FinderRev::new(needle.as_bytes());
+    let min_window = if match_case { needle.len() } else { 1 };
+    let overlap = span.saturating_sub(1);
+    let chunk_cap = CHUNK_BYTES.max(span);
+    let mut raw = String::new();
+    let mut folded = String::new();
+    let mut offsets = Vec::new();
+    let mut window_end = boundary(text, limit_end);
+
+    while window_end >= min_window && !cancel.load(Ordering::Relaxed) {
+        if *budget == 0 || *budget < span {
+            return StepScan::ExhaustedBudget;
+        }
+        let step = chunk_cap.min(*budget);
+        let slice_start = boundary(text, window_end.saturating_sub(step));
+        let slice_len = window_end.saturating_sub(slice_start);
+        *budget = budget.saturating_sub(slice_len);
+
+        let slice = text.slice(slice_start..window_end);
+        let original = slice.as_str().unwrap_or_else(|| {
+            raw.clear();
+            raw.extend(slice.chunks());
+            &raw
+        });
+        let bytes = if match_case {
+            offsets.clear();
+            original.as_bytes()
+        } else {
+            lowercase(original, &mut folded, &mut offsets);
+            folded.as_bytes()
+        };
+        let source_offset = |pos| {
+            if offsets.is_empty() {
+                pos
+            } else {
+                offsets[pos]
+            }
+        };
+
+        let mut search_end = bytes.len();
+        while let Some(pos) = rev.rfind(&bytes[..search_end]) {
+            let next = pos + needle.len();
+            let start = source_offset(pos);
+            let finish = source_offset(next);
+            if start != usize::MAX && finish != usize::MAX {
+                return StepScan::Found(slice_start + start..slice_start + finish);
+            }
+            match next.checked_sub(1) {
+                Some(prev_end) => search_end = prev_end,
+                None => break,
+            }
+        }
+        if slice_start == 0 {
+            return StepScan::NotFound;
+        }
+        if step < chunk_cap {
+            return StepScan::ExhaustedBudget;
+        }
+        // `slice_start <= window_end - chunk_cap <= window_end - span`, so
+        // `slice_start + overlap <= window_end - 1` guarantees strict progress.
+        let next_end = boundary(text, slice_start.saturating_add(overlap));
+        if next_end >= window_end {
+            return StepScan::NotFound;
+        }
+        window_end = next_end;
+    }
+    StepScan::NotFound
 }
 
 /// Pure cursor-anchored backward step: last match ending at or before
@@ -313,33 +478,35 @@ pub(super) fn prev_from(
     from_byte: usize,
     cancel: &AtomicBool,
 ) -> Option<Range<usize>> {
+    match prev_from_limited(text, query, match_case, from_byte, usize::MAX, cancel) {
+        StepScan::Found(hit) => Some(hit),
+        StepScan::NotFound | StepScan::ExhaustedBudget => None,
+    }
+}
+
+/// Budgeted variant of `prev_from` using reverse chunk scanning.
+pub(super) fn prev_from_limited(
+    text: RopeSlice<'_>,
+    query: &str,
+    match_case: bool,
+    from_byte: usize,
+    max_bytes: usize,
+    cancel: &AtomicBool,
+) -> StepScan {
     if query.is_empty() || cancel.load(Ordering::Relaxed) {
-        return None;
+        return StepScan::NotFound;
     }
     let from_byte = boundary(text, from_byte);
-    let mut last = None;
-    scan(text, 0, query, match_case, cancel, |_, hit| {
-        if let Some(hit) = hit {
-            // Hits are non-overlapping and ordered: once start >= from_byte,
-            // no later hit can end <= from_byte.
-            if hit.start >= from_byte {
-                return false;
-            }
-            if hit.end <= from_byte {
-                last = Some(hit);
-            }
-        }
-        true
-    });
-    if last.is_none() && !cancel.load(Ordering::Relaxed) {
-        scan(text, 0, query, match_case, cancel, |_, hit| {
-            if let Some(hit) = hit {
-                last = Some(hit);
-            }
-            true
-        });
+    let mut budget = max_bytes;
+    match rfind_before_limited(text, query, match_case, from_byte, &mut budget, cancel) {
+        StepScan::Found(hit) => return StepScan::Found(hit),
+        StepScan::ExhaustedBudget => return StepScan::ExhaustedBudget,
+        StepScan::NotFound => {}
     }
-    last
+    if from_byte < text.len() && !cancel.load(Ordering::Relaxed) {
+        return rfind_before_limited(text, query, match_case, text.len(), &mut budget, cancel);
+    }
+    StepScan::NotFound
 }
 
 /// Ordinal of a known match using catalog checkpoints; scans at most one

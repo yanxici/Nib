@@ -9,8 +9,8 @@ use nib_ui_kit::{
     motion,
     primitives::{BadgeTone, badge_pill, surface_card},
     theme::{
-        FONT_MONO, ICON_SM, LINE_2XS, LINE_XS, Palette, RADIUS_MD, RADIUS_XL, TEXT_2XS, TEXT_3XS,
-        TEXT_SM, TEXT_XS, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
+        ICON_SM, LINE_2XS, LINE_XS, Palette, RADIUS_MD, RADIUS_XL, TEXT_2XS, TEXT_3XS, TEXT_SM,
+        TEXT_XS, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
     },
     ui_kit::*,
 };
@@ -62,6 +62,7 @@ pub fn render_loading_stage(
     window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
+    let mono_font = Palette::mono_font(cx);
     let target = progress.fraction();
     let smooth = motion::smooth_progress(format!("nib-load-smooth-{}", tab.id), target, window, cx);
     let shimmer = motion::loading_phase("nib-load-shimmer", true, window, cx);
@@ -108,14 +109,24 @@ pub fn render_loading_stage(
                     .h_full()
                     .w(px(72.))
                     .rounded_full()
-                    .bg(alpha(p.text, 0.32)),
+                    .bg(alpha(white(), if p.dark { 0.32 } else { 0.38 })),
             )
         });
+
+    let icon_el: AnyElement = if icon == Ico::LoaderCircle && !reduce_motion {
+        component::spinner::Spinner::new()
+            .small()
+            .color(p.accent)
+            .into_any_element()
+    } else {
+        glyph(icon, 20., p.accent).into_any_element()
+    };
 
     let card = surface_card(p, RADIUS_XL)
         .flex()
         .flex_col()
         .w(px(440.))
+        .max_w(relative(0.92))
         .p(px(22.))
         .gap(px(14.))
         .shadow(p.shadow_elevated())
@@ -136,7 +147,7 @@ pub fn render_loading_stage(
                         .border_color(alpha(p.accent, 0.28))
                         .bg(alpha(p.accent, if p.dark { 0.14 } else { 0.08 }))
                         .opacity(pulse)
-                        .child(glyph(icon, 20., p.accent)),
+                        .child(icon_el),
                 )
                 .child(
                     div()
@@ -157,7 +168,7 @@ pub fn render_loading_stage(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(FONT_MONO)
+                                .font_family(mono_font.clone())
                                 .text_size(px(TEXT_2XS))
                                 .line_height(px(LINE_2XS))
                                 .text_color(p.muted)
@@ -183,7 +194,7 @@ pub fn render_loading_stage(
                 .flex()
                 .items_center()
                 .justify_between()
-                .font_family(FONT_MONO)
+                .font_family(mono_font)
                 .text_size(px(TEXT_2XS))
                 .line_height(px(LINE_2XS))
                 .text_color(p.muted)
@@ -227,6 +238,7 @@ pub fn render_unsupported_stage(
     window: &mut Window,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
+    let mono_font = Palette::mono_font(cx);
     let (opacity, dy) = motion::fade_in_on_key("nib-unsupported-fade", tab.id, 3.0, window, cx);
     let kind = info.kind;
     let format_label = match lang {
@@ -279,7 +291,7 @@ pub fn render_unsupported_stage(
                     .text_size(px(TEXT_2XS))
                     .line_height(px(LINE_2XS))
                     .text_color(p.text)
-                    .when(mono, |d| d.font_family(FONT_MONO))
+                    .when(mono, |d| d.font_family(mono_font.clone()))
                     .child(value),
             )
     };
@@ -336,7 +348,7 @@ pub fn render_unsupported_stage(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(FONT_MONO)
+                                .font_family(mono_font.clone())
                                 .text_size(px(TEXT_2XS))
                                 .line_height(px(LINE_2XS))
                                 .text_color(p.muted)
@@ -441,6 +453,7 @@ pub fn render_hex_stage(
     lang: Locale,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
+    let mono_font = Palette::mono_font(cx);
     let rows = hex.row_count();
     let banner = fill(
         t(lang, Key::HexBanner),
@@ -471,7 +484,7 @@ pub fn render_hex_stage(
                         .h(px(ROW_H))
                         .px(px(12.))
                         .gap(px(12.))
-                        .font_family(FONT_MONO)
+                        .font_family(mono_font.clone())
                         .text_size(px(TEXT_XS))
                         .line_height(px(LINE_XS))
                         .child(

@@ -66,20 +66,34 @@ impl Entry<'_> {
         if self.size > LIMIT || self.packed.len() > INPUT_LIMIT || cancelled(p) {
             return None;
         }
+        if self.method == 0 && self.size != self.packed.len() {
+            return None;
+        }
         *budget = budget.checked_sub(self.size.max(self.packed.len()))?;
         let mut reader: Box<dyn Read + '_> = match self.method {
             0 => Box::new(self.packed),
             8 => Box::new(flate2::read::DeflateDecoder::new(self.packed)),
             _ => return None,
         };
-        let mut bytes = vec![0; self.size];
+        let initial_cap = if self.method == 0 {
+            self.size
+        } else {
+            self.size.min(self.packed.len().saturating_mul(4).max(4096))
+        };
+        let mut bytes = Vec::with_capacity(initial_cap);
         let mut crc = flate2::Crc::new();
-        for block in bytes.chunks_mut(65536) {
+        let mut chunk = [0u8; 65536];
+        while bytes.len() < self.size {
             if cancelled(p) {
                 return None;
             }
-            reader.read_exact(block).ok()?;
-            crc.update(block);
+            let want = (self.size - bytes.len()).min(chunk.len());
+            let got = reader.read(&mut chunk[..want]).ok()?;
+            if got == 0 {
+                return None;
+            }
+            crc.update(&chunk[..got]);
+            bytes.extend_from_slice(&chunk[..got]);
         }
         (reader.read(&mut [0]).ok()? == 0 && crc.sum() as usize == self.crc).then_some(bytes)
     }
@@ -155,7 +169,25 @@ pub(super) fn extract(data: &[u8], kind: UnsupportedKind, p: Progress<'_>) -> Op
 #[derive(Default)]
 struct Book {
     names: Vec<String>,
-    strings: Vec<String>,
+    arena: String,
+    string_spans: Vec<(usize, usize)>,
+}
+
+impl Book {
+    fn push_string(&mut self, s: &str) -> Option<()> {
+        if self.string_spans.len() >= 1_000_000 || s.len() > LIMIT.checked_sub(self.arena.len())? {
+            return None;
+        }
+        let start = self.arena.len();
+        self.arena.push_str(s);
+        self.string_spans.push((start, self.arena.len()));
+        Some(())
+    }
+
+    fn get_string(&self, idx: usize) -> Option<&str> {
+        let &(start, end) = self.string_spans.get(idx)?;
+        self.arena.get(start..end)
+    }
 }
 
 fn attr(tag: &BytesStart<'_>, key: &[u8]) -> Option<String> {
@@ -174,7 +206,7 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
     let mut capture = 0;
     let mut out = String::new();
     let mut value = String::new();
-    let mut cell_type = String::new();
+    let mut cell_is_shared = false;
     let mut column = 0usize;
     let excel = matches!(kind, OfficeExcel | WpsSpreadsheet);
     loop {
@@ -205,14 +237,31 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
                     (_, b"si") if excel => value.clear(),
                     (_, b"c") if excel => {
                         value.clear();
-                        cell_type = attr(&tag, b"t")?;
-                        let reference = attr(&tag, b"r")?;
-                        let index = reference
-                            .bytes()
-                            .take_while(u8::is_ascii_uppercase)
-                            .try_fold(0usize, |n, b| {
-                                n.checked_mul(26)?.checked_add((b - b'A' + 1) as usize)
-                            })?;
+                        cell_is_shared = false;
+                        let mut index = 0usize;
+                        let mut seen_t = false;
+                        let mut seen_r = false;
+                        for a in tag.attributes() {
+                            let a = a.ok()?;
+                            match a.key.as_ref() {
+                                b"t" if !seen_t => {
+                                    seen_t = true;
+                                    cell_is_shared = a.value.as_ref() == b"s";
+                                }
+                                b"r" if !seen_r => {
+                                    seen_r = true;
+                                    index = a
+                                        .value
+                                        .iter()
+                                        .copied()
+                                        .take_while(u8::is_ascii_uppercase)
+                                        .try_fold(0usize, |n, b| {
+                                            n.checked_mul(26)?.checked_add((b - b'A' + 1) as usize)
+                                        })?;
+                                }
+                                _ => {}
+                            }
+                        }
                         let next = index.max(column + 1);
                         if next > 16384 {
                             return None;
@@ -253,14 +302,12 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
                         out.push('\n');
                     }
                     (_, b"si") if excel => {
-                        if book.strings.len() >= 1_000_000 {
-                            return None;
-                        }
-                        book.strings.push(std::mem::take(&mut value));
+                        book.push_string(&value)?;
+                        value.clear();
                     }
                     (_, b"c") if excel => {
-                        let text = if cell_type == "s" && !value.is_empty() {
-                            book.strings.get(value.trim().parse::<usize>().ok()?)?
+                        let text = if cell_is_shared && !value.is_empty() {
+                            book.get_string(value.trim().parse::<usize>().ok()?)?
                         } else {
                             &value
                         };

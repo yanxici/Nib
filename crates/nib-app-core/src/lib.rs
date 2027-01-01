@@ -14,9 +14,9 @@ pub use document::{
     Encoding, LARGE_FILE_READ_ONLY_BYTES, LARGE_MARKDOWN_SOURCE_BYTES, LargeMmapFile, LineEnding,
     LoadPhase, LoadProgress, LoadedFile, STREAM_CHUNK_BYTES, StreamEvent, decode_bytes,
     decode_bytes_checked, detect_language, is_markdown_path, load_file, load_file_with_progress,
-    normalize_stream_chunk, save_file_atomic, save_file_atomic_chunks,
+    normalize_crlf_in_place, normalize_stream_chunk, save_file_atomic, save_file_atomic_chunks,
     save_file_atomic_chunks_checked, spawn_file_stream, spawn_file_stream_with_limit,
-    text_is_representable_in,
+    text_chunks_are_representable_in, text_is_representable_in,
 };
 pub use file_tree::{FileEntry, SearchHit, list_directory, search_folder};
 pub use format::{

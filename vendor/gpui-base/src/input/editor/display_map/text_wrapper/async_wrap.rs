@@ -293,7 +293,7 @@ pub(super) struct CjkAdvances {
 }
 
 #[derive(Default)]
-struct CjkAdvanceCache(HashMap<(Font, u32), CjkAdvances>);
+struct CjkAdvanceCache(HashMap<(Font, u32, u32), CjkAdvances>);
 
 impl Global for CjkAdvanceCache {}
 
@@ -325,10 +325,11 @@ fn probe_uniform_advance(
 pub(super) fn cached_cjk_advances(
     font: &Font,
     font_size: Pixels,
+    scale_bits: u32,
     mut glyph_starts: impl FnMut(&str) -> Vec<Pixels>,
     cx: &mut App,
 ) -> CjkAdvances {
-    let key = (font.clone(), f32::from(font_size).to_bits());
+    let key = (font.clone(), f32::from(font_size).to_bits(), scale_bits);
     let cache = cx.default_global::<CjkAdvanceCache>();
     if let Some(&adv) = cache.0.get(&key) {
         return adv;

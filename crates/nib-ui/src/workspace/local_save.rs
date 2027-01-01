@@ -107,9 +107,9 @@ impl WorkspaceView {
             return;
         }
         let same = tab
-            .path
+            .normalized_path_key
             .as_ref()
-            .is_some_and(|original| normalized_path_key(original) == normalized_path_key(&path));
+            .is_some_and(|orig| orig == &normalized_path_key(&path));
         // Save As cannot bypass an overwrite guard by choosing the source path.
         if tab.is_streaming()
             || tab.is_read_only_surface()
@@ -142,18 +142,14 @@ impl WorkspaceView {
             let stamp = file_stamp(&path);
             Ok((path, stamp))
         };
-        if tab.editor_state.read(cx).text().len() <= ASYNC_LOAD_THRESHOLD_BYTES {
-            self.finish_save(intent, rev, write(), window, cx);
-        } else {
-            cx.notify();
-            cx.spawn_in(window, async move |weak, cx| {
-                let result = cx.background_spawn(async move { write() }).await;
-                let _ = weak.update_in(cx, |this, window, cx| {
-                    this.finish_save(intent, rev, result, window, cx)
-                });
-            })
-            .detach();
-        }
+        cx.notify();
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = cx.background_spawn(async move { write() }).await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.finish_save(intent, rev, result, window, cx)
+            });
+        })
+        .detach();
     }
 
     fn finish_save(
@@ -198,7 +194,7 @@ impl WorkspaceView {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            tab.path = Some(path.clone());
+            tab.set_path(Some(path.clone()));
             tab.special_state = TabSpecialState::None;
             tab.stream = None;
             tab.decode_lossy = false;
@@ -215,7 +211,7 @@ impl WorkspaceView {
         let name = tab.title.clone();
         self.invalidate_dir_for_path(&path);
         if changed_path {
-            self.persist_session();
+            self.persist_session(cx);
         }
         if changed {
             self.reject_save(Key::SavedOlderRevision, cx);

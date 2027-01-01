@@ -311,5 +311,12 @@
   "SettingsShellToggleOff": "Disable",
   "SettingsShellStatusOn": "Enabled: \"Open with Nib\" is available in right-click menus, and Nib appears in \"Open with\".",
   "SettingsShellStatusOff": "Disabled. Can be toggled anytime without administrator privileges and is cleaned up on uninstall.",
-  "SettingsShellError": "Failed to update shell menu: {detail}"
+  "SettingsShellError": "Failed to update shell menu: {detail}",
+  "GoToConfirm": "Go",
+  "CommonCancel": "Cancel",
+  "WrapPromptOverLimit": "Files over 16 MiB start with word wrap off.",
+  "WrapBudgetExceeded": "Word wrap exceeded the memory budget; reverted to horizontal scroll.",
+  "TreeTruncatedHint": "Showing first {count} items.",
+  "StatusWrapTip": "Toggle word wrap (Alt+Z)",
+  "StatusGoToTip": "Go to line (Ctrl+G)"
 }

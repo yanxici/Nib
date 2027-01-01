@@ -79,7 +79,7 @@ fn main() {
     };
     let icon_str = strip_windows_verbatim_prefix(&icon).replace('\\', "\\\\");
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.4".into());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.5".into());
     let (maj, min, pat, build) = parse_win_version(&pkg_version);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_path = out_dir.join("nib.rc");

@@ -127,15 +127,20 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
     Some((hashes as u8, strip_inline_md(cleaned)))
 }
 
-fn find_matching_paren(chars: &[char], open_pos: usize) -> Option<usize> {
+fn find_matching_paren(text: &str, open_pos: usize, scan_budget: &mut usize) -> Option<usize> {
+    let bytes = text.as_bytes();
     let mut depth = 0usize;
-    for (idx, &c) in chars.iter().enumerate().skip(open_pos) {
-        match c {
-            '(' => depth += 1,
-            ')' => {
+    for (rel, &b) in bytes[open_pos..].iter().enumerate() {
+        if *scan_budget == 0 {
+            return None;
+        }
+        *scan_budget -= 1;
+        match b {
+            b'(' => depth += 1,
+            b')' => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return Some(idx);
+                    return Some(open_pos + rel);
                 }
             }
             _ => {}
@@ -146,40 +151,60 @@ fn find_matching_paren(chars: &[char], open_pos: usize) -> Option<usize> {
 
 fn strip_inline_md(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
+    let bytes = text.as_bytes();
+    let mut cached_close: Option<Option<usize>> = None;
+    let last_paren = memchr::memrchr(b')', bytes);
+    let mut paren_budget = bytes.len().saturating_mul(2);
+    let mut i = 0usize;
+    let mut prev_alnum = false;
+    while i < bytes.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let next_i = i + ch.len_utf8();
+        match ch {
             '`' | '*' | '~' => {
-                i += 1;
+                prev_alnum = false;
+                i = next_i;
             }
             '_' => {
-                let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
-                let next_alnum = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
+                let next_alnum = text[next_i..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric);
                 if prev_alnum && next_alnum {
                     out.push('_');
                 }
-                i += 1;
+                prev_alnum = false;
+                i = next_i;
             }
             '[' => {
-                if let Some(close_b) = chars[i + 1..].iter().position(|&c| c == ']') {
-                    let close_idx = i + 1 + close_b;
-                    if close_idx + 1 < chars.len()
-                        && chars[close_idx + 1] == '('
-                        && let Some(close_p) = find_matching_paren(&chars, close_idx + 1)
-                    {
-                        let link_text: String = chars[i + 1..close_idx].iter().collect();
-                        out.push_str(&strip_inline_md(&link_text));
-                        i = close_p + 1;
-                        continue;
+                let close_opt = match cached_close {
+                    Some(Some(pos)) if pos >= next_i => Some(pos),
+                    Some(None) => None,
+                    _ => {
+                        let found = memchr::memchr(b']', &bytes[next_i..]).map(|rel| next_i + rel);
+                        cached_close = Some(found);
+                        found
                     }
+                };
+                if let Some(close_idx) = close_opt
+                    && bytes.get(close_idx + 1) == Some(&b'(')
+                    && last_paren.is_some_and(|lp| lp > close_idx + 1)
+                    && let Some(close_p) =
+                        find_matching_paren(text, close_idx + 1, &mut paren_budget)
+                {
+                    out.push_str(&strip_inline_md(&text[next_i..close_idx]));
+                    prev_alnum = false;
+                    i = close_p + 1;
+                    continue;
                 }
                 out.push('[');
-                i += 1;
+                prev_alnum = false;
+                i = next_i;
             }
             c => {
                 out.push(c);
-                i += 1;
+                prev_alnum = c.is_alphanumeric();
+                i = next_i;
             }
         }
     }

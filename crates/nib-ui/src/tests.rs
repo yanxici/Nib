@@ -416,19 +416,30 @@ fn p1_12_jump_to_heading_scrolls_read_split_and_live(cx: &mut TestAppContext) {
     for _ in 0..4 {
         draw(vcx);
     }
-    ws.read_with(vcx, |this, _| {
+    ws.read_with(vcx, |this, cx| {
+        let preview_offset = this.tabs[0]
+            .preview_state
+            .read(cx)
+            .list_state()
+            .scroll_px_offset_for_scrollbar();
         assert!(
-            this.tabs[0].read_scroll.offset().y < px(-50.),
-            "Read mode scroll offset did not advance: {:?}",
-            this.tabs[0].read_scroll.offset()
+            preview_offset.y < px(-50.),
+            "Read mode scroll offset did not advance: {preview_offset:?}"
         );
     });
 
-    // Split mode updates both editor cursor and split_scroll.
+    // Split mode updates both editor cursor and preview_state scroll.
     vcx.update(|window, cx| {
         ws.update(cx, |this, cx| {
             this.set_active_view_mode(ViewMode::Split, window, cx);
-            this.tabs[0].split_scroll.set_offset(point(px(0.), px(0.)));
+            this.tabs[0]
+                .preview_state
+                .read(cx)
+                .list_state()
+                .scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
         });
     });
     draw(vcx);
@@ -445,10 +456,14 @@ fn p1_12_jump_to_heading_scrolls_read_split_and_live(cx: &mut TestAppContext) {
             this.tabs[0].editor_state.read(cx).cursor_position().line as usize,
             heading_line - 1
         );
+        let preview_offset = this.tabs[0]
+            .preview_state
+            .read(cx)
+            .list_state()
+            .scroll_px_offset_for_scrollbar();
         assert!(
-            this.tabs[0].split_scroll.offset().y < px(-50.),
-            "Split preview scroll offset did not advance: {:?}",
-            this.tabs[0].split_scroll.offset()
+            preview_offset.y < px(-50.),
+            "Split preview scroll offset did not advance: {preview_offset:?}"
         );
     });
 

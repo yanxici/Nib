@@ -146,7 +146,9 @@ impl WindowsWindowState {
         let restore_from_minimized = None;
         let font_params = system_font_rendering_params();
         #[cfg(feature = "d3d11")]
-        let font_params = font_params.into();
+        let font_params = (&font_params).into();
+        #[cfg(not(feature = "d3d11"))]
+        let font_params = &font_params;
         let renderer = graphics.create_renderer(hwnd, font_params)?;
         let callbacks = Callbacks::default();
         let input_handler = None;

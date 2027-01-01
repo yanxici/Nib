@@ -103,7 +103,10 @@ pub fn uninstall_shell_integration() -> anyhow::Result<()> {
     }
 }
 
+const MAX_RELAY_PAYLOAD_BYTES: usize = 256 * 1024;
+
 /// Encode a list of paths into length-prefixed UTF-8 lines.
+/// Returns an empty vector if the encoded payload exceeds 256 KiB.
 pub fn encode_relay_payload(paths: &[PathBuf]) -> Vec<u8> {
     let joined = paths
         .iter()
@@ -112,7 +115,11 @@ pub fn encode_relay_payload(paths: &[PathBuf]) -> Vec<u8> {
         .collect::<Vec<_>>()
         .join("\n");
     let bytes = joined.into_bytes();
-    let mut out = (bytes.len() as u32).to_le_bytes().to_vec();
+    if bytes.len() > MAX_RELAY_PAYLOAD_BYTES {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(4 + bytes.len());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&bytes);
     out
 }
@@ -183,11 +190,11 @@ pub fn forward_paths_to_running_instance(_paths: &[PathBuf]) -> bool {
 mod windows_impl {
     use std::mem::size_of;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-        HANDLE, HLOCAL, LocalFree,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
+        GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -206,8 +213,9 @@ mod windows_impl {
         PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+        REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW,
+        RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::{
         CreateMutexW, GetCurrentProcess, OpenProcessToken, SYNCHRONIZATION_ACCESS_RIGHTS,
@@ -219,17 +227,6 @@ mod windows_impl {
         fn drop(&mut self) {
             unsafe {
                 let _ = CloseHandle(self.0);
-            }
-        }
-    }
-
-    struct LocalAllocGuard(*mut std::ffi::c_void);
-    impl Drop for LocalAllocGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = LocalFree(Some(HLOCAL(self.0)));
-                }
             }
         }
     }
@@ -306,7 +303,7 @@ mod windows_impl {
                 .as_ref()
                 .map(|v| PCWSTR(v.as_ptr()))
                 .unwrap_or(PCWSTR::null());
-            let mut ty = REG_SZ;
+            let mut ty = REG_VALUE_TYPE(0);
             let mut size = 0u32;
             let rc = RegQueryValueExW(
                 key_guard.0,
@@ -316,7 +313,11 @@ mod windows_impl {
                 None,
                 Some(&mut size),
             );
-            if rc.0 != 0 || size < 2 || !size.is_multiple_of(2) {
+            if rc.0 != 0
+                || (ty != REG_SZ && ty != REG_EXPAND_SZ)
+                || size < 2
+                || !size.is_multiple_of(2)
+            {
                 return None;
             }
             let mut buf = vec![0u16; (size / 2) as usize];
@@ -328,7 +329,7 @@ mod windows_impl {
                 Some(buf.as_mut_ptr() as *mut u8),
                 Some(&mut size),
             );
-            if rc.0 != 0 {
+            if rc.0 != 0 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
                 return None;
             }
             Some(
@@ -348,7 +349,14 @@ mod windows_impl {
         Ok(())
     }
 
-    fn current_user_sid_string() -> anyhow::Result<String> {
+    struct ImmutableSd(*mut std::ffi::c_void);
+    // SAFETY: The self-relative SECURITY_DESCRIPTOR allocated by
+    // ConvertStringSecurityDescriptorToSecurityDescriptorW is never mutated
+    // or freed for the lifetime of the process.
+    unsafe impl Send for ImmutableSd {}
+    unsafe impl Sync for ImmutableSd {}
+
+    fn query_current_user_sid_string() -> anyhow::Result<String> {
         unsafe {
             let mut token = HANDLE::default();
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
@@ -375,25 +383,45 @@ mod windows_impl {
         }
     }
 
-    fn pipe_full_path() -> String {
-        let sid = current_user_sid_string().unwrap_or_else(|_| "fallback".into());
-        format!(r"\\.\pipe\Nib.SingleInstance.{sid}")
+    fn current_user_sid_string() -> anyhow::Result<&'static str> {
+        static USER_SID: OnceLock<Option<String>> = OnceLock::new();
+        USER_SID
+            .get_or_init(|| query_current_user_sid_string().ok())
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("failed to query current user SID"))
     }
 
-    fn create_user_only_pipe(pipe_path: &str) -> anyhow::Result<HANDLE> {
-        unsafe {
-            let sddl = wide(&format!("D:P(A;;GA;;;{})", current_user_sid_string()?));
+    fn user_only_security_descriptor() -> anyhow::Result<*mut std::ffi::c_void> {
+        static USER_SD: OnceLock<Option<ImmutableSd>> = OnceLock::new();
+        let entry = USER_SD.get_or_init(|| unsafe {
+            let sid = current_user_sid_string().ok()?;
+            let sddl = wide(&format!("D:P(A;;GA;;;{sid})"));
             let mut sd: PSECURITY_DESCRIPTOR = PSECURITY_DESCRIPTOR::default();
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR(sddl.as_ptr()),
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
-            )?;
-            let sd_guard = LocalAllocGuard(sd.0 as *mut _);
+            )
+            .ok()?;
+            Some(ImmutableSd(sd.0))
+        });
+        entry.as_ref().map(|sd| sd.0).ok_or_else(|| {
+            anyhow::anyhow!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")
+        })
+    }
+
+    fn pipe_full_path() -> String {
+        let sid = current_user_sid_string().unwrap_or("fallback");
+        format!(r"\\.\pipe\Nib.SingleInstance.{sid}")
+    }
+
+    fn create_user_only_pipe(pipe_path: &str) -> anyhow::Result<HANDLE> {
+        unsafe {
+            let sd_ptr = user_only_security_descriptor()?;
             let sa = SECURITY_ATTRIBUTES {
                 nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd_guard.0,
+                lpSecurityDescriptor: sd_ptr,
                 bInheritHandle: false.into(),
             };
             let path_w = wide(pipe_path);
@@ -471,60 +499,61 @@ mod windows_impl {
                 }
             };
             let h = HandleGuard(handle);
-            let connected = unsafe { ConnectNamedPipe(h.0, None) };
-            if connected.is_err() {
-                let err = unsafe { windows::Win32::Foundation::GetLastError() };
-                if err != ERROR_PIPE_CONNECTED {
-                    unsafe {
-                        let _ = DisconnectNamedPipe(h.0);
-                    }
-                    continue;
-                }
-            }
-            let mut payload = Vec::new();
-            let mut tmp = [0u8; 8192];
-            let mut expected: Option<usize> = None;
+            // Reuse the resident pipe instance across connections to eliminate close/recreate gaps.
             loop {
-                let mut read = 0u32;
-                let r = unsafe { ReadFile(h.0, Some(&mut tmp), Some(&mut read), None) };
-                if r.is_err() || read == 0 {
-                    break;
+                let connected = unsafe { ConnectNamedPipe(h.0, None) };
+                if connected.is_err() {
+                    let err = unsafe { windows::Win32::Foundation::GetLastError() };
+                    if err != ERROR_PIPE_CONNECTED {
+                        unsafe {
+                            let _ = DisconnectNamedPipe(h.0);
+                        }
+                        break;
+                    }
                 }
-                payload.extend_from_slice(&tmp[..read as usize]);
-                if expected.is_none() && payload.len() >= 4 {
-                    expected =
-                        Some(
-                            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                                as usize,
-                        );
-                    if expected.unwrap() > 256 * 1024 {
+                let mut payload = Vec::new();
+                let mut tmp = [0u8; 8192];
+                let mut expected: Option<usize> = None;
+                loop {
+                    let mut read = 0u32;
+                    let r = unsafe { ReadFile(h.0, Some(&mut tmp), Some(&mut read), None) };
+                    if r.is_err() || read == 0 {
+                        break;
+                    }
+                    payload.extend_from_slice(&tmp[..read as usize]);
+                    if expected.is_none() && payload.len() >= 4 {
+                        expected = Some(u32::from_le_bytes([
+                            payload[0], payload[1], payload[2], payload[3],
+                        ]) as usize);
+                        if expected.unwrap() > super::MAX_RELAY_PAYLOAD_BYTES {
+                            payload.clear();
+                            break;
+                        }
+                    }
+                    if let Some(len) = expected
+                        && payload.len() >= 4 + len
+                    {
+                        payload.truncate(4 + len);
+                        break;
+                    }
+                    if payload.len() >= super::MAX_RELAY_PAYLOAD_BYTES + 4 {
                         payload.clear();
                         break;
                     }
                 }
-                if let Some(len) = expected
-                    && payload.len() >= 4 + len
+                // Signal the client we finished reading so its ack never hangs.
+                let dummy = [1u8];
+                let mut written = 0u32;
+                unsafe {
+                    let _ = WriteFile(h.0, Some(&dummy), Some(&mut written), None);
+                    let _ = FlushFileBuffers(h.0);
+                    let _ = DisconnectNamedPipe(h.0);
+                }
+                if let Some(paths) = super::decode_relay_payload(&payload)
+                    && !paths.is_empty()
                 {
-                    payload.truncate(4 + len);
-                    break;
+                    callback(paths);
                 }
-                if payload.len() >= 256 * 1024 + 4 {
-                    payload.clear();
-                    break;
-                }
-            }
-            // Signal the client we finished reading so its ack never hangs.
-            let dummy = [1u8];
-            let mut written = 0u32;
-            unsafe {
-                let _ = WriteFile(h.0, Some(&dummy), Some(&mut written), None);
-                let _ = FlushFileBuffers(h.0);
-                let _ = DisconnectNamedPipe(h.0);
-            }
-            if let Some(paths) = super::decode_relay_payload(&payload)
-                && !paths.is_empty()
-            {
-                callback(paths);
             }
         }
     }
@@ -560,26 +589,52 @@ mod windows_impl {
                 }
             }
 
-            if !WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), 1500).as_bool() {
-                return false;
-            }
-            let handle = CreateFileW(
-                PCWSTR(pipe_w.as_ptr()),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                FILE_SHARE_MODE(0),
-                None,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                None,
-            );
-            let Ok(handle) = handle else { return false };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+            let handle = loop {
+                match CreateFileW(
+                    PCWSTR(pipe_w.as_ptr()),
+                    GENERIC_READ.0 | GENERIC_WRITE.0,
+                    FILE_SHARE_MODE(0),
+                    None,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    None,
+                ) {
+                    Ok(h) => break h,
+                    Err(_) => {
+                        let err = windows::Win32::Foundation::GetLastError();
+                        let now = std::time::Instant::now();
+                        if now >= deadline
+                            || (err != ERROR_PIPE_BUSY && err != ERROR_FILE_NOT_FOUND)
+                        {
+                            return false;
+                        }
+                        let wait_ms = deadline
+                            .saturating_duration_since(now)
+                            .as_millis()
+                            .clamp(20, 500) as u32;
+                        if err == ERROR_PIPE_BUSY {
+                            let _ = WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), wait_ms);
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                    }
+                }
+            };
             let h = HandleGuard(handle);
             let payload = super::encode_relay_payload(paths);
-            let mut written = 0u32;
-            if WriteFile(h.0, Some(&payload), Some(&mut written), None).is_err()
-                || written as usize != payload.len()
-            {
+            if payload.is_empty() {
                 return false;
+            }
+            let mut offset = 0usize;
+            while offset < payload.len() {
+                let mut written = 0u32;
+                if WriteFile(h.0, Some(&payload[offset..]), Some(&mut written), None).is_err()
+                    || written == 0
+                {
+                    return false;
+                }
+                offset += written as usize;
             }
             let _ = FlushFileBuffers(h.0);
             let mut ack = [0u8; 1];
@@ -623,5 +678,52 @@ mod windows_ipc_tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("ipc timeout");
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn named_pipe_relay_handles_concurrent_burst() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pipe_name = format!(
+            r"\\.\pipe\Nib.SingleInstance.Burst.{}.{}",
+            std::process::id(),
+            stamp
+        );
+        let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+        super::windows_impl::start_ipc_server_with_identity(pipe_name.clone(), false, move |p| {
+            let _ = tx.send(p);
+        });
+        std::thread::sleep(Duration::from_millis(150));
+
+        let n = 6;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let pipe = pipe_name.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let p = vec![PathBuf::from(format!(r"D:\burst\文件_{i}.md"))];
+                b.wait();
+                super::windows_impl::forward_paths_to_named_pipe(&pipe, false, &p)
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap(), "concurrent relay client failed");
+        }
+        let mut got = Vec::new();
+        for _ in 0..n {
+            got.extend(
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("burst timeout"),
+            );
+        }
+        got.sort();
+        let mut expected: Vec<PathBuf> = (0..n)
+            .map(|i| PathBuf::from(format!(r"D:\burst\文件_{i}.md")))
+            .collect();
+        expected.sort();
+        assert_eq!(got, expected);
     }
 }

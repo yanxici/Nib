@@ -200,27 +200,49 @@ impl Buffer {
 fn scan_line_starts(rope: &Rope) -> (Vec<usize>, usize) {
     let mut starts = Vec::with_capacity(rope.len_lines() + 1);
     starts.push(0);
-    let mut char_offset = 0;
+    let mut char_offset = 0usize;
     let mut line_chars = 0usize;
     let mut max_line_chars = 0usize;
     let mut prev_cr = false;
     for chunk in rope.chunks() {
-        for ch in chunk.chars() {
-            char_offset += 1;
-            if ch == '\n' {
-                let effective = if prev_cr {
-                    line_chars.saturating_sub(1)
-                } else {
-                    line_chars
-                };
-                max_line_chars = max_line_chars.max(effective);
-                starts.push(char_offset);
-                line_chars = 0;
-                prev_cr = false;
+        let bytes = chunk.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = memchr::memchr(b'\n', &bytes[pos..]) {
+            let lf = pos + rel;
+            let seg = &chunk[pos..lf];
+            let seg_chars = if seg.is_ascii() {
+                seg.len()
             } else {
-                line_chars += 1;
-                prev_cr = ch == '\r';
-            }
+                seg.chars().count()
+            };
+            let ends_cr = if lf > pos {
+                bytes[lf - 1] == b'\r'
+            } else {
+                prev_cr
+            };
+            line_chars += seg_chars;
+            char_offset += seg_chars + 1;
+            let effective = if ends_cr {
+                line_chars.saturating_sub(1)
+            } else {
+                line_chars
+            };
+            max_line_chars = max_line_chars.max(effective);
+            starts.push(char_offset);
+            line_chars = 0;
+            prev_cr = false;
+            pos = lf + 1;
+        }
+        if pos < bytes.len() {
+            let seg = &chunk[pos..];
+            let seg_chars = if seg.is_ascii() {
+                seg.len()
+            } else {
+                seg.chars().count()
+            };
+            line_chars += seg_chars;
+            char_offset += seg_chars;
+            prev_cr = bytes[bytes.len() - 1] == b'\r';
         }
     }
     let last_line_chars = if prev_cr {
@@ -233,7 +255,10 @@ fn scan_line_starts(rope: &Rope) -> (Vec<usize>, usize) {
 
 impl fmt::Display for Buffer {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.rope.to_string())
+        for chunk in self.rope.chunks() {
+            formatter.write_str(chunk)?;
+        }
+        Ok(())
     }
 }
 

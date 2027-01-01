@@ -311,5 +311,12 @@
   "SettingsShellToggleOff": "关闭右键菜单",
   "SettingsShellStatusOn": "已启用：右键文件可看到「用 Nib 打开」，「打开方式」中也已列出 Nib。",
   "SettingsShellStatusOff": "未启用：开启后无需管理员权限即可生效，卸载或关闭时会自动清理。",
-  "SettingsShellError": "右键菜单设置失败：{detail}"
+  "SettingsShellError": "右键菜单设置失败：{detail}",
+  "GoToConfirm": "跳转",
+  "CommonCancel": "取消",
+  "WrapPromptOverLimit": "文件超过 16 MiB，默认不自动换行。",
+  "WrapBudgetExceeded": "换行内存超出预算，已恢复横向滚动。",
+  "TreeTruncatedHint": "结果过多，仅显示前 {count} 项。",
+  "StatusWrapTip": "切换自动换行 (Alt+Z)",
+  "StatusGoToTip": "跳转到行 (Ctrl+G)"
 }

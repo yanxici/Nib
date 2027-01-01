@@ -1595,7 +1595,9 @@ impl<M: InputModeKind> InputBaseState<M> {
                 cx,
             );
             this.update_fold_candidates_incremental(&range, tail);
-            if let Some(diagnostics) = this.mode.diagnostics_mut() {
+            if let Some(diagnostics) = this.mode.diagnostics_mut()
+                && !diagnostics.is_empty()
+            {
                 diagnostics.reset(&this.text);
             }
             M::refresh_language_features(this, window, cx);

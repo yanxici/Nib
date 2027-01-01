@@ -3,16 +3,16 @@ mod notepad_features;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(not(test))]
 use nib_app_core::auto_check_disabled_by_env;
 use nib_app_core::{
     ASYNC_LOAD_THRESHOLD_BYTES, CheckOutcome, DISABLE_SYNTAX_HIGHLIGHT_BYTES, FileEntry,
-    HexInspector, LARGE_FILE_READ_ONLY_BYTES, LargeMmapFile, LoadPhase, LoadProgress, LoadedFile,
-    NameError, NibSettings, PreparedUpdate, ReleaseInfo, SearchHit, SessionState, StreamEvent,
+    HexInspector, LARGE_FILE_READ_ONLY_BYTES, LoadPhase, LoadProgress, LoadedFile, NameError,
+    NibSettings, PreparedUpdate, ReleaseInfo, SearchHit, SessionState, StreamEvent,
     UnsupportedFileInfo, UpdateError, ViewMode, check_latest_release, create_dir_in,
     create_file_in, delete_entry_to_trash, download_and_verify, inspect_file,
     is_extractable_document_kind, launch_prepared_update, list_directory, load_file,
@@ -28,7 +28,7 @@ use nib_ui_kit::{
     motion,
     primitives::{BadgeTone, ambient_backdrop, badge_pill, surface_card},
     shortcuts::{ActionId, Bindings, Chord, SHORTCUTS, effective},
-    theme::{LINE_XS, Palette, RADIUS_MD, TEXT_XS},
+    theme::{LINE_XS, Palette, RADIUS_MD, TEXT_XS, alpha},
     ui_kit::*,
 };
 
@@ -152,6 +152,15 @@ pub struct WorkspaceView {
     folder_search: Option<FolderSearch>,
     pub find_input: Entity<InputState>,
     pub replace_input: Entity<InputState>,
+    find_debounce_task: Option<Task<()>>,
+    settings_save_gen: Arc<AtomicU64>,
+    settings_save_dirty: bool,
+    settings_save_task: Option<Task<()>>,
+    settings_save_lock: Arc<Mutex<()>>,
+    session_save_gen: Arc<AtomicU64>,
+    session_save_dirty: bool,
+    session_save_task: Option<Task<()>>,
+    session_save_lock: Arc<Mutex<()>>,
     pub tab_scroll: ScrollHandle,
     pub resize_drag_start: Option<(f32, f32)>,
     pub context_menu: Option<ContextMenuState>,
@@ -229,8 +238,20 @@ impl WorkspaceView {
                 &find_input,
                 window,
                 |this, _, ev: &InputEvent, window, cx| match ev {
-                    InputEvent::Change => this.refresh_find_matches_in(Some(window), cx),
+                    InputEvent::Change => {
+                        this.find_debounce_task =
+                            Some(cx.spawn_in(window, async move |weak, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(100))
+                                    .await;
+                                let _ = weak.update_in(cx, |this, window, cx| {
+                                    this.find_debounce_task = None;
+                                    this.refresh_find_matches_in(Some(window), cx);
+                                });
+                            }));
+                    }
                     InputEvent::PressEnter { shift, .. } => {
+                        this.find_debounce_task = None;
                         this.step_find_match(if *shift { -1 } else { 1 }, window, cx);
                     }
                     _ => {}
@@ -284,6 +305,15 @@ impl WorkspaceView {
             folder_search: None,
             find_input,
             replace_input,
+            find_debounce_task: None,
+            settings_save_gen: Arc::new(AtomicU64::new(0)),
+            settings_save_dirty: false,
+            settings_save_task: None,
+            settings_save_lock: Arc::new(Mutex::new(())),
+            session_save_gen: Arc::new(AtomicU64::new(0)),
+            session_save_dirty: false,
+            session_save_task: None,
+            session_save_lock: Arc::new(Mutex::new(())),
             tab_scroll: ScrollHandle::default(),
             resize_drag_start: None,
             context_menu: None,
@@ -496,7 +526,11 @@ impl WorkspaceView {
 
     fn refresh_dir_cache_silent(&mut self, cx: &mut Context<Self>) {
         self.tree_revision = self.tree_revision.wrapping_add(1);
-        self.start_folder_search(false, cx);
+        if self.left_panel == Some(LeftPanel::Search)
+            || !self.folder_search_input.read(cx).value().trim().is_empty()
+        {
+            self.start_folder_search(false, cx);
+        }
         self.cached_dirs.clear();
         let Some(root) = self.session.workspace_folder.clone() else {
             return;
@@ -966,7 +1000,7 @@ impl WorkspaceView {
         }
         #[derive(Clone)]
         enum ReleaseKind {
-            Large,
+            Large(u64),
             Hex(UnsupportedFileInfo),
             Loading(u64),
         }
@@ -993,9 +1027,8 @@ impl WorkspaceView {
                 tab.exit_hex_inspect();
                 released.push((tab.id, ReleaseKind::Hex(info)));
             }
-            if tab.large_file.is_some() {
-                tab.large_file = None;
-                released.push((tab.id, ReleaseKind::Large));
+            if let Some(mmap) = tab.large_file.take() {
+                released.push((tab.id, ReleaseKind::Large(mmap.byte_len() as u64)));
             }
         }
 
@@ -1011,14 +1044,15 @@ impl WorkspaceView {
                 self.session
                     .recent_files
                     .retain(|rf| !path_matches_or_inside(rf, &path));
-                self.persist_session();
+                self.persist_session(cx);
                 self.refresh_dir_cache(cx);
                 let msg = fill(t(self.locale(), Key::ToastDeleted), &[("name", &name)]);
                 self.show_toast(msg, false, cx);
             }
             Err(err) => {
                 // Delete failed: keep all open (including dirty) tabs and restore released handles.
-                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>)> = Vec::new();
+                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>, Option<usize>)> =
+                    Vec::new();
                 for (tab_id, kind) in released {
                     let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
                         continue;
@@ -1027,10 +1061,13 @@ impl WorkspaceView {
                         continue;
                     };
                     match kind {
-                        ReleaseKind::Large => {
-                            if let Ok(mmap) = LargeMmapFile::open(&p) {
-                                tab.large_file = Some(Arc::new(mmap));
-                            }
+                        ReleaseKind::Large(byte_len) => {
+                            let progress = LoadProgress::new(byte_len);
+                            tab.special_state = TabSpecialState::Loading {
+                                byte_len,
+                                progress: progress.clone(),
+                            };
+                            restart_loads.push((tab_id, p, progress, Some(0)));
                         }
                         ReleaseKind::Hex(info) => {
                             if let Ok(hex) = HexInspector::open(&p) {
@@ -1047,12 +1084,17 @@ impl WorkspaceView {
                                 byte_len,
                                 progress: progress.clone(),
                             };
-                            restart_loads.push((tab_id, p, progress));
+                            restart_loads.push((tab_id, p, progress, None));
                         }
                     }
                 }
-                for (tab_id, p, progress) in restart_loads {
-                    self.spawn_stream_load(tab_id, p, progress, window, cx);
+                for (tab_id, p, progress, limit) in restart_loads {
+                    match limit {
+                        Some(l) => {
+                            self.spawn_stream_load_with_limit(tab_id, p, progress, l, window, cx)
+                        }
+                        None => self.spawn_stream_load(tab_id, p, progress, window, cx),
+                    }
                 }
                 let msg = fill(
                     t(self.locale(), Key::ToastOpError),
@@ -1083,7 +1125,7 @@ impl WorkspaceView {
         }
         #[derive(Clone)]
         enum Reattach {
-            Large,
+            Large(u64),
             Hex(UnsupportedFileInfo),
             Loading(u64),
         }
@@ -1107,9 +1149,8 @@ impl WorkspaceView {
                 tab.exit_hex_inspect();
                 reattach.push((tab.id, Reattach::Hex(info)));
             }
-            if tab.large_file.is_some() {
-                tab.large_file = None;
-                reattach.push((tab.id, Reattach::Large));
+            if let Some(mmap) = tab.large_file.take() {
+                reattach.push((tab.id, Reattach::Large(mmap.byte_len() as u64)));
             }
         }
 
@@ -1123,12 +1164,13 @@ impl WorkspaceView {
                         continue;
                     }
                     let updated = rebase_path(&p, old_path, &new_path);
-                    tab.path = Some(updated.clone());
+                    tab.set_path(Some(updated.clone()));
                     if let Some(name) = updated.file_name() {
                         tab.title = name.to_string_lossy().into_owned();
                     }
                 }
-                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>)> = Vec::new();
+                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>, Option<usize>)> =
+                    Vec::new();
                 for (tab_id, kind) in reattach {
                     let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
                         continue;
@@ -1137,10 +1179,13 @@ impl WorkspaceView {
                         continue;
                     };
                     match kind {
-                        Reattach::Large => {
-                            if let Ok(mmap) = LargeMmapFile::open(&p) {
-                                tab.large_file = Some(Arc::new(mmap));
-                            }
+                        Reattach::Large(byte_len) => {
+                            let progress = LoadProgress::new(byte_len);
+                            tab.special_state = TabSpecialState::Loading {
+                                byte_len,
+                                progress: progress.clone(),
+                            };
+                            restart_loads.push((tab_id, p, progress, Some(0)));
                         }
                         Reattach::Hex(info) => match HexInspector::open(&p) {
                             Ok(hex) => {
@@ -1158,12 +1203,17 @@ impl WorkspaceView {
                                 byte_len,
                                 progress: progress.clone(),
                             };
-                            restart_loads.push((tab_id, p, progress));
+                            restart_loads.push((tab_id, p, progress, None));
                         }
                     }
                 }
-                for (tab_id, p, progress) in restart_loads {
-                    self.spawn_stream_load(tab_id, p, progress, window, cx);
+                for (tab_id, p, progress, limit) in restart_loads {
+                    match limit {
+                        Some(l) => {
+                            self.spawn_stream_load_with_limit(tab_id, p, progress, l, window, cx)
+                        }
+                        None => self.spawn_stream_load(tab_id, p, progress, window, cx),
+                    }
                 }
                 let rebased_dirs: Vec<PathBuf> = self
                     .expanded_dirs
@@ -1181,7 +1231,7 @@ impl WorkspaceView {
                         *rf = rebase_path(rf, old_path, &new_path);
                     }
                 }
-                self.persist_session();
+                self.persist_session(cx);
                 self.refresh_dir_cache(cx);
                 let name = new_name.trim().to_owned();
                 let msg = fill(t(self.locale(), Key::ToastRenamed), &[("name", &name)]);
@@ -1189,7 +1239,8 @@ impl WorkspaceView {
             }
             Err(err) => {
                 // Rename failed; restore handles against the unchanged original path.
-                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>)> = Vec::new();
+                let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>, Option<usize>)> =
+                    Vec::new();
                 for (tab_id, kind) in reattach {
                     let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
                         continue;
@@ -1198,10 +1249,13 @@ impl WorkspaceView {
                         continue;
                     };
                     match kind {
-                        Reattach::Large => {
-                            if let Ok(mmap) = LargeMmapFile::open(&p) {
-                                tab.large_file = Some(Arc::new(mmap));
-                            }
+                        Reattach::Large(byte_len) => {
+                            let progress = LoadProgress::new(byte_len);
+                            tab.special_state = TabSpecialState::Loading {
+                                byte_len,
+                                progress: progress.clone(),
+                            };
+                            restart_loads.push((tab_id, p, progress, Some(0)));
                         }
                         Reattach::Hex(info) => {
                             if let Ok(hex) = HexInspector::open(&p) {
@@ -1218,12 +1272,17 @@ impl WorkspaceView {
                                 byte_len,
                                 progress: progress.clone(),
                             };
-                            restart_loads.push((tab_id, p, progress));
+                            restart_loads.push((tab_id, p, progress, None));
                         }
                     }
                 }
-                for (tab_id, p, progress) in restart_loads {
-                    self.spawn_stream_load(tab_id, p, progress, window, cx);
+                for (tab_id, p, progress, limit) in restart_loads {
+                    match limit {
+                        Some(l) => {
+                            self.spawn_stream_load_with_limit(tab_id, p, progress, l, window, cx)
+                        }
+                        None => self.spawn_stream_load(tab_id, p, progress, window, cx),
+                    }
                 }
                 let msg = fill(
                     t(self.locale(), Key::ToastOpError),
@@ -1318,7 +1377,7 @@ impl WorkspaceView {
         if let Some(existing) = self
             .tabs
             .iter()
-            .position(|t| t.path.as_deref().map(normalized_path_key).as_ref() == Some(&key))
+            .position(|t| t.normalized_path_key.as_ref() == Some(&key))
         {
             self.select_tab(existing, window, cx);
             return true;
@@ -1352,7 +1411,7 @@ impl WorkspaceView {
                 self.session.workspace_folder = Some(parent.to_path_buf());
                 self.refresh_dir_cache_silent(cx);
             }
-            self.persist_session();
+            self.persist_session(cx);
             self.spawn_stream_load(id, path, progress, window, cx);
             cx.notify();
             return true;
@@ -1400,7 +1459,7 @@ impl WorkspaceView {
             self.session.workspace_folder = Some(parent.to_path_buf());
             self.refresh_dir_cache_silent(cx);
         }
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
         true
     }
@@ -1414,22 +1473,38 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let limit = editable_limit(&self.tabs, tab_id, cx);
+        self.spawn_stream_load_with_limit(tab_id, path, progress, limit, window, cx);
+    }
+
+    fn spawn_stream_load_with_limit(
+        &mut self,
+        tab_id: u64,
+        path: PathBuf,
+        progress: Arc<LoadProgress>,
+        limit: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.budget_read_only = progress.total() > limit as u64
+            tab.budget_read_only = limit > 0
+                && progress.total() > limit as u64
                 && progress.total() <= LARGE_FILE_READ_ONLY_BYTES as u64;
         }
         let mut rx = spawn_file_stream_with_limit(path, progress.clone(), limit);
         cx.spawn_in(window, async move |weak, cx| {
-            // Keep the loading progress bar animating smoothly while waiting for the first
-            // event (e.g. mmap indexing or large WPS/Office text extraction).
+            // Shimmer is driven by `file_views::loading_phase`; only notify here when
+            // the load phase changes or progress advances by >= 1% (at most every 100ms).
             let tick_progress = progress.clone();
             let weak_tick = weak.clone();
             let first_arrived = Arc::new(AtomicBool::new(false));
             let first_arrived_tick = first_arrived.clone();
             let ticker = cx.spawn(async move |cx| {
+                let mut last_phase = tick_progress.phase();
+                let mut last_pct = (tick_progress.fraction() * 100.0).floor() as i32;
+                let mut last_notify = cx.background_executor().now();
                 loop {
                     cx.background_executor()
-                        .timer(Duration::from_millis(33))
+                        .timer(Duration::from_millis(100))
                         .await;
                     if first_arrived_tick.load(Ordering::Relaxed)
                         || tick_progress.is_cancelled()
@@ -1437,8 +1512,19 @@ impl WorkspaceView {
                     {
                         break;
                     }
-                    if weak_tick.update_in(cx, |_, _, cx| cx.notify()).is_err() {
-                        break;
+                    let phase = tick_progress.phase();
+                    let pct = (tick_progress.fraction() * 100.0).floor() as i32;
+                    let now = cx.background_executor().now();
+                    let phase_changed = phase != last_phase;
+                    let pct_jumped = (pct - last_pct).abs() >= 1
+                        && now.saturating_duration_since(last_notify) >= Duration::from_millis(100);
+                    if phase_changed || pct_jumped {
+                        last_phase = phase;
+                        last_pct = pct;
+                        last_notify = now;
+                        if weak_tick.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                            break;
+                        }
                     }
                 }
             });
@@ -1448,10 +1534,10 @@ impl WorkspaceView {
                         let mut batch = Vec::new();
                         if let Ok(first) = rx.recv() {
                             batch.push(first);
-                            // Publish the first screen immediately. Bound subsequent UI
-                            // turns even when local SSD reads outrun rendering.
+                            // Publish the first screen immediately. Coalesce subsequent
+                            // ready chunks so the UI thread stays responsive to input.
                             if matches!(batch[0], StreamEvent::Chunk { .. }) {
-                                while batch.len() < 8
+                                while batch.len() < 32
                                     && let Ok(ev) = rx.try_recv()
                                 {
                                     batch.push(ev);
@@ -1479,7 +1565,7 @@ impl WorkspaceView {
                     break;
                 }
                 cx.background_executor()
-                    .timer(Duration::from_millis(1))
+                    .timer(Duration::from_millis(16))
                     .await;
             }
             drop(ticker);
@@ -1510,7 +1596,7 @@ impl WorkspaceView {
         if idx < self.tabs.len() && self.tabs[idx].id == tab_id {
             self.tabs[idx] = tab;
         }
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -1702,7 +1788,7 @@ impl WorkspaceView {
         if self.find_open {
             self.refresh_find_matches(cx);
         }
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -1748,7 +1834,7 @@ impl WorkspaceView {
                 }
             }
         };
-        self.persist_session();
+        self.persist_session(cx);
         cx.notify();
     }
 
@@ -1773,6 +1859,7 @@ impl WorkspaceView {
             return false;
         }
         if self.closing_confirmed {
+            self.flush_pending_saves_sync();
             return true;
         }
         // A direct window close cancels any pending update install or confirmation modal.
@@ -1794,6 +1881,7 @@ impl WorkspaceView {
             cx.notify();
             false
         } else {
+            self.flush_pending_saves_sync();
             true
         }
     }
@@ -1823,6 +1911,7 @@ impl WorkspaceView {
             if let Some(prepared) = self.pending_install_update.take() {
                 self.launch_update_and_close(prepared, window, cx);
             } else {
+                self.flush_pending_saves_sync();
                 self.closing_confirmed = true;
                 window.remove_window();
             }
@@ -1910,7 +1999,7 @@ impl WorkspaceView {
                 tab.ensure_derived_synced(cx);
             }
         }
-        let _ = self.settings.save();
+        self.save_settings_async(cx);
         cx.notify();
     }
 
@@ -1944,7 +2033,10 @@ impl WorkspaceView {
         self.replace_input.update(cx, |st, cx| {
             st.set_placeholder(t(lang, Key::ReplacePlaceholder), window, cx)
         });
-        let _ = self.settings.save();
+        self.go_to_input.update(cx, |st, cx| {
+            st.set_placeholder(t(lang, Key::GoToPlaceholder), window, cx)
+        });
+        self.save_settings_async(cx);
         cx.notify();
     }
 
@@ -1988,7 +2080,7 @@ impl WorkspaceView {
                 this.refresh_dir_cache_silent(cx);
                 this.left_panel = Some(LeftPanel::Files);
                 this.settings.sidebar_open = true;
-                this.persist_session();
+                this.persist_session(cx);
                 cx.notify();
             });
         })
@@ -2055,7 +2147,12 @@ impl WorkspaceView {
             let Ok(Ok(Some(path))) = picker.await else {
                 return;
             };
-            let write_res = std::fs::write(&path, html.as_bytes());
+            let (path, write_res) = cx
+                .background_spawn(async move {
+                    let res = std::fs::write(&path, html.as_bytes());
+                    (path, res)
+                })
+                .await;
             let _ = weak.update(cx, |this, cx| match write_res {
                 Ok(()) => {
                     this.invalidate_dir_for_path(&path);
@@ -2158,13 +2255,38 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let pos = tab.editor_state.read(cx).cursor_position();
-        let line_idx = pos.line as usize;
-        let updated = toggle_heading_at_line(&tab.content, line_idx, level);
-        tab.set_content(updated, true, window, cx);
-        tab.editor_state.update(cx, |ed, cx| {
-            ed.set_cursor_position(Position::new(pos.line, 0), window, cx);
-        });
+        let (pos, line_edit) = {
+            let ed = tab.editor_state.read(cx);
+            let pos = ed.cursor_position();
+            let text = ed.text();
+            let line_idx = pos.line as usize;
+            let lines_len = text.lines_len();
+            let edit = if line_idx < lines_len {
+                let start = text.line_start_offset(line_idx);
+                let raw = text.slice_lines(line_idx..line_idx + 1).to_string();
+                let trimmed = raw.trim_end_matches('\n');
+                let body = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+                let body_end = start + body.len();
+                let toggled = toggle_heading_line(body, level);
+                (toggled != body).then_some((start..body_end, toggled))
+            } else {
+                None
+            };
+            (pos, edit)
+        };
+        if let Some((range, replacement)) = line_edit {
+            tab.editor_state.update(cx, |ed, cx| {
+                ed.set_selected_range(range, cx);
+                ed.replace(replacement, window, cx);
+                ed.set_cursor_position(Position::new(pos.line, 0), window, cx);
+            });
+            tab.pull_from_editor(cx);
+            tab.ensure_derived_synced(cx);
+        } else {
+            tab.editor_state.update(cx, |ed, cx| {
+                ed.set_cursor_position(Position::new(pos.line, 0), window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -2204,12 +2326,20 @@ impl WorkspaceView {
             }
             return;
         }
-        let sel_range = tab.editor_state.read(cx).selected_range();
-        let sel = tab.content.get(sel_range).unwrap_or("").to_owned();
-        let snippet = if sel.is_empty() {
-            format!("{prefix}{}{suffix}", t(lang, Key::MdWrapPlaceholder))
-        } else {
-            wrap_inline(&sel, prefix, suffix)
+        let snippet = {
+            let ed = tab.editor_state.read(cx);
+            let sel_range = ed.selected_range();
+            let sel = ed
+                .text()
+                .try_slice(sel_range)
+                .ok()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if sel.is_empty() {
+                format!("{prefix}{}{suffix}", t(lang, Key::MdWrapPlaceholder))
+            } else {
+                wrap_inline(&sel, prefix, suffix)
+            }
         };
         tab.editor_state.update(cx, |ed, cx| {
             ed.replace(snippet, window, cx);
@@ -2241,16 +2371,37 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let mut updated = tab.content.clone();
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
-        }
-        updated.push_str(snippet);
-        tab.set_content(updated, true, window, cx);
+        let (end, insert_text) = {
+            let text = tab.editor_state.read(cx).text();
+            let end = text.len();
+            let needs_nl = end > 0
+                && !text
+                    .try_slice(end.saturating_sub(1)..end)
+                    .ok()
+                    .is_some_and(|s| s == "\n");
+            let mut buf = String::with_capacity(snippet.len() + usize::from(needs_nl));
+            if needs_nl {
+                buf.push('\n');
+            }
+            buf.push_str(snippet);
+            (end, buf)
+        };
+        tab.editor_state.update(cx, |ed, cx| {
+            ed.set_selected_range(end..end, cx);
+            ed.replace(insert_text, window, cx);
+        });
+        tab.pull_from_editor(cx);
+        tab.ensure_derived_synced(cx);
         cx.notify();
     }
 
     pub fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .active_tab()
+            .is_none_or(|tab| tab.is_read_only_surface())
+        {
+            return;
+        }
         self.go_to_open = false;
         self.go_to_error = None;
         let already_open = self.find_open;
@@ -2290,6 +2441,7 @@ impl WorkspaceView {
             self.find_input
                 .update(cx, |st, cx| st.set_selected_range(0..len, cx));
         }
+        self.find_debounce_task = None;
         self.find_input.update(cx, |st, cx| st.focus(window, cx));
         self.refresh_find_matches_in(Some(window), cx);
     }
@@ -2355,34 +2507,13 @@ impl WorkspaceView {
         }
 
         cx.spawn(async move |weak, cx| {
-            loop {
-                match rx.try_recv() {
-                    Ok(outcome) => {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.apply_check_outcome(outcome, silent, cx);
-                        });
-                        break;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        if weak.upgrade().is_none() {
-                            break;
-                        }
-                        cx.background_executor()
-                            .timer(Duration::from_millis(60))
-                            .await;
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.apply_check_outcome(
-                                Err(UpdateError::Network("updater thread exited".into())),
-                                silent,
-                                cx,
-                            );
-                        });
-                        break;
-                    }
-                }
-            }
+            let outcome = match cx.background_spawn(async move { rx.recv() }).await {
+                Ok(outcome) => outcome,
+                Err(_) => Err(UpdateError::Network("updater thread exited".into())),
+            };
+            let _ = weak.update(cx, |this, cx| {
+                this.apply_check_outcome(outcome, silent, cx);
+            });
         })
         .detach();
     }
@@ -2483,28 +2614,50 @@ impl WorkspaceView {
         }
 
         cx.spawn(async move |weak, cx| {
+            let mut rx = rx;
             loop {
-                let mut latest_pct = None;
-                let mut finished = None;
-                let mut disconnected = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(DlMsg::Progress(pct)) => latest_pct = Some(pct),
-                        Ok(DlMsg::Done(res)) => {
-                            finished = Some(res);
-                            break;
+                let (rx_back, latest_pct, finished, disconnected) = cx
+                    .background_spawn(async move {
+                        let mut latest_pct = None;
+                        let mut finished = None;
+                        let mut disconnected = false;
+                        match rx.recv() {
+                            Ok(DlMsg::Progress(pct)) => {
+                                latest_pct = Some(pct);
+                                loop {
+                                    match rx.try_recv() {
+                                        Ok(DlMsg::Progress(p)) => latest_pct = Some(p),
+                                        Ok(DlMsg::Done(res)) => {
+                                            finished = Some(res);
+                                            break;
+                                        }
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(DlMsg::Done(res)) => {
+                                finished = Some(res);
+                            }
+                            Err(_) => {
+                                disconnected = true;
+                            }
                         }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            disconnected = true;
-                            break;
-                        }
-                    }
-                }
-                if let Some(pct) = latest_pct {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.apply_download_progress(pct, cx);
-                    });
+                        (rx, latest_pct, finished, disconnected)
+                    })
+                    .await;
+                rx = rx_back;
+                if let Some(pct) = latest_pct
+                    && weak
+                        .update(cx, |this, cx| {
+                            this.apply_download_progress(pct, cx);
+                        })
+                        .is_err()
+                {
+                    break;
                 }
                 if let Some(res) = finished {
                     let _ = weak.update(cx, |this, cx| {
@@ -2521,12 +2674,6 @@ impl WorkspaceView {
                     });
                     break;
                 }
-                if weak.upgrade().is_none() {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(60))
-                    .await;
             }
         })
         .detach();
@@ -2621,7 +2768,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.persist_session();
+        self.persist_session(cx);
+        self.flush_pending_saves_sync();
         match launch_prepared_update(&prepared) {
             Ok(()) => {
                 self.closing_confirmed = true;
@@ -2737,10 +2885,85 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn persist_session(&mut self) {
+    fn save_settings_async(&mut self, cx: &mut Context<Self>) {
+        self.settings_save_dirty = true;
+        let seq = self.settings_save_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_ref = self.settings_save_gen.clone();
+        let lock = self.settings_save_lock.clone();
+        let snapshot = self.settings.clone();
+        self.settings_save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            cx.background_spawn(async move {
+                let Ok(_guard) = lock.lock() else {
+                    return;
+                };
+                if gen_ref.load(Ordering::Relaxed) != seq {
+                    return;
+                }
+                let _ = snapshot.save();
+            })
+            .await;
+            let _ = weak.update(cx, |this, _| {
+                if this.settings_save_gen.load(Ordering::Relaxed) == seq {
+                    this.settings_save_dirty = false;
+                    this.settings_save_task = None;
+                }
+            });
+        }));
+    }
+
+    fn persist_session(&mut self, cx: &mut Context<Self>) {
         self.session.open_files = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
         self.session.active_index = self.active_tab.unwrap_or(0);
-        let _ = self.session.save();
+        self.session_save_dirty = true;
+        let seq = self.session_save_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let gen_ref = self.session_save_gen.clone();
+        let lock = self.session_save_lock.clone();
+        let snapshot = self.session.clone();
+        self.session_save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            cx.background_spawn(async move {
+                let Ok(_guard) = lock.lock() else {
+                    return;
+                };
+                if gen_ref.load(Ordering::Relaxed) != seq {
+                    return;
+                }
+                let _ = snapshot.save();
+            })
+            .await;
+            let _ = weak.update(cx, |this, _| {
+                if this.session_save_gen.load(Ordering::Relaxed) == seq {
+                    this.session_save_dirty = false;
+                    this.session_save_task = None;
+                }
+            });
+        }));
+    }
+
+    fn flush_pending_saves_sync(&mut self) {
+        if self.settings_save_dirty {
+            self.settings_save_gen.fetch_add(1, Ordering::Relaxed);
+            self.settings_save_task = None;
+            self.settings_save_dirty = false;
+            if let Ok(_guard) = self.settings_save_lock.lock() {
+                let _ = self.settings.save();
+            }
+        }
+        if self.session_save_dirty {
+            self.session.open_files = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
+            self.session.active_index = self.active_tab.unwrap_or(0);
+            self.session_save_gen.fetch_add(1, Ordering::Relaxed);
+            self.session_save_task = None;
+            self.session_save_dirty = false;
+            if let Ok(_guard) = self.session_save_lock.lock() {
+                let _ = self.session.save();
+            }
+        }
     }
 
     fn is_any_input_composing(&self, cx: &App) -> bool {
@@ -2815,6 +3038,7 @@ impl WorkspaceView {
             }
             if self.find_open {
                 self.find_open = false;
+                self.find_debounce_task = None;
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -2843,11 +3067,12 @@ impl WorkspaceView {
             return;
         }
 
-        // Never steal shortcuts while a modal (settings, file dialog, context menu)
-        // is open, or when Windows AltGr / character input should win.
+        // Never steal shortcuts while a modal (settings, file dialog, context menu,
+        // status picker) is open, or when Windows AltGr / character input should win.
         if self.settings_open
             || self.file_dialog.is_some()
             || self.context_menu.is_some()
+            || self.status_picker.is_some()
             || self.update_confirm_open
             || self.pending_close_tab_id.is_some()
             || ev.prefer_character_input
@@ -3028,23 +3253,7 @@ pub(crate) fn rebase_path(path: &Path, old_root: &Path, new_root: &Path) -> Path
 }
 
 fn normalized_path_key(path: &Path) -> String {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = target.to_string_lossy();
-    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.into_owned()
-    };
-    #[cfg(windows)]
-    {
-        stripped.replace('/', "\\").to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        stripped
-    }
+    crate::doc_tab::normalize_path_key(path)
 }
 
 fn reveal_preview_source_line(tab: &DocTab, byte_offset: usize, cx: &mut App) {
@@ -3061,38 +3270,62 @@ fn reveal_preview_source_line(tab: &DocTab, byte_offset: usize, cx: &mut App) {
     });
 }
 
-fn toggle_heading_at_line(content: &str, target_line: usize, level: u8) -> String {
-    let mut line_start = 0usize;
-    let mut cur_line = 0usize;
-    let bytes = content.as_bytes();
-    while cur_line < target_line && line_start <= bytes.len() {
-        if let Some(rel) = bytes[line_start..].iter().position(|&b| b == b'\n') {
-            line_start += rel + 1;
-            cur_line += 1;
-        } else {
-            return content.to_owned();
-        }
+fn same_file_dialog(a: &FileDialogState, b: &FileDialogState) -> bool {
+    match (a, b) {
+        (
+            FileDialogState::CreateFile {
+                dir: d1,
+                input: i1,
+                error: e1,
+            },
+            FileDialogState::CreateFile {
+                dir: d2,
+                input: i2,
+                error: e2,
+            },
+        ) => d1 == d2 && i1 == i2 && e1 == e2,
+        (
+            FileDialogState::CreateFolder {
+                dir: d1,
+                input: i1,
+                error: e1,
+            },
+            FileDialogState::CreateFolder {
+                dir: d2,
+                input: i2,
+                error: e2,
+            },
+        ) => d1 == d2 && i1 == i2 && e1 == e2,
+        (
+            FileDialogState::Rename {
+                path: p1,
+                is_dir: b1,
+                input: i1,
+                error: e1,
+            },
+            FileDialogState::Rename {
+                path: p2,
+                is_dir: b2,
+                input: i2,
+                error: e2,
+            },
+        ) => p1 == p2 && b1 == b2 && i1 == i2 && e1 == e2,
+        (
+            FileDialogState::ConfirmDelete {
+                path: p1,
+                name: n1,
+                is_dir: b1,
+                has_dirty_tabs: h1,
+            },
+            FileDialogState::ConfirmDelete {
+                path: p2,
+                name: n2,
+                is_dir: b2,
+                has_dirty_tabs: h2,
+            },
+        ) => p1 == p2 && n1 == n2 && b1 == b2 && h1 == h2,
+        _ => false,
     }
-    if cur_line != target_line || line_start > content.len() {
-        return content.to_owned();
-    }
-    let line_end = bytes[line_start..]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(content.len(), |rel| line_start + rel);
-    let raw_line = &content[line_start..line_end];
-    let (body, cr) = if let Some(stripped) = raw_line.strip_suffix('\r') {
-        (stripped, "\r")
-    } else {
-        (raw_line, "")
-    };
-    let toggled = toggle_heading_line(body, level);
-    let mut out = String::with_capacity(content.len() + 8);
-    out.push_str(&content[..line_start]);
-    out.push_str(&toggled);
-    out.push_str(cr);
-    out.push_str(&content[line_end..]);
-    out
 }
 
 impl Focusable for WorkspaceView {
@@ -3172,12 +3405,20 @@ impl Render for WorkspaceView {
             window,
             cx,
         );
+        let focus_exit_presence =
+            motion::presence_fade("nib-exit-focus-fade", self.focus_mode, window, cx);
 
         // Keep the latest file dialog snapshot only while fading out, then release its entity.
         let last_file_dialog =
             window.use_keyed_state("nib-file-dialog-last", cx, |_, _| None::<FileDialogState>);
-        if let Some(dialog) = self.file_dialog.clone() {
-            last_file_dialog.update(cx, |slot, _| *slot = Some(dialog));
+        if let Some(dialog) = self.file_dialog.as_ref() {
+            let changed = last_file_dialog
+                .read(cx)
+                .as_ref()
+                .is_none_or(|prev| !same_file_dialog(prev, dialog));
+            if changed {
+                last_file_dialog.update(cx, |slot, _| *slot = Some(dialog.clone()));
+            }
         } else if !file_dialog_presence.should_render() && last_file_dialog.read(cx).is_some() {
             last_file_dialog.update(cx, |slot, _| *slot = None);
         }
@@ -3267,6 +3508,7 @@ impl Render for WorkspaceView {
                 .child(
                     div()
                         .id("nib-sidebar-resizer")
+                        .group("nib-sidebar-resizer")
                         .flex()
                         .flex_none()
                         .items_center()
@@ -3285,7 +3527,19 @@ impl Render for WorkspaceView {
                                 }
                             }),
                         )
-                        .child(div().w(px(1.)).h_full().bg(transparent_black())),
+                        .child(
+                            div()
+                                .w(px(1.))
+                                .h_full()
+                                .bg(if self.resize_drag_start.is_some() {
+                                    alpha(p.accent, 0.45)
+                                } else {
+                                    transparent_black()
+                                })
+                                .group_hover("nib-sidebar-resizer", move |st| {
+                                    st.bg(alpha(p.accent, 0.45))
+                                }),
+                        ),
                 )
             })
             .child(
@@ -3321,7 +3575,7 @@ impl Render for WorkspaceView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.resize_drag_start.take().is_some() {
-                        let _ = this.settings.save();
+                        this.save_settings_async(cx);
                         cx.notify();
                     }
                 }),
@@ -3348,18 +3602,20 @@ impl Render for WorkspaceView {
                         d.child(render_status_bar(self, p, lang, cx))
                     }),
             )
-            .when(self.focus_mode, |d| {
+            .when(focus_exit_presence.should_render(), |d| {
                 d.child(
                     div()
                         .id("nib-exit-focus")
                         .absolute()
                         .top(px(12.))
                         .right(px(16.))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.focus_mode = false;
-                            cx.notify();
-                        }))
+                        .opacity(focus_exit_presence.progress)
+                        .when(self.focus_mode, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.focus_mode = false;
+                                cx.notify();
+                            }))
+                        })
                         .child(
                             surface_card(p, RADIUS_MD + 4.)
                                 .flex()
@@ -3368,6 +3624,11 @@ impl Render for WorkspaceView {
                                 .px(px(10.))
                                 .h(px(26.))
                                 .shadow(p.shadow_card())
+                                .when(self.focus_mode, |d| {
+                                    d.hover(move |st| {
+                                        st.bg(p.hover).border_color(alpha(p.accent, 0.35))
+                                    })
+                                })
                                 .child(glyph(Ico::Minimize2, 12.5, p.accent))
                                 .child(
                                     div()

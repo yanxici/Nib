@@ -2,7 +2,6 @@ use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
     mem::ManuallyDrop,
-    sync::OnceLock,
 };
 
 use anyhow::{Context, Result};
@@ -23,6 +22,7 @@ use windows_numerics::Vector2;
 
 use gpui::*;
 
+#[derive(Clone, Copy)]
 pub(crate) struct FontRenderingParams {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
@@ -142,10 +142,21 @@ const CJK_UNICODE_RANGES: &[DWRITE_UNICODE_RANGE] = &[
     },
 ];
 
+static SYSTEM_FONT_RENDERING_PARAMS: RwLock<Option<FontRenderingParams>> = RwLock::new(None);
+
+const MAX_TEXT_FORMAT_CACHE_ENTRIES: usize = 64;
+const MAX_COLOR_GLYPH_CACHE_ENTRIES: usize = 8192;
+
 /// Returns the process-wide snapshot of DirectWrite's default rendering parameters.
-pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
-    static PARAMS: OnceLock<FontRenderingParams> = OnceLock::new();
-    PARAMS.get_or_init(|| unsafe {
+pub(crate) fn system_font_rendering_params() -> FontRenderingParams {
+    if let Some(params) = *SYSTEM_FONT_RENDERING_PARAMS.read() {
+        return params;
+    }
+    let mut guard = SYSTEM_FONT_RENDERING_PARAMS.write();
+    if let Some(params) = *guard {
+        return params;
+    }
+    let params = unsafe {
         let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
         let params: IDWriteRenderingParams1 =
             factory.CreateRenderingParams().unwrap().cast().unwrap();
@@ -159,7 +170,14 @@ pub(crate) fn system_font_rendering_params() -> &'static FontRenderingParams {
             #[cfg(feature = "d3d11")]
             is_bgr: params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
         }
-    })
+    };
+    *guard = Some(params);
+    params
+}
+
+/// Invalidates cached DirectWrite rendering parameters so the next lookup refreshes them.
+pub(crate) fn invalidate_system_font_rendering_params() {
+    *SYSTEM_FONT_RENDERING_PARAMS.write() = None;
 }
 
 #[derive(Debug)]
@@ -205,6 +223,8 @@ struct DirectWriteState {
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
+    text_formats: FxHashMap<(FontId, u32, u32), IDWriteTextFormat1>,
+    color_glyph_cache: FxHashMap<(FontId, GlyphId), bool>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
     run_order_scratch: Vec<(f32, usize)>,
@@ -263,6 +283,8 @@ impl DirectWriteTextSystem {
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
+                text_formats: FxHashMap::default(),
+                color_glyph_cache: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
                 run_order_scratch: Vec::new(),
@@ -688,28 +710,42 @@ impl DirectWriteState {
                 let first_run = &font_runs[0];
                 let font_info = &self.fonts[first_run.font_id.0];
                 let collection = &font_info.font_collection;
-                let format: IDWriteTextFormat1 = components
-                    .factory
-                    .CreateTextFormat(
-                        &font_info.font_family_h,
-                        collection,
-                        font_info.requested_weight,
-                        font_info.font_face.GetStyle(),
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        font_size.as_f32(),
-                        &components.locale,
-                    )?
-                    .cast()?;
-                if let Some(ref fallbacks) = font_info.fallbacks {
-                    format.SetFontFallback(fallbacks)?;
+                let tab_interval_bits =
+                    tab_interval.map_or(u32::MAX, |interval| interval.as_f32().to_bits());
+                let format_key = (
+                    first_run.font_id,
+                    font_size.as_f32().to_bits(),
+                    tab_interval_bits,
+                );
+                if !self.text_formats.contains_key(&format_key) {
+                    let format: IDWriteTextFormat1 = components
+                        .factory
+                        .CreateTextFormat(
+                            &font_info.font_family_h,
+                            collection,
+                            font_info.requested_weight,
+                            font_info.font_face.GetStyle(),
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            font_size.as_f32(),
+                            &components.locale,
+                        )?
+                        .cast()?;
+                    if let Some(ref fallbacks) = font_info.fallbacks {
+                        format.SetFontFallback(fallbacks)?;
+                    }
+                    if let Some(tab_interval) = tab_interval {
+                        format.SetIncrementalTabStop(tab_interval.as_f32())?;
+                    }
+                    if self.text_formats.len() >= MAX_TEXT_FORMAT_CACHE_ENTRIES {
+                        self.text_formats.clear();
+                    }
+                    self.text_formats.insert(format_key, format);
                 }
-                if let Some(tab_interval) = tab_interval {
-                    format.SetIncrementalTabStop(tab_interval.as_f32())?;
-                }
+                let format = &self.text_formats[&format_key];
 
                 let layout = components.factory.CreateTextLayout(
                     text_wide,
-                    &format,
+                    format,
                     f32::INFINITY,
                     f32::INFINITY,
                 )?;
@@ -1134,7 +1170,7 @@ impl DirectWriteState {
                     layer_size,
                 ),
                 &coverage,
-                rendering_params,
+                &rendering_params,
             );
         }
         Ok(bitmap.into_straight_bgra())
@@ -1601,8 +1637,24 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
             let mut advance = 0.0;
             let glyphs = glyph_ids.iter().enumerate().map(|(glyph_idx, glyph_id)| {
                 let id = GlyphId(*glyph_id as u32);
-                let is_emoji =
-                    color_font && is_color_glyph(font_face, id, &context.components.factory);
+                let is_emoji = color_font && {
+                    let cache_key = (font_id, id);
+                    if let Some(&cached) = context.text_system.color_glyph_cache.get(&cache_key) {
+                        cached
+                    } else {
+                        let result = is_color_glyph(font_face, id, &context.components.factory);
+                        if context.text_system.color_glyph_cache.len()
+                            >= MAX_COLOR_GLYPH_CACHE_ENTRIES
+                        {
+                            context.text_system.color_glyph_cache.clear();
+                        }
+                        context
+                            .text_system
+                            .color_glyph_cache
+                            .insert(cache_key, result);
+                        result
+                    }
+                };
                 let glyph_advance = glyph_advances[glyph_idx];
                 let offset = glyph_offsets[glyph_idx];
                 let x = if is_rtl {
@@ -1947,29 +1999,41 @@ fn build_default_cjk_fallback(
 ) -> Option<IDWriteFontFallback> {
     unsafe {
         let font_set = system_font_collection.GetFontSet().log_err()?;
-        let (family_name, scale) = PREFERRED_CJK_FALLBACKS.iter().find_map(|&(name, scale)| {
+        let mut installed: Vec<(HSTRING, f32)> = Vec::new();
+        for &(name, scale) in PREFERRED_CJK_FALLBACKS {
             let hname = HSTRING::from(name);
-            let fonts = font_set
-                .GetMatchingFonts(
-                    &hname,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                )
-                .ok()?;
-            (fonts.GetFontCount() > 0).then_some((hname, scale))
-        })?;
+            let Ok(fonts) = font_set.GetMatchingFonts(
+                &hname,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+            ) else {
+                continue;
+            };
+            if fonts.GetFontCount() > 0 {
+                installed.push((hname, scale));
+            }
+        }
+        if installed.is_empty() {
+            return None;
+        }
         let builder = factory.CreateFontFallbackBuilder().log_err()?;
-        builder
-            .AddMapping(
-                CJK_UNICODE_RANGES,
-                &[family_name.as_ptr()],
-                None,
-                None,
-                None,
-                scale,
-            )
-            .log_err()?;
+        let mut start = 0;
+        while start < installed.len() {
+            let scale = installed[start].1;
+            let mut end = start + 1;
+            while end < installed.len() && installed[end].1.to_bits() == scale.to_bits() {
+                end += 1;
+            }
+            let family_ptrs: Vec<*const u16> = installed[start..end]
+                .iter()
+                .map(|(hname, _)| hname.as_ptr())
+                .collect();
+            builder
+                .AddMapping(CJK_UNICODE_RANGES, &family_ptrs, None, None, None, scale)
+                .log_err()?;
+            start = end;
+        }
         let system_fallbacks = factory.GetSystemFontFallback().log_err()?;
         builder.AddMappings(&system_fallbacks).log_err()?;
         builder.CreateFontFallback().log_err()

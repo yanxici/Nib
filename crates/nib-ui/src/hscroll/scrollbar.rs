@@ -176,7 +176,7 @@ pub(super) fn render(
             bars.map(|bar| bar.map(|b| (b, window.insert_hitbox(b.track, HitboxBehavior::Normal))))
         },
         move |_, bars, window, cx| {
-            let view = window.current_view();
+            let editor_id = editor.entity_id();
             if drag.get().is_some() {
                 window.set_window_cursor_style(CursorStyle::Arrow);
             }
@@ -189,7 +189,9 @@ pub(super) fn render(
                 } else {
                     cx.theme().scrollbar_thumb
                 };
-                window.paint_quad(fill(bar.thumb(active), color).corner_radii(px(4.)));
+                let inset = if active { 4. } else { 5. };
+                let radius = (TRACK - inset * 2.) * 0.5;
+                window.paint_quad(fill(bar.thumb(active), color).corner_radii(px(radius)));
                 window.set_cursor_style(CursorStyle::Arrow, &hitbox);
 
                 let (handle, weak, state) = (ctx.clone(), editor.clone(), drag.clone());
@@ -205,10 +207,11 @@ pub(super) fn render(
                     let grabbed = (0.0..=bar.len).contains(&local);
                     let grab = if grabbed { local } else { bar.len * 0.5 };
                     state.set(Some(Drag { axis, grab }));
-                    if !grabbed {
+                    if grabbed {
+                        cx.notify(editor_id);
+                    } else {
                         bar.scroll(e.position, grab, &handle, &weak, cx);
                     }
-                    cx.notify(view);
                 });
 
                 // Capture outside the track too, and recover from a missed mouse-up.
@@ -225,14 +228,13 @@ pub(super) fn render(
                         bar.scroll(e.position, d.grab, &handle, &weak, cx);
                     } else {
                         state.set(None);
+                        cx.notify(editor_id);
                     }
-                    cx.notify(view);
                 });
             }
             window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
                 if phase.capture() && e.button == MouseButton::Left && drag.take().is_some() {
-                    cx.notify(editor.entity_id());
-                    cx.notify(view);
+                    cx.notify(editor_id);
                 }
             });
         },

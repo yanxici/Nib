@@ -78,24 +78,30 @@ pub fn validate_entry_name(name: &str) -> std::result::Result<(), NameError> {
 pub fn create_file_in(dir: &Path, name: &str) -> Result<PathBuf> {
     validate_entry_name(name).map_err(|e| anyhow::anyhow!("invalid file name: {e:?}"))?;
     let target = dir.join(name.trim());
-    if target.exists() {
-        bail!("already exists: {}", target.display());
-    }
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&target)
-        .with_context(|| format!("create file {}", target.display()))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::anyhow!("already exists: {}", target.display())
+            } else {
+                anyhow::Error::new(e).context(format!("create file {}", target.display()))
+            }
+        })?;
     Ok(target)
 }
 
 pub fn create_dir_in(dir: &Path, name: &str) -> Result<PathBuf> {
     validate_entry_name(name).map_err(|e| anyhow::anyhow!("invalid folder name: {e:?}"))?;
     let target = dir.join(name.trim());
-    if target.exists() {
-        bail!("already exists: {}", target.display());
-    }
-    fs::create_dir(&target).with_context(|| format!("create dir {}", target.display()))?;
+    fs::create_dir(&target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("already exists: {}", target.display())
+        } else {
+            anyhow::Error::new(e).context(format!("create dir {}", target.display()))
+        }
+    })?;
     Ok(target)
 }
 
