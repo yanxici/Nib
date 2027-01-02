@@ -58,33 +58,50 @@ pub(crate) fn extract_office_text_from_file(
         return Ok(None);
     }
     let total = byte_len as usize;
-    let mut data = vec![0; total];
     let pre_len = prefix.len().min(total);
-    data[..pre_len].copy_from_slice(&prefix[..pre_len]);
-    for block in data[pre_len..].chunks_mut(crate::document::STREAM_CHUNK_BYTES) {
+    let mut header = [0u8; 8];
+    let mut header_len = pre_len.min(header.len());
+    header[..header_len].copy_from_slice(&prefix[..header_len]);
+    let want_header = total.min(header.len());
+    if header_len < want_header {
+        file.read_exact(&mut header[header_len..want_header])?;
+        header_len = want_header;
+    }
+    let container = if header[..header_len].starts_with(b"PK\x03\x04") {
+        ContainerHint::ZipArchive
+    } else if header[..header_len].starts_with(crate::format::OLE2) {
+        ContainerHint::Ole2Compound
+    } else if header[..header_len].starts_with(br"{\rtf") {
+        ContainerHint::None
+    } else {
+        return Ok(None);
+    };
+    let mut data = vec![0; total];
+    let already = if pre_len >= header_len {
+        data[..pre_len].copy_from_slice(&prefix[..pre_len]);
+        pre_len
+    } else {
+        data[..header_len].copy_from_slice(&header[..header_len]);
+        header_len
+    };
+    for block in data[already..].chunks_mut(crate::document::STREAM_CHUNK_BYTES) {
         if cancelled(progress) {
             return Ok(None);
         }
         file.read_exact(block)?;
     }
-    let (container, text) = if data.starts_with(b"PK\x03\x04") {
-        (
-            ContainerHint::ZipArchive,
-            package::extract(&data, kind, progress),
-        )
-    } else if data.starts_with(crate::format::OLE2) {
-        (
-            ContainerHint::Ole2Compound,
-            compound::extract(&data, kind, progress),
-        )
-    } else if data.starts_with(br"{\rtf") {
-        (ContainerHint::None, rtf::extract(&data, progress))
-    } else {
-        return Ok(None);
+    let text = match container {
+        ContainerHint::ZipArchive => package::extract(&data, kind, progress),
+        ContainerHint::Ole2Compound => compound::extract(&data, kind, progress),
+        ContainerHint::None => rtf::extract(&data, progress),
+        _ => return Ok(None),
     };
     let Some(mut text) = text else {
         return Ok(None);
     };
+    if text.contains('\x0c') {
+        text = text.replace('\x0c', "\n");
+    }
     text.truncate(text.trim_end().len());
     if cancelled(progress) || text.len() > LIMIT || !meaningful(&text) {
         return Ok(None);
@@ -117,7 +134,7 @@ fn cancelled(progress: Progress<'_>) -> bool {
 fn meaningful(text: &str) -> bool {
     let mut has_content = false;
     for c in text.chars() {
-        if c == '\u{fffd}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) {
+        if c == '\u{fffd}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\x0c')) {
             return false;
         }
         if !c.is_whitespace() {
@@ -564,6 +581,96 @@ mod tests {
             "ppt",
             &cfb(512, &[("PowerPoint Document", &ppt)]),
             Some("演示\nSlide"),
+        );
+    }
+
+    #[test]
+    fn form_feed_ppt_cp1252_and_rtf_fixes() {
+        assert!(meaningful("page1\x0cpage2"));
+        assert!(meaningful("ok\x0c"));
+        assert!(!meaningful("bad\x01ok"));
+
+        let mut ppt = Vec::new();
+        let bytes = b"\x80\x93hi\x94".to_vec();
+        let mut header = vec![0; 8];
+        put16(&mut header, 2, 0xfa8);
+        put32(&mut header, 4, bytes.len());
+        ppt.extend(header);
+        ppt.extend(bytes);
+        check(
+            "ppt",
+            &cfb(512, &[("PowerPoint Document", &ppt)]),
+            Some("€\u{201c}hi\u{201d}"),
+        );
+
+        // Shift-JIS \ansicpg932, ignored \ansicpg0, \<LF>, and huge unused control-word arg.
+        check(
+            "rtf",
+            b"{\\rtf1\\ansi\\ansicpg932\\ansicpg0\\fs99999999999 \\'82\\'a0\\\nOK}",
+            Some("あ\nOK"),
+        );
+        // EUC-KR \ansicpg949 and Big5 \ansicpg950
+        check("rtf", b"{\\rtf1\\ansi\\ansicpg949 \\'c7\\'d1}", Some("한"));
+        check("rtf", b"{\\rtf1\\ansi\\ansicpg950 \\'a4\\'a4}", Some("中"));
+        // Reject out-of-range \u and \bin past EOF.
+        check("rtf", br"{\rtf1 \u99999?}", None);
+        check("rtf", br"{\rtf1 \bin9999 abc}", None);
+    }
+
+    #[test]
+    fn ole2_rejects_oversized_name_and_ignores_nested_storage_collision() {
+        let mut file = cfb(512, &[("WpsDocument", &utf16("Root WPS Text"))]);
+        // Add an unlinked directory entry (not in Root Entry's RB-tree) with colliding name.
+        let root_dir_off = 512 * 2;
+        let rogue_off = root_dir_off + 2 * 128;
+        let name = utf16("WpsDocument");
+        file[rogue_off..rogue_off + name.len()].copy_from_slice(&name);
+        put16(&mut file, rogue_off + 64, name.len() + 2);
+        file[rogue_off + 66] = 2;
+        put32(&mut file, rogue_off + 68, 0xffff_ffff);
+        put32(&mut file, rogue_off + 72, 0xffff_ffff);
+        put32(&mut file, rogue_off + 76, 0xffff_ffff);
+        check("wps", &file, Some("Root WPS Text"));
+
+        // Corrupt entry name length (> 64 bytes) must be rejected.
+        put16(&mut file, root_dir_off + 128 + 64, 66);
+        check("wps", &file, None);
+    }
+
+    #[test]
+    fn package_nested_odt_rph_rels_missing_sst_and_lowercase_cols() {
+        let odt = zip(&[(
+            "content.xml",
+            r#"<doc xmlns:text="urn:t"><text:p>Before<text:p>Inner</text:p>After</text:p></doc>"#,
+        )]);
+        check("odt", &odt, Some("BeforeInner\nAfter"));
+
+        let book = zip(&[
+            (
+                "xl/sharedStrings.xml",
+                "<sst><si><t>漢字</t><rPh><t>かんじ</t></rPh></si></sst>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet2.xml"/><Relationship Id="rId2" Target="/xl/worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="urn:r"><sheets><sheet name="First" r:id="rId1"/><sheet name="Second" r:id="rId2"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><row><c t="s"><v>99</v></c><c r="c1"><v>7</v></c></row></worksheet>"#,
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                r#"<worksheet><row><c t="s"><v>0</v></c></row></worksheet>"#,
+            ),
+        ]);
+        check(
+            "xlsx",
+            &book,
+            Some("=== First ===\n漢字\n=== Second ===\n\t\t7"),
         );
     }
 }

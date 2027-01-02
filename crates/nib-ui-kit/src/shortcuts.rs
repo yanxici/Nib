@@ -169,7 +169,11 @@ pub struct Chord {
 
 impl Chord {
     pub fn new(ctrl: bool, shift: bool, alt: bool, key: &str) -> Self {
-        let lower = key.trim().to_lowercase();
+        let lower = if key == " " {
+            "space".to_owned()
+        } else {
+            key.trim().to_lowercase()
+        };
         let normalized_key = match lower.as_str() {
             "arrowleft" => "left",
             "arrowright" => "right",
@@ -290,7 +294,8 @@ impl Chord {
                 self.key.as_str(),
                 "c" | "v" | "x" | "a" | "z" | "y" | "backspace" | "delete"
             ))
-            || (self.alt && !self.ctrl && !self.shift && self.key == "f4")
+            || (self.alt && !self.ctrl && !self.shift && matches!(self.key.as_str(), "f4" | "z"))
+            || (!self.ctrl && !self.alt && self.key == "f3")
     }
 }
 
@@ -418,20 +423,18 @@ pub fn validate(overrides: &Overrides) -> Result<(), ShortcutError> {
     for def in SHORTCUTS {
         let value = overrides.get(def.code).map_or(def.default, String::as_str);
         let chord = Chord::parse(value).ok_or(ShortcutError::Invalid(def.label))?;
-        if chord.recorded().is_none() {
-            return Err(ShortcutError::Invalid(def.label));
-        }
+        let canonical = chord.recorded().ok_or(ShortcutError::Invalid(def.label))?;
         if chord.reserved() {
             return Err(ShortcutError::Reserved {
                 action: def.label,
-                chord: value.into(),
+                chord: canonical,
             });
         }
         if let Some((_, other)) = seen.iter().find(|(bound, _)| bound == &chord) {
             return Err(ShortcutError::Conflict {
                 action: def.label,
                 other: *other,
-                chord: value.into(),
+                chord: canonical,
             });
         }
         seen.push((chord, def.label));
@@ -555,22 +558,28 @@ mod tests {
             Err(ShortcutError::Conflict {
                 action: Key::ShortcutSave,
                 other: Key::ShortcutNewDoc,
-                chord: "Cmd+n".into()
+                chord: "Ctrl+N".into()
             })
         );
     }
 
     #[test]
     fn reserved_editing_keys_never_dispatch() {
-        for value in [
-            "Ctrl+C", "Ctrl+V", "Ctrl+X", "Ctrl+A", "Ctrl+Z", "Ctrl+Y", "Meta+c",
+        for (value, canonical) in [
+            ("Ctrl+C", "Ctrl+C"),
+            ("Ctrl+V", "Ctrl+V"),
+            ("Ctrl+X", "Ctrl+X"),
+            ("Ctrl+A", "Ctrl+A"),
+            ("Ctrl+Z", "Ctrl+Z"),
+            ("Ctrl+Y", "Ctrl+Y"),
+            ("Meta+c", "Ctrl+C"),
         ] {
             let overrides = Overrides::from([("save".into(), value.into())]);
             assert_eq!(
                 validate(&overrides),
                 Err(ShortcutError::Reserved {
                     action: Key::ShortcutSave,
-                    chord: value.into()
+                    chord: canonical.into()
                 })
             );
             assert_eq!(
@@ -684,6 +693,51 @@ mod tests {
         // Ctrl+Alt+F4 and Ctrl+Shift+Backspace remain available.
         assert!(!Chord::parse("Ctrl+Alt+F4").unwrap().reserved());
         assert!(!Chord::parse("Ctrl+Shift+Backspace").unwrap().reserved());
+    }
+
+    #[test]
+    fn reserved_blocks_alt_z_f3_and_shift_f3() {
+        for (value, canonical) in [
+            ("Alt+Z", "Alt+Z"),
+            ("option+z", "Alt+Z"),
+            ("F3", "F3"),
+            ("f3", "F3"),
+            ("Shift+F3", "Shift+F3"),
+            ("shift+f3", "Shift+F3"),
+        ] {
+            let chord = Chord::parse(value).unwrap();
+            assert!(chord.reserved(), "{value} must be reserved");
+            let overrides = Overrides::from([("save".into(), value.into())]);
+            assert_eq!(
+                validate(&overrides),
+                Err(ShortcutError::Reserved {
+                    action: Key::ShortcutSave,
+                    chord: canonical.into(),
+                })
+            );
+            assert_eq!(Bindings::resolve(&overrides).lookup(&chord), None);
+            assert_eq!(effective(&overrides, ActionId::Save), "Ctrl+S");
+        }
+
+        // Ctrl+Alt+Z, Ctrl+F3, and Alt+F3 are not intercepted by workspace directly.
+        assert!(!Chord::parse("Ctrl+Alt+Z").unwrap().reserved());
+        assert!(!Chord::parse("Ctrl+F3").unwrap().reserved());
+        assert!(!Chord::parse("Alt+F3").unwrap().reserved());
+    }
+
+    #[test]
+    fn space_key_normalizes_and_dispatches() {
+        let from_event = Chord::new(true, false, false, " ");
+        let from_parse = Chord::parse("Ctrl+Space").unwrap();
+        assert_eq!(from_event, from_parse);
+        assert_eq!(from_event.recorded().as_deref(), Some("Ctrl+Space"));
+
+        let overrides = Overrides::from([("save".into(), "Ctrl+Space".into())]);
+        assert_eq!(validate(&overrides), Ok(()));
+        assert_eq!(
+            Bindings::resolve(&overrides).lookup(&from_event),
+            Some(ActionId::Save)
+        );
     }
 
     #[test]

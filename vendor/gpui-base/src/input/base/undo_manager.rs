@@ -426,6 +426,11 @@ impl UndoManager {
         }
     }
 
+    /// Toggle `ignoring` without closing or committing open undo/IME transactions.
+    pub(crate) fn set_ignoring_without_commit(&mut self, ignoring: bool) {
+        self.ignoring = ignoring;
+    }
+
     pub(super) fn clear(&mut self) {
         self.undo_transactions.clear();
         self.redo_transactions.clear();
@@ -795,5 +800,30 @@ mod tests {
         assert_eq!(split_mgr.undo_count(), 1);
         assert_eq!(split_mgr.undo().unwrap().changes[0].new_text, "ghijk");
         assert_eq!(split_mgr.undo_bytes, 0);
+    }
+
+    #[test]
+    fn set_ignoring_without_commit_keeps_open_transaction_alive() {
+        let mut manager = UndoManager::new();
+        manager.begin_transaction();
+        manager.record_transaction(typing_change(0, "a"), EditIntent::Typing);
+        assert!(manager.has_open_transaction());
+        assert!(!manager.has_undos());
+
+        manager.set_ignoring_without_commit(true);
+        assert!(manager.has_open_transaction());
+        assert!(!manager.has_undos());
+        assert!(!manager.record_transaction(typing_change(1, "X"), EditIntent::Atomic));
+
+        manager.set_ignoring_without_commit(false);
+        assert!(manager.has_open_transaction());
+        assert!(manager.record_transaction(typing_change(1, "b"), EditIntent::Typing));
+        manager.commit_transaction();
+
+        let tx = manager.undo().unwrap().changes;
+        assert_eq!(tx.len(), 2);
+        assert_eq!(tx[0].new_text, "b");
+        assert_eq!(tx[1].new_text, "a");
+        assert!(manager.undo().is_none());
     }
 }

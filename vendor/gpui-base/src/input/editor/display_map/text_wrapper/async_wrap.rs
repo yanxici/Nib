@@ -349,7 +349,10 @@ fn is_cjk_ideograph(c: char) -> bool {
 }
 
 fn is_cjk_fullwidth_punct(c: char) -> bool {
-    matches!(c, '\u{3001}'..='\u{301F}' | '\u{FF01}'..='\u{FF60}')
+    matches!(
+        c,
+        '\u{3000}'..='\u{301F}' | '\u{FF01}'..='\u{FF60}' | '\u{FFE0}'..='\u{FFE6}'
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -693,8 +696,18 @@ pub struct PrecomputedWrap {
     pub(super) tracked_bytes: usize,
 }
 
+fn remaining_wrap_budget(doc_used: usize, ws_used: usize) -> usize {
+    MAX_WRAP_TREE_BYTES
+        .saturating_sub(doc_used)
+        .min(MAX_WORKSPACE_WRAP_BYTES.saturating_sub(ws_used))
+}
+
 impl Drop for PrecomputedWrap {
     fn drop(&mut self) {
+        let tree = std::mem::replace(&mut self.tree, SumTree::new(&()));
+        drop(tree);
+        let fallbacks = std::mem::take(&mut self.resolved_fallbacks);
+        drop(fallbacks);
         if self.tracked_bytes > 0 {
             release_wrap_bytes(self.tracked_bytes);
             self.tracked_bytes = 0;
@@ -869,7 +882,17 @@ impl AsyncWrapSnapshot {
     /// lets `build_checked` wrap lines containing common smart quotes, dashes and
     /// symbols on background threads instead of queueing UI-thread fallback rows.
     pub fn extend_known_chars(&mut self, advances: &HashMap<char, f64>) {
-        self.known_chars.extend(advances.iter().map(|(&k, &v)| (k, v)));
+        self.known_chars.extend(
+            advances
+                .iter()
+                .filter(|&(&k, &v)| {
+                    v.is_finite()
+                        && v >= 0.0
+                        && !matches!(k, '\t' | '\n' | '\r')
+                        && !k.is_control()
+                })
+                .map(|(&k, &v)| (k, v)),
+        );
     }
 
     pub fn is_fast_monospace(&self) -> bool {
@@ -965,7 +988,8 @@ impl AsyncWrapSnapshot {
                         ascii_adv,
                     )
                 } else {
-                    let remaining_budget = MAX_WRAP_TREE_BYTES.saturating_sub(reservation.bytes());
+                    let remaining_budget =
+                        remaining_wrap_budget(reservation.bytes(), workspace_wrap_bytes());
                     wrap_long_ascii_chunked(
                         &line_str,
                         wrap_w_f64,
@@ -976,7 +1000,8 @@ impl AsyncWrapSnapshot {
                     )?
                 }
             } else {
-                let remaining_budget = MAX_WRAP_TREE_BYTES.saturating_sub(reservation.bytes());
+                let remaining_budget =
+                    remaining_wrap_budget(reservation.bytes(), workspace_wrap_bytes());
                 match try_wrap_fast_non_ascii(
                     &line_str,
                     wrap_width,
@@ -1377,9 +1402,14 @@ fn wrap_long_non_ascii_chunked(
     let mut row_w = 0.0f64;
     let mut last_break_idx: Option<usize> = None;
     let mut visual_rows = 0usize;
+    let mut chars_seen = 0usize;
     let mut extra_bytes = 0usize;
 
     for (idx, ch) in line_str.char_indices() {
+        if chars_seen % PROGRESS_STRIDE_LINES == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(WrapBuildError::Canceled);
+        }
+        chars_seen += 1;
         let ch_end = idx + ch.len_utf8();
         let is_tab = ch == '\t';
         let raw_w = if is_tab {
@@ -1794,5 +1824,66 @@ mod tests {
         assert_eq!(pos, s.len());
         assert!(saw_c1_intact, "401-byte combining cluster must remain intact in one row");
         assert!(saw_c2_intact, "2601-byte combining cluster must remain intact in one row");
+    }
+
+    #[test]
+    fn remaining_wrap_budget_bounds_by_doc_and_workspace_headroom() {
+        assert_eq!(remaining_wrap_budget(100, 100), MAX_WRAP_TREE_BYTES - 100);
+        assert_eq!(
+            remaining_wrap_budget(100, MAX_WORKSPACE_WRAP_BYTES - 50),
+            50
+        );
+        assert_eq!(remaining_wrap_budget(MAX_WRAP_TREE_BYTES + 10, 0), 0);
+        assert_eq!(remaining_wrap_budget(0, MAX_WORKSPACE_WRAP_BYTES + 10), 0);
+    }
+
+    #[test]
+    fn extend_known_chars_filters_invalid_and_control_entries() {
+        let mut snap = make_snapshot("hello", px(120.));
+        let mut advances = HashMap::new();
+        advances.insert('—', 14.0);
+        advances.insert('·', 0.0);
+        advances.insert('…', f64::NAN);
+        advances.insert('€', f64::INFINITY);
+        advances.insert('£', -1.0);
+        advances.insert('\t', 30.0);
+        advances.insert('\n', 0.0);
+        advances.insert('\r', 0.0);
+        advances.insert('\u{0007}', 7.0);
+        advances.insert('\u{007F}', 7.0);
+
+        snap.extend_known_chars(&advances);
+        assert_eq!(snap.known_chars.get(&'—'), Some(&14.0));
+        assert_eq!(snap.known_chars.get(&'·'), Some(&0.0));
+        assert_eq!(snap.known_chars.len(), 2);
+    }
+
+    #[test]
+    fn is_cjk_fullwidth_punct_includes_ideographic_space_and_fullwidth_symbols() {
+        assert!(is_cjk_fullwidth_punct('\u{3000}'));
+        for c in '\u{FFE0}'..='\u{FFE6}' {
+            assert!(is_cjk_fullwidth_punct(c), "missing fullwidth symbol {c:?}");
+        }
+    }
+
+    #[test]
+    fn wrap_long_non_ascii_chunked_cancels_even_without_wrapping() {
+        let line = "中".repeat(20_000);
+        let cancel = AtomicBool::new(true);
+        let res = wrap_long_non_ascii_chunked(
+            &line,
+            1_000_000.0,
+            WrappingIndent::None,
+            ASCII_ADV,
+            ASCII_ADV * 4.0,
+            CjkAdvances {
+                ideograph: Some(CJK_ADV),
+                punctuation: Some(CJK_ADV),
+            },
+            &HashMap::new(),
+            MAX_WRAP_TREE_BYTES,
+            &cancel,
+        );
+        assert!(matches!(res, Err(WrapBuildError::Canceled)));
     }
 }

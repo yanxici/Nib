@@ -99,10 +99,8 @@ pub fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
     mixed.r = lerp(ar.r, br.r);
     mixed.g = lerp(ar.g, br.g);
     mixed.b = lerp(ar.b, br.b);
-    mixed.a = lerp(ar.a, br.a);
-    let mut out = Hsla::from(mixed);
-    out.a = lerp(a.a, b.a);
-    out
+    mixed.a = lerp(a.a, b.a);
+    Hsla::from(mixed)
 }
 
 pub fn mono_font_family(cx: &App) -> SharedString {
@@ -570,5 +568,42 @@ impl Palette {
                 alpha(p.border, 0.72)
             };
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Rgba;
+
+    #[test]
+    fn mix_hsla_interpolates_rgb_and_alpha_with_clamping() {
+        let a = Hsla::from(Rgba {
+            r: 0.0,
+            g: 0.2,
+            b: 1.0,
+            a: 0.2,
+        });
+        let b = Hsla::from(Rgba {
+            r: 1.0,
+            g: 0.6,
+            b: 0.0,
+            a: 0.8,
+        });
+
+        let start = mix_hsla(a, b, -0.5);
+        assert!((start.a - 0.2).abs() < 1e-5);
+        assert!((start.to_rgb().b - 1.0).abs() < 1e-5);
+
+        let mid = mix_hsla(a, b, 0.5);
+        let mid_rgb = mid.to_rgb();
+        assert!((mid_rgb.r - 0.5).abs() < 1e-5);
+        assert!((mid_rgb.g - 0.4).abs() < 1e-5);
+        assert!((mid_rgb.b - 0.5).abs() < 1e-5);
+        assert!((mid.a - 0.5).abs() < 1e-5);
+
+        let end = mix_hsla(a, b, 1.5);
+        assert!((end.a - 0.8).abs() < 1e-5);
+        assert!((end.to_rgb().r - 1.0).abs() < 1e-5);
     }
 }

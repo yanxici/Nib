@@ -51,6 +51,7 @@ fn main() {
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=PROFILE");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     println!("cargo:rerun-if-env-changed=ProgramFiles(x86)");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
@@ -58,7 +59,9 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    let strict = matches!(env::var("PROFILE").as_deref(), Ok("release" | "dist"));
     let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let is_gnu = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu");
     if is_msvc {
         println!("cargo:rustc-link-arg-bins=/STACK:8388608");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winhttp.dll");
@@ -70,16 +73,16 @@ fn main() {
     let icon = match fs::canonicalize(&icon) {
         Ok(p) => p,
         Err(err) => {
-            println!(
-                "cargo:warning=Icon file not found at {}: {err}",
-                icon.display()
+            report_or_fail(
+                strict,
+                format!("Icon file not found at {}: {err}", icon.display()),
             );
             return;
         }
     };
     let icon_str = strip_windows_verbatim_prefix(&icon).replace('\\', "\\\\");
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.7".into());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.8".into());
     let (maj, min, pat, build) = parse_win_version(&pkg_version);
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let rc_path = out_dir.join("nib.rc");
@@ -111,26 +114,45 @@ END
 "#
     );
     if let Err(err) = fs::write(&rc_path, rc) {
-        println!(
-            "cargo:warning=Failed to write resource script {}: {err}",
-            rc_path.display()
+        report_or_fail(
+            strict,
+            format!(
+                "Failed to write resource script {}: {err}",
+                rc_path.display()
+            ),
         );
         return;
     }
 
-    let Some(rc_exe) = find_rc_compiler() else {
-        println!(
-            "cargo:warning=Windows resource compiler (rc.exe / llvm-rc.exe) not found; skipping icon and version embedding"
+    let Some(compiler) = find_rc_compiler(is_gnu) else {
+        report_or_fail(
+            strict,
+            "Windows resource compiler (rc.exe / llvm-rc.exe / windres.exe) not found; skipping icon and version embedding".into(),
         );
         return;
     };
 
-    match Command::new(&rc_exe)
-        .args(["/nologo", "/fo"])
-        .arg(&res_path)
-        .arg(&rc_path)
-        .output()
-    {
+    let (compiler_path, result) = match compiler {
+        RcCompiler::Rc(rc_exe) => {
+            let out = Command::new(&rc_exe)
+                .args(["/nologo", "/c", "65001", "/fo"])
+                .arg(&res_path)
+                .arg(&rc_path)
+                .output();
+            (rc_exe, out)
+        }
+        RcCompiler::Windres(windres_exe) => {
+            let out = Command::new(&windres_exe)
+                .args(["-c", "65001", "-O", "coff", "-i"])
+                .arg(&rc_path)
+                .arg("-o")
+                .arg(&res_path)
+                .output();
+            (windres_exe, out)
+        }
+    };
+
+    match result {
         Ok(output) if output.status.success() && res_path.exists() => {
             if is_msvc {
                 println!("cargo:rustc-link-arg-bins={}", res_path.display());
@@ -140,26 +162,52 @@ END
         }
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            println!(
-                "cargo:warning=Resource compiler {} failed ({}): {}",
-                rc_exe.display(),
-                output.status,
-                stderr.trim()
+            report_or_fail(
+                strict,
+                format!(
+                    "Resource compiler {} failed ({}): {}",
+                    compiler_path.display(),
+                    output.status,
+                    stderr.trim()
+                ),
             );
         }
         Err(err) => {
-            println!(
-                "cargo:warning=Failed to execute resource compiler {}: {err}",
-                rc_exe.display()
+            report_or_fail(
+                strict,
+                format!(
+                    "Failed to execute resource compiler {}: {err}",
+                    compiler_path.display()
+                ),
             );
         }
     }
 }
 
-fn find_rc_compiler() -> Option<PathBuf> {
+enum RcCompiler {
+    Rc(PathBuf),
+    Windres(PathBuf),
+}
+
+fn report_or_fail(strict: bool, msg: String) {
+    if strict {
+        panic!("{msg}");
+    }
+    println!("cargo:warning={msg}");
+}
+
+fn find_rc_compiler(is_gnu: bool) -> Option<RcCompiler> {
+    if is_gnu
+        && Command::new("windres.exe")
+            .arg("--version")
+            .output()
+            .is_ok()
+    {
+        return Some(RcCompiler::Windres(PathBuf::from("windres.exe")));
+    }
     for candidate in ["rc.exe", "llvm-rc.exe"] {
         if Command::new(candidate).arg("/?").output().is_ok() {
-            return Some(PathBuf::from(candidate));
+            return Some(RcCompiler::Rc(PathBuf::from(candidate)));
         }
     }
 
@@ -191,12 +239,12 @@ fn find_rc_compiler() -> Option<PathBuf> {
         for (_, dir) in versions {
             let rc = dir.join(arch).join("rc.exe");
             if rc.is_file() {
-                return Some(rc);
+                return Some(RcCompiler::Rc(rc));
             }
         }
         let unversioned = kits.join(arch).join("rc.exe");
         if unversioned.is_file() {
-            return Some(unversioned);
+            return Some(RcCompiler::Rc(unversioned));
         }
     }
     None

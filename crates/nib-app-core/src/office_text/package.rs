@@ -4,6 +4,7 @@ use quick_xml::{
     Reader,
     events::{BytesStart, Event},
 };
+use std::collections::HashMap;
 use std::io::Read;
 
 struct Entry<'a> {
@@ -116,6 +117,7 @@ fn order(name: &str, kind: UnsupportedKind) -> Option<(u32, u32)> {
         },
         OfficeExcel | WpsSpreadsheet => match name {
             "xl/sharedStrings.xml" => Some((0, 0)),
+            "xl/_rels/workbook.xml.rels" => Some((0, 1)),
             "xl/workbook.xml" => Some((1, 0)),
             _ => Some((2, number(name, "xl/worksheets/sheet", ".xml")?)),
         },
@@ -141,22 +143,67 @@ pub(super) fn extract(data: &[u8], kind: UnsupportedKind, p: Progress<'_>) -> Op
     let mut out = String::new();
     let mut book = Book::default();
     let mut budget = INPUT_LIMIT;
-    let mut sheet = 0;
-    for ((group, n), entry) in parts {
+    let is_excel = matches!(kind, OfficeExcel | WpsSpreadsheet);
+    if is_excel {
+        let mut meta_parts = Vec::new();
+        let mut sheet_parts = Vec::new();
+        for item in parts {
+            if item.0.0 < 2 {
+                meta_parts.push(item);
+            } else {
+                sheet_parts.push(item);
+            }
+        }
+        for ((_, _), entry) in meta_parts {
+            let bytes = entry.read(&mut budget, p)?;
+            if entry.name == "xl/_rels/workbook.xml.rels" {
+                parse_workbook_rels(&bytes, &mut book, p)?;
+            } else {
+                let _ = xml(&bytes, kind, &mut book, p)?;
+            }
+        }
+        if !book.rels.is_empty() && !book.sheet_entries.is_empty() {
+            for (idx, (name, rid)) in book.sheet_entries.iter().enumerate() {
+                if let Some(target) = book.rels.get(rid) {
+                    book.sheet_meta_by_path
+                        .entry(target.clone())
+                        .or_insert((idx, name.clone()));
+                }
+            }
+            sheet_parts.sort_by_key(|((_, n), entry)| {
+                let key = entry.name.to_ascii_lowercase();
+                match book.sheet_meta_by_path.get(&key) {
+                    Some(&(idx, _)) => (0, idx, *n),
+                    None => (1, 0, *n),
+                }
+            });
+        }
+        for (sheet, ((_, n), entry)) in sheet_parts.into_iter().enumerate() {
+            let bytes = entry.read(&mut budget, p)?;
+            let body = xml(&bytes, kind, &mut book, p)?;
+            let key = entry.name.to_ascii_lowercase();
+            let name = book
+                .sheet_meta_by_path
+                .get(&key)
+                .map(|(_, s)| s.clone())
+                .or_else(|| book.names.get(sheet).cloned())
+                .unwrap_or_else(|| format!("Sheet{n}"));
+            if !body.trim().is_empty() {
+                append(&mut out, &format!("=== {name} ===\n"))?;
+                append(&mut out, body.trim_end())?;
+                append(&mut out, "\n")?;
+            }
+        }
+        return Some(out);
+    }
+    for ((_, n), entry) in parts {
         let bytes = entry.read(&mut budget, p)?;
         let body = xml(&bytes, kind, &mut book, p)?;
-        let mut title = String::new();
-        if matches!(kind, OfficeExcel | WpsSpreadsheet) && group == 2 {
-            let name = book
-                .names
-                .get(sheet)
-                .cloned()
-                .unwrap_or_else(|| format!("Sheet{n}"));
-            sheet += 1;
-            title = format!("=== {name} ===\n");
-        } else if matches!(kind, OfficePowerPoint | WpsPresentation) {
-            title = format!("--- Slide {n} ---\n");
-        }
+        let title = if matches!(kind, OfficePowerPoint | WpsPresentation) {
+            format!("--- Slide {n} ---\n")
+        } else {
+            String::new()
+        };
         if !body.trim().is_empty() {
             append(&mut out, &title)?;
             append(&mut out, body.trim_end())?;
@@ -169,8 +216,55 @@ pub(super) fn extract(data: &[u8], kind: UnsupportedKind, p: Progress<'_>) -> Op
 #[derive(Default)]
 struct Book {
     names: Vec<String>,
+    rels: HashMap<String, String>,
+    sheet_entries: Vec<(String, String)>,
+    sheet_meta_by_path: HashMap<String, (usize, String)>,
     arena: String,
     string_spans: Vec<(usize, usize)>,
+}
+
+fn normalize_rel_target(target: &str) -> Option<String> {
+    let clean = target.trim().replace('\\', "/");
+    let stripped = clean
+        .trim_start_matches('/')
+        .strip_prefix("./")
+        .unwrap_or_else(|| clean.trim_start_matches('/'));
+    if stripped.is_empty() || stripped.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    if lower.starts_with("xl/") {
+        Some(lower)
+    } else {
+        Some(format!("xl/{lower}"))
+    }
+}
+
+fn parse_workbook_rels(bytes: &[u8], book: &mut Book, p: Progress<'_>) -> Option<()> {
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().expand_empty_elements = true;
+    loop {
+        if cancelled(p) {
+            return None;
+        }
+        match reader.read_event().ok()? {
+            Event::Start(tag) if tag.local_name().as_ref() == b"Relationship" => {
+                let id = attr(&tag, b"Id")?;
+                let target = attr(&tag, b"Target")?;
+                if !id.is_empty()
+                    && let Some(norm) = normalize_rel_target(&target)
+                {
+                    if book.rels.len() >= 65536 {
+                        return None;
+                    }
+                    book.rels.insert(id, norm);
+                }
+            }
+            Event::DocType(_) => return None,
+            Event::Eof => return Some(()),
+            _ => {}
+        }
+    }
 }
 
 impl Book {
@@ -203,7 +297,8 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().expand_empty_elements = true;
     let mut depth = 0usize;
-    let mut capture = 0;
+    let mut capture_stack: Vec<usize> = Vec::new();
+    let mut rph_depth = 0usize;
     let mut out = String::new();
     let mut value = String::new();
     let mut cell_is_shared = false;
@@ -217,22 +312,48 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
         match reader.read_event().ok()? {
             Event::Start(tag) => {
                 depth += 1;
+                if tag.local_name().as_ref() == b"rPh" {
+                    rph_depth += 1;
+                    continue;
+                }
                 match (kind, tag.local_name().as_ref()) {
                     (OfficeWord | WpsWriter | OfficePowerPoint | WpsPresentation, b"t")
                     | (OfdDocument, b"TextCode")
-                    | (OpenDocument, b"p" | b"h") => capture = depth,
+                    | (OpenDocument, b"p" | b"h") => {
+                        if rph_depth == 0 {
+                            capture_stack.push(depth);
+                        }
+                    }
                     (OfficeWord | WpsWriter | OpenDocument, b"tab") => out.push('\t'),
                     (
                         OfficeWord | WpsWriter | OfficePowerPoint | WpsPresentation,
                         b"br" | b"cr",
                     )
                     | (OpenDocument, b"line-break") => out.push('\n'),
-                    (OpenDocument, b"s") if capture != 0 => out.push(' '),
+                    (OpenDocument, b"s") if !capture_stack.is_empty() && rph_depth == 0 => {
+                        out.push(' ')
+                    }
                     (_, b"sheet") if excel => {
                         if book.names.len() >= 65536 {
                             return None;
                         }
-                        book.names.push(attr(&tag, b"name")?);
+                        let name = attr(&tag, b"name")?;
+                        let mut rid = String::new();
+                        for a in tag.attributes() {
+                            let a = a.ok()?;
+                            if a.key.as_ref() == b"r:id" || a.key.local_name().as_ref() == b"id" {
+                                rid = quick_xml::escape::unescape(
+                                    std::str::from_utf8(&a.value).ok()?,
+                                )
+                                .ok()?
+                                .into_owned();
+                                break;
+                            }
+                        }
+                        if !rid.is_empty() {
+                            book.sheet_entries.push((name.clone(), rid));
+                        }
+                        book.names.push(name);
                     }
                     (_, b"si") if excel => value.clear(),
                     (_, b"c") if excel => {
@@ -254,9 +375,11 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
                                         .value
                                         .iter()
                                         .copied()
-                                        .take_while(u8::is_ascii_uppercase)
+                                        .take_while(u8::is_ascii_alphabetic)
                                         .try_fold(0usize, |n, b| {
-                                            n.checked_mul(26)?.checked_add((b - b'A' + 1) as usize)
+                                            n.checked_mul(26)?.checked_add(
+                                                (b.to_ascii_uppercase() - b'A' + 1) as usize,
+                                            )
                                         })?;
                                 }
                                 _ => {}
@@ -270,19 +393,28 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
                         out.extend(std::iter::repeat_n('\t', gap));
                         column = next;
                     }
-                    (_, b"t" | b"v") if excel => capture = depth,
+                    (_, b"t" | b"v") if excel && rph_depth == 0 => {
+                        capture_stack.push(depth);
+                    }
                     _ => (),
                 }
             }
-            Event::Text(t) if capture != 0 => append(target, &t.decode().ok()?)?,
-            Event::CData(t) if capture != 0 => append(target, &t.decode().ok()?)?,
-            Event::GeneralRef(r) if capture != 0 => {
+            Event::Text(t) if !capture_stack.is_empty() && rph_depth == 0 => {
+                append(target, &t.decode().ok()?)?
+            }
+            Event::CData(t) if !capture_stack.is_empty() && rph_depth == 0 => {
+                append(target, &t.decode().ok()?)?
+            }
+            Event::GeneralRef(r) if !capture_stack.is_empty() && rph_depth == 0 => {
                 let entity = format!("&{};", r.decode().ok()?);
                 append(target, &quick_xml::escape::unescape(&entity).ok()?)?;
             }
             Event::End(tag) => {
-                if depth == capture {
-                    capture = 0;
+                if capture_stack.last() == Some(&depth) {
+                    capture_stack.pop();
+                }
+                if tag.local_name().as_ref() == b"rPh" {
+                    rph_depth = rph_depth.saturating_sub(1);
                 }
                 depth = depth.checked_sub(1)?;
                 match (kind, tag.local_name().as_ref()) {
@@ -307,7 +439,10 @@ fn xml(bytes: &[u8], kind: UnsupportedKind, book: &mut Book, p: Progress<'_>) ->
                     }
                     (_, b"c") if excel => {
                         let text = if cell_is_shared && !value.is_empty() {
-                            book.get_string(value.trim().parse::<usize>().ok()?)?
+                            match value.trim().parse::<usize>() {
+                                Ok(idx) => book.get_string(idx).unwrap_or(""),
+                                Err(_) => "",
+                            }
                         } else {
                             &value
                         };

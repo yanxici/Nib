@@ -6,7 +6,8 @@ use ropey::Rope;
 
 use crate::Position;
 
-/// A rope-backed text buffer with a lazily rebuilt line-offset cache.
+/// A rope-backed text buffer with a line-offset cache built on construction and
+/// lazily rebuilt after edits.
 ///
 /// The cache stores the character offset of each line start. Edits only mark it
 /// dirty; the next line/column query rebuilds it in one pass. This keeps edits
@@ -29,6 +30,7 @@ impl Buffer {
         Self::from_text("")
     }
 
+    /// Creates a buffer from `text`, eagerly building the initial line-offset cache.
     pub fn from_text(text: &str) -> Self {
         let rope = Rope::from_str(text);
         let mut buffer = Self {
@@ -181,24 +183,21 @@ impl Buffer {
         if !index.dirty {
             return;
         }
-        let (starts, max_line_chars) = scan_line_starts(&self.rope);
-        index.starts = starts;
+        let max_line_chars = scan_line_starts(&self.rope, &mut index.starts);
         index.max_line_chars = max_line_chars;
         index.dirty = false;
     }
 
     fn rebuild_line_index(&mut self) {
-        let (starts, max_line_chars) = scan_line_starts(&self.rope);
-        self.index = RefCell::new(LineIndex {
-            starts,
-            max_line_chars,
-            dirty: false,
-        });
+        let index = self.index.get_mut();
+        index.max_line_chars = scan_line_starts(&self.rope, &mut index.starts);
+        index.dirty = false;
     }
 }
 
-fn scan_line_starts(rope: &Rope) -> (Vec<usize>, usize) {
-    let mut starts = Vec::with_capacity(rope.len_lines() + 1);
+fn scan_line_starts(rope: &Rope, starts: &mut Vec<usize>) -> usize {
+    starts.clear();
+    starts.reserve(rope.len_lines() + 1);
     starts.push(0);
     let mut char_offset = 0usize;
     let mut line_chars = 0usize;
@@ -207,50 +206,37 @@ fn scan_line_starts(rope: &Rope) -> (Vec<usize>, usize) {
     for chunk in rope.chunks() {
         let bytes = chunk.as_bytes();
         let mut pos = 0usize;
-        while let Some(rel) = memchr::memchr(b'\n', &bytes[pos..]) {
-            let lf = pos + rel;
-            let seg = &chunk[pos..lf];
-            let seg_chars = if seg.is_ascii() {
-                seg.len()
-            } else {
-                seg.chars().count()
-            };
-            let ends_cr = if lf > pos {
-                bytes[lf - 1] == b'\r'
-            } else {
-                prev_cr
-            };
+        while let Some(rel) = memchr::memchr2(b'\n', b'\r', &bytes[pos..]) {
+            let eol = pos + rel;
+            if bytes[eol] == b'\n' && eol == pos && prev_cr {
+                char_offset += 1;
+                if let Some(last) = starts.last_mut() {
+                    *last = char_offset;
+                }
+                prev_cr = false;
+                pos = eol + 1;
+                continue;
+            }
+            let seg = &chunk[pos..eol];
+            let seg_chars = seg.chars().count();
+            let is_crlf = bytes[eol] == b'\r' && eol + 1 < bytes.len() && bytes[eol + 1] == b'\n';
             line_chars += seg_chars;
-            char_offset += seg_chars + 1;
-            let effective = if ends_cr {
-                line_chars.saturating_sub(1)
-            } else {
-                line_chars
-            };
-            max_line_chars = max_line_chars.max(effective);
+            char_offset += seg_chars + if is_crlf { 2 } else { 1 };
+            max_line_chars = max_line_chars.max(line_chars);
             starts.push(char_offset);
             line_chars = 0;
-            prev_cr = false;
-            pos = lf + 1;
+            prev_cr = bytes[eol] == b'\r' && !is_crlf;
+            pos = eol + if is_crlf { 2 } else { 1 };
         }
         if pos < bytes.len() {
             let seg = &chunk[pos..];
-            let seg_chars = if seg.is_ascii() {
-                seg.len()
-            } else {
-                seg.chars().count()
-            };
+            let seg_chars = seg.chars().count();
             line_chars += seg_chars;
             char_offset += seg_chars;
-            prev_cr = bytes[bytes.len() - 1] == b'\r';
+            prev_cr = false;
         }
     }
-    let last_line_chars = if prev_cr {
-        line_chars.saturating_sub(1)
-    } else {
-        line_chars
-    };
-    (starts, max_line_chars.max(last_line_chars))
+    max_line_chars.max(line_chars)
 }
 
 impl fmt::Display for Buffer {
@@ -352,5 +338,29 @@ mod tests {
         let buffer = Buffer::from_text("abc\r");
         assert_eq!(buffer.line_len_chars(0), Some(3));
         assert_eq!(buffer.max_line_chars(), 3);
+    }
+
+    #[test]
+    fn standalone_cr_and_crlf_split_lines_consistently() {
+        let buffer = Buffer::from_text("a\rb\r\nc\r\r\nd");
+        assert_eq!(buffer.len_lines(), 5);
+        assert_eq!(buffer.line_text(0).as_deref(), Some("a"));
+        assert_eq!(buffer.line_text(1).as_deref(), Some("b"));
+        assert_eq!(buffer.line_text(2).as_deref(), Some("c"));
+        assert_eq!(buffer.line_text(3).as_deref(), Some(""));
+        assert_eq!(buffer.line_text(4).as_deref(), Some("d"));
+        assert_eq!(buffer.char_to_position(1), Some(Position::new(0, 1)));
+        assert_eq!(buffer.char_to_position(2), Some(Position::new(1, 0)));
+    }
+
+    #[test]
+    fn ensure_index_reuses_starts_allocation() {
+        let mut buffer = Buffer::from_text("a\nb\nc\nd\n");
+        let ptr_before = buffer.index.borrow().starts.as_ptr();
+        let cap_before = buffer.index.borrow().starts.capacity();
+        buffer.replace_range(0..1, "x").unwrap();
+        assert_eq!(buffer.len_lines(), 5);
+        assert_eq!(buffer.index.borrow().starts.as_ptr(), ptr_before);
+        assert_eq!(buffer.index.borrow().starts.capacity(), cap_before);
     }
 }

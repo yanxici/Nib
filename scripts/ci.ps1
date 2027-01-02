@@ -6,7 +6,12 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+$cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+    $env:CARGO_HOME
+} else {
+    Join-Path $env:USERPROFILE ".cargo"
+}
+$cargo = Join-Path $cargoHome "bin\cargo.exe"
 if (-not (Test-Path -LiteralPath $cargo)) {
     $cmd = Get-Command cargo -ErrorAction Stop
     $cargo = $cmd.Source

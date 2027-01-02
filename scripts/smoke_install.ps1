@@ -27,7 +27,11 @@ if ([string]::IsNullOrWhiteSpace($Setup)) {
     $Setup = "dist\Nib-Setup-$version.exe"
 }
 
-$setupPath = [System.IO.Path]::GetFullPath((Join-Path $root $Setup))
+if ([System.IO.Path]::IsPathRooted($Setup)) {
+    $setupPath = [System.IO.Path]::GetFullPath($Setup)
+} else {
+    $setupPath = [System.IO.Path]::GetFullPath((Join-Path $root $Setup))
+}
 if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
     throw "installer not found: $setupPath"
 }
@@ -35,7 +39,8 @@ if (-not (Test-Path -LiteralPath $setupPath -PathType Leaf)) {
 $installDir = [System.IO.Path]::GetFullPath((Join-Path $root "target\v0.2-install"))
 $isolatedAppData = [System.IO.Path]::GetFullPath((Join-Path $root "target\v0.2-install-appdata"))
 $targetRoot = [System.IO.Path]::GetFullPath((Join-Path $root "target"))
-if (-not $installDir.StartsWith($targetRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+$targetPrefix = $targetRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+if (-not $installDir.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "install dir escaped target: $installDir"
 }
 if (Test-Path -LiteralPath $installDir) {
@@ -111,7 +116,7 @@ $uninstallExit = $null
 
 try {
     $install = Start-Process -FilePath $setupPath `
-        -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/SP-", "/DIR=$installDir") `
+        -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/SP-", "/DIR=`"$installDir`"") `
         -PassThru -Wait
     $installExit = $install.ExitCode
     if ($installExit -ne 0) {

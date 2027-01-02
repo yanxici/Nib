@@ -19,6 +19,70 @@ use nib_ui_kit::{
 
 const MD_STYLE_CACHE_CAP: usize = 8;
 const LARGE_LINE_CACHE_CAP: usize = 256;
+const LARGE_EXTENT_CACHE_CAP: usize = 64;
+const LARGE_EXTENT_SETTLE: std::time::Duration = std::time::Duration::from_millis(160);
+
+#[derive(Clone, Copy)]
+struct LargeExtentEntry {
+    mmap_ptr: usize,
+    displayed: f32,
+    last_x: f32,
+    deadline: Option<std::time::Instant>,
+    timer_armed: bool,
+}
+
+fn settle_large_extent(
+    tab_id: u64,
+    mmap_ptr: usize,
+    target: f32,
+    x: f32,
+    now: std::time::Instant,
+) -> (f32, Option<std::time::Instant>) {
+    LARGE_EXTENT_SETTLERS.with_borrow_mut(|map| {
+        if !map.contains_key(&tab_id)
+            && map.len() >= LARGE_EXTENT_CACHE_CAP
+            && let Some(&evict) = map.keys().next()
+        {
+            map.remove(&evict);
+        }
+        let entry = map.entry(tab_id).or_insert(LargeExtentEntry {
+            mmap_ptr,
+            displayed: target,
+            last_x: x,
+            deadline: None,
+            timer_armed: false,
+        });
+        if entry.mmap_ptr != mmap_ptr {
+            *entry = LargeExtentEntry {
+                mmap_ptr,
+                displayed: target,
+                last_x: x,
+                deadline: None,
+                timer_armed: false,
+            };
+        }
+        let moved = (x - entry.last_x).abs() > 0.5;
+        entry.last_x = x;
+        if target >= entry.displayed - 0.5 {
+            entry.displayed = target;
+            entry.deadline = None;
+        } else if moved || entry.deadline.is_none() {
+            entry.deadline = Some(now + LARGE_EXTENT_SETTLE);
+        } else if entry.deadline.is_some_and(|deadline| now >= deadline) {
+            entry.displayed = target;
+            entry.deadline = None;
+        }
+        let arm = if let Some(deadline) = entry.deadline
+            && !entry.timer_armed
+        {
+            entry.timer_armed = true;
+            Some(deadline)
+        } else {
+            None
+        };
+        (entry.displayed, arm)
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct MdStyleKey {
@@ -94,6 +158,12 @@ impl LargeLineCache {
             line_idx,
         };
         if let Some(hit) = self.entries.get(&key) {
+            if self.order.back() != Some(&key)
+                && let Some(pos) = self.order.iter().position(|k| *k == key)
+            {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
             return (hit.0.clone(), hit.1);
         }
         let raw = mmap.line_text(line_idx);
@@ -116,6 +186,8 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
     static LARGE_LINE_CACHE: RefCell<LargeLineCache> =
         RefCell::new(LargeLineCache::new());
+    static LARGE_EXTENT_SETTLERS: RefCell<HashMap<u64, LargeExtentEntry>> =
+        RefCell::new(HashMap::new());
 }
 
 fn cached_md_style(p: Palette, base_fs: f32, cx: &App) -> (TextViewStyle, StyleRefinement) {
@@ -805,9 +877,9 @@ fn render_find_bar(
         )
         .accessibility_label(case_tip.clone())
         .tooltip(case_tip)
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(|this, _, window, cx| {
             this.find_match_case = !this.find_match_case;
-            this.refresh_find_matches(cx);
+            this.refresh_find_matches_in(Some(window), cx);
         }));
     let case_btn = if view.find_match_case {
         case_btn.outline().text_color(p.accent)
@@ -882,6 +954,9 @@ fn render_find_bar(
             icon_button("find-close", Ico::X, t(lang, Key::SettingsDismiss), p.muted).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.find_open = false;
+                    if let Some(tab) = this.active_tab_mut() {
+                        tab.find_index.cancel_pending_and_step();
+                    }
                     cx.notify();
                 }),
             ),
@@ -1107,6 +1182,7 @@ fn render_live_markdown(
             card.into_any_element()
         } else if let Some(block) = block {
             let block_start = block.byte_range.start;
+            let tab_id = tab.id;
             let weak = entity_handle.clone();
             let dir_for_img = base_dir.clone();
             let cached_raw = tab
@@ -1128,7 +1204,7 @@ fn render_live_markdown(
                     let ev_clone = ev.clone();
                     if let Some(view) = weak.upgrade() {
                         view.update(cx, |this, cx| {
-                            if let Some(tab) = this.active_tab_mut() {
+                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                                 tab.toggle_task_checkbox(block_start, &ev_clone, window, cx);
                             }
                             cx.notify();
@@ -1257,6 +1333,7 @@ fn render_read_markdown(
     let base_fs = view.settings.reading_font_size;
     let (md_style, bq_style) = cached_md_style(p, base_fs, cx);
     let base_dir = tab.base_dir();
+    let tab_id = tab.id;
     let weak = cx.entity().downgrade();
 
     let state_weak = tab.preview_state.downgrade();
@@ -1284,7 +1361,7 @@ fn render_read_markdown(
             let ev_clone = ev.clone();
             if let Some(view) = weak.upgrade() {
                 view.update(cx, |this, cx| {
-                    if let Some(tab) = this.active_tab_mut() {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.toggle_task_checkbox(0, &ev_clone, window, cx);
                     }
                     cx.notify();
@@ -1336,6 +1413,7 @@ fn render_split_markdown(
     let base_fs = view.settings.reading_font_size;
     let (md_style, bq_style) = cached_md_style(p, base_fs, cx);
     let base_dir = tab.base_dir();
+    let tab_id = tab.id;
     let weak = cx.entity().downgrade();
 
     let state_weak = tab.preview_state.downgrade();
@@ -1362,7 +1440,7 @@ fn render_split_markdown(
             let ev_clone = ev.clone();
             if let Some(view) = weak.upgrade() {
                 view.update(cx, |this, cx| {
-                    if let Some(tab) = this.active_tab_mut() {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.toggle_task_checkbox(0, &ev_clone, window, cx);
                     }
                     cx.notify();
@@ -1438,7 +1516,7 @@ fn render_large_file_view(
     p: Palette,
     lang: Locale,
     window: &mut Window,
-    cx: &App,
+    cx: &mut Context<WorkspaceView>,
 ) -> Div {
     let Some(mmap) = tab.large_file.clone() else {
         return div();
@@ -1446,11 +1524,10 @@ fn render_large_file_view(
     let tab_id = tab.id;
     let mono_font = Palette::mono_font(cx);
     let line_count = mmap.line_count();
-    let mb = mmap.byte_len() as f64 / (1024.0 * 1024.0);
     let banner_text = fill(
         t(lang, Key::LargeFileBanner),
         &[
-            ("size", &format!("{mb:.1} MB")),
+            ("size", &format_bytes(mmap.byte_len() as u64)),
             ("lines", &line_count.to_string()),
         ],
     );
@@ -1466,6 +1543,7 @@ fn render_large_file_view(
         (f32::from(window.viewport_size().width) * 0.6).max(1.0)
     };
     let scroll_top = (-f32::from(base.offset().y)).max(0.0) as f64;
+    let scroll_x = (-f32::from(base.offset().x)).max(0.0);
     let content_h = line_count as f64 * LINE_H as f64;
     let visible = hscroll::visible_line_range(
         scroll_top,
@@ -1482,7 +1560,27 @@ fn render_large_file_view(
         let (_, line_px) = cached_large_line(tab_id, &mmap, line_idx, ascii_w, cjk_w);
         max_line_px = max_line_px.max(line_px);
     }
-    let width = (max_line_px + 64.0 + 12.0 + hscroll::H_PADDING_PX + 24.0).max(vp_w);
+    let digits = line_count.max(1).ilog10() as usize + 1;
+    let gutter_w = ((digits as f32 * ascii_w) + 12.0).max(64.0);
+    let target_w = (max_line_px + gutter_w + 12.0 + hscroll::H_PADDING_PX + 24.0).max(vp_w);
+    let now = cx.background_executor().now();
+    let (width, settle_deadline) =
+        settle_large_extent(tab_id, Arc::as_ptr(&mmap) as usize, target_w, scroll_x, now);
+    if let Some(deadline) = settle_deadline {
+        let timer = cx
+            .background_executor()
+            .timer(deadline.saturating_duration_since(now));
+        cx.spawn_in(window, async move |weak, cx| {
+            timer.await;
+            LARGE_EXTENT_SETTLERS.with_borrow_mut(|map| {
+                if let Some(entry) = map.get_mut(&tab_id) {
+                    entry.timer_armed = false;
+                }
+            });
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
 
     let mmap_for_list = Arc::clone(&mmap);
     let mono_for_list = mono_font.clone();
@@ -1509,7 +1607,7 @@ fn render_large_file_view(
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(64.))
+                                .w(px(gutter_w))
                                 .text_right()
                                 .text_color(p.faint)
                                 .child((line_idx + 1).to_string()),

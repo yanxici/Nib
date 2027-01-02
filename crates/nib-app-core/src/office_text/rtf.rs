@@ -86,6 +86,18 @@ pub(super) fn extract(data: &[u8], p: Progress<'_>) -> Option<String> {
                 let symbol = *data.get(i)?;
                 i += 1;
                 if !symbol.is_ascii_alphabetic() {
+                    if matches!(symbol, b'\r' | b'\n') {
+                        if skip > 0 {
+                            skip -= 1;
+                        } else if !state.hidden {
+                            flush(&mut raw, &mut out, &mut pending_high, state)?;
+                            if pending_high.is_some() {
+                                return None;
+                            }
+                            append(&mut out, "\n")?;
+                        }
+                        continue;
+                    }
                     let literal = match symbol {
                         b'\'' => {
                             let pair = std::str::from_utf8(data.get(i..i + 2)?).ok()?;
@@ -122,38 +134,58 @@ pub(super) fn extract(data: &[u8], p: Progress<'_>) -> Option<String> {
                 while data.get(i).is_some_and(u8::is_ascii_digit) {
                     i += 1;
                 }
-                let arg = if i > number {
+                let has_arg = i > number;
+                let arg: Option<i32> = if has_arg {
                     std::str::from_utf8(&data[number..i])
                         .ok()?
                         .parse::<i32>()
-                        .ok()?
+                        .ok()
                 } else {
-                    0
+                    Some(0)
                 };
                 if data.get(i) == Some(&b' ') {
                     i += 1;
                 }
                 match name {
                     b"bin" => {
-                        i = i.checked_add(usize::try_from(arg).ok()?)?;
+                        let count = usize::try_from(arg?).ok()?;
+                        let next_i = i.checked_add(count)?;
+                        if next_i > data.len() {
+                            return None;
+                        }
+                        i = next_i;
                     }
                     b"fonttbl" | b"colortbl" | b"stylesheet" | b"info" | b"pict" | b"object"
                     | b"fldinst" | b"listtable" | b"listoverridetable" | b"generator" => {
                         state.hidden = true
                     }
                     _ if state.hidden => (),
-                    b"ansicpg" => {
-                        state.codec = Some(match arg {
-                            936 | 54936 => encoding_rs::GB18030,
-                            65001 => encoding_rs::UTF_8,
-                            n => {
-                                encoding_rs::Encoding::for_label(format!("windows-{n}").as_bytes())?
+                    b"ansicpg" => match arg? {
+                        0 => (),
+                        932 => state.codec = Some(encoding_rs::SHIFT_JIS),
+                        936 | 54936 => state.codec = Some(encoding_rs::GB18030),
+                        949 => state.codec = Some(encoding_rs::EUC_KR),
+                        950 => state.codec = Some(encoding_rs::BIG5),
+                        65001 => state.codec = Some(encoding_rs::UTF_8),
+                        n if n > 0 => {
+                            if let Some(enc) =
+                                encoding_rs::Encoding::for_label(format!("windows-{n}").as_bytes())
+                            {
+                                state.codec = Some(enc);
                             }
-                        })
-                    }
-                    b"uc" => state.fallback = usize::try_from(arg).ok()?,
+                        }
+                        _ => (),
+                    },
+                    b"uc" => state.fallback = usize::try_from(arg?).ok()?,
                     b"u" => {
-                        push_utf16_unit(&mut out, &mut pending_high, arg as u16)?;
+                        if !has_arg {
+                            return None;
+                        }
+                        let code = arg?;
+                        if !(-32768..=65535).contains(&code) {
+                            return None;
+                        }
+                        push_utf16_unit(&mut out, &mut pending_high, code as u16)?;
                         skip = state.fallback;
                     }
                     b"par" | b"line" => {

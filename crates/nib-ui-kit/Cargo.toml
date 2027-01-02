@@ -7,7 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 nib-app-core.workspace = true
-anyhow.workspace = true
 gpui.workspace = true
 gpui-base.workspace = true
 gpui-component.workspace = true

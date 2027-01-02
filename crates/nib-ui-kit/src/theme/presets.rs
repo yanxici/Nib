@@ -294,6 +294,35 @@ mod tests {
                     "{:?} (dark={dark}) ink ladder out of order: ink={c_ink:.2}, ink2={c_ink2:.2}, ink3={c_ink3:.2}, faint={c_faint:.2}",
                     id,
                 );
+
+                let chrome_alpha = if dark { 0.70_f32 } else { 0.72_f32 };
+                let rail_alpha = if dark { 0.62_f32 } else { 0.66_f32 };
+                let scrim_alpha = if dark { 0.04_f32 } else { 0.015_f32 };
+                for (glow_name, glow_rgb, glow_alpha) in [
+                    ("left", v.glow.left, v.glow.backdrop_left_a),
+                    ("right", v.glow.right, v.glow.backdrop_right_a),
+                ] {
+                    let backdrop_peak = mix_rgb(glow_rgb, v.app, glow_alpha);
+                    let backdrop_scrim = mix_rgb(v.ink, backdrop_peak, scrim_alpha);
+                    for (surface_name, base_rgb, layer_alpha) in [
+                        ("glass_chrome", v.chrome, chrome_alpha),
+                        ("glass_rail", v.panel, rail_alpha),
+                    ] {
+                        for (backdrop_name, backdrop_rgb) in
+                            [("peak", backdrop_peak), ("peak+scrim", backdrop_scrim)]
+                        {
+                            let bg = mix_rgb(base_rgb, backdrop_rgb, layer_alpha);
+                            for (fg_name, fg) in foregrounds {
+                                let ratio = contrast_ratio(fg, bg);
+                                assert!(
+                                    ratio >= 4.5,
+                                    "{:?} (dark={dark}) {fg_name} (#{fg:06x}) on {surface_name} over {glow_name} {backdrop_name} (#{bg:06x}) has contrast {ratio:.2}:1 (< 4.5:1)",
+                                    id,
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }

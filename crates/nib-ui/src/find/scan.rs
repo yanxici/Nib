@@ -378,6 +378,16 @@ pub(super) fn next_from_limited(
     StepScan::NotFound
 }
 
+/// Upper bound on how many source bytes a match of `query` can span.
+pub(super) fn max_match_span(query: &str, match_case: bool) -> usize {
+    if match_case {
+        query.len()
+    } else {
+        // Each folded scalar can have consumed at most four source bytes.
+        query.chars().flat_map(fold_char).count().saturating_mul(4)
+    }
+}
+
 /// Reverse chunked literal search ending at or before `limit_end` (char boundary).
 /// Uses `memchr::memmem::FinderRev` on 128 KiB chunks with overlap `span - 1`
 /// so cross-chunk matches and Unicode case-folding boundaries stay exact.
@@ -410,7 +420,7 @@ fn rfind_before_limited(
     let mut window_end = boundary(text, limit_end);
 
     while window_end >= min_window && !cancel.load(Ordering::Relaxed) {
-        if *budget == 0 || *budget < span {
+        if *budget == 0 || (*budget < span && window_end > *budget) {
             return StepScan::ExhaustedBudget;
         }
         let step = chunk_cap.min(*budget);
@@ -633,6 +643,9 @@ pub(super) fn replace_all(
     cancel: &AtomicBool,
     limit: usize,
 ) -> Result<Option<Rope>, TooLarge> {
+    if query.is_empty() || (match_case && query == replacement) {
+        return Ok(None);
+    }
     let mut builder = RopeBuilder::new();
     let mut written = 0usize;
     let mut matched = false;
@@ -719,5 +732,31 @@ mod cursor_step_tests {
         assert_eq!(w, 0..3);
         let wb = prev_from(text.as_str().into(), "foo", true, 0, &cancel).unwrap();
         assert_eq!(wb.start, last);
+    }
+
+    #[test]
+    fn replace_all_noop_match_case_returns_none() {
+        let cancel = AtomicBool::new(false);
+        assert!(
+            replace_all("foo bar".into(), "foo", true, "foo", &cancel, 1024)
+                .unwrap()
+                .is_none()
+        );
+        // Case-insensitive replace with differing case is still a real edit.
+        let edited = replace_all("FOO bar".into(), "foo", false, "foo", &cancel, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(edited.to_string(), "foo bar");
+    }
+
+    #[test]
+    fn rfind_before_limited_does_not_exhaust_when_remainder_fits_budget() {
+        let cancel = AtomicBool::new(false);
+        // Match span is 6 bytes, window_end is 5 bytes, budget is 5 bytes:
+        // the entire prefix fits inside the remaining budget and must report NotFound.
+        let res = prev_from_limited("hello".into(), "abcdef", true, 5, 5, &cancel);
+        assert!(matches!(res, StepScan::NotFound));
+        assert_eq!(max_match_span("abc", true), 3);
+        assert_eq!(max_match_span("İ", false), 8);
     }
 }

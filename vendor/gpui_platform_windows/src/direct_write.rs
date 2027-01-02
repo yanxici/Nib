@@ -600,20 +600,23 @@ impl DirectWriteState {
     ) -> Result<LineLayout> {
         let tab_interval = if let Some(first_run) = font_runs.first() {
             let key = (first_run.font_id, font_size);
-            let interval = match self.tab_intervals.get(&key).copied() {
-                Some(interval) => interval,
+            match self.tab_intervals.get(&key).copied() {
+                Some(interval) => Some(interval),
                 None => {
                     let space = self
                         .glyph_for_char(first_run.font_id, ' ')
                         .context("failed to find the initial font's space glyph")?;
                     let advance = self.get_advance(first_run.font_id, space)?.width;
                     let units_per_em = self.font_metrics(first_run.font_id).units_per_em;
-                    let interval = font_size * (4.0 * advance / units_per_em as f32);
-                    self.tab_intervals.insert(key, interval);
-                    interval
+                    if units_per_em > 0 {
+                        let interval = font_size * (4.0 * advance / units_per_em as f32);
+                        self.tab_intervals.insert(key, interval);
+                        Some(interval)
+                    } else {
+                        None
+                    }
                 }
-            };
-            Some(interval)
+            }
         } else {
             None
         };

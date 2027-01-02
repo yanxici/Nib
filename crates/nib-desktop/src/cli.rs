@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,14 +37,16 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !matches!(
-                    out.components().next_back(),
-                    None | Some(Component::RootDir | Component::Prefix(_))
-                ) {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
                     out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir) => {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+                Some(Component::CurDir) => unreachable!("CurDir is never pushed"),
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -54,43 +57,54 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     }
 }
 
-pub fn resolve_cli_path(raw: &str, cwd: Option<&Path>) -> PathBuf {
+pub fn resolve_cli_path(raw: &OsStr, cwd: Option<&Path>) -> PathBuf {
     let path = Path::new(raw);
     if path.is_absolute() {
-        normalize_lexical(path)
-    } else if let Some(base) = cwd {
+        return normalize_lexical(path);
+    }
+    #[cfg(windows)]
+    if path.components().any(|c| matches!(c, Component::Prefix(_))) {
+        // Resolve Windows drive-relative paths (e.g. `D:foo.md`) via GetFullPathNameW.
+        return std::path::absolute(path)
+            .map(|p| normalize_lexical(&p))
+            .unwrap_or_else(|_| normalize_lexical(path));
+    }
+    if let Some(base) = cwd {
         normalize_lexical(&base.join(path))
     } else {
         normalize_lexical(path)
     }
 }
 
-pub fn parse_cli_args(args: &[String], cwd: Option<&Path>) -> CliOutcome {
+pub fn parse_cli_args(args: &[OsString], cwd: Option<&Path>) -> CliOutcome {
     let mut config = CliConfig::default();
     let mut end_of_options = false;
 
     for arg in args {
+        if arg.is_empty() {
+            continue;
+        }
         if end_of_options {
             config.initial_paths.push(resolve_cli_path(arg, cwd));
             continue;
         }
-        match arg.as_str() {
-            "--" => {
+        match arg.to_str() {
+            Some("--") => {
                 end_of_options = true;
             }
-            "-h" | "--help" => {
+            Some("-h" | "--help") => {
                 return CliOutcome::ExitSuccess(help_text());
             }
-            "-V" | "--version" => {
+            Some("-V" | "--version") => {
                 return CliOutcome::ExitSuccess(version_text());
             }
-            "--sample" => {
+            Some("--sample") => {
                 config.open_sample = true;
             }
-            "--welcome" => {
+            Some("--welcome") => {
                 config.open_welcome = true;
             }
-            _ if arg.starts_with('-') => {
+            _ if arg.as_encoded_bytes().starts_with(b"-") => {
                 let candidate = resolve_cli_path(arg, cwd);
                 if candidate.exists() {
                     config.initial_paths.push(candidate);
@@ -98,7 +112,8 @@ pub fn parse_cli_args(args: &[String], cwd: Option<&Path>) -> CliOutcome {
                     return CliOutcome::ExitError {
                         code: 2,
                         message: format!(
-                            "Unknown option: {arg}\nRun `Nib --help` for usage information."
+                            "Unknown option: {}\nRun `Nib --help` for usage information.",
+                            arg.to_string_lossy()
                         ),
                     };
                 }
@@ -226,5 +241,78 @@ mod tests {
             })
         );
         let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn leading_parent_dir_preserved_without_cwd() {
+        let out = parse_cli_args(&["../notes.md".into(), "../../a/../b.md".into()], None);
+        assert_eq!(
+            out,
+            CliOutcome::Launch(CliConfig {
+                initial_paths: vec![PathBuf::from("../notes.md"), PathBuf::from("../../b.md")],
+                open_sample: false,
+                open_welcome: false,
+            })
+        );
+    }
+
+    #[test]
+    fn empty_args_are_ignored_before_and_after_double_dash() {
+        let cwd = temp_dir();
+        let out = parse_cli_args(
+            &[
+                "".into(),
+                "a.md".into(),
+                "--".into(),
+                "".into(),
+                "-b.md".into(),
+            ],
+            Some(&cwd),
+        );
+        assert_eq!(
+            out,
+            CliOutcome::Launch(CliConfig {
+                initial_paths: vec![cwd.join("a.md"), cwd.join("-b.md")],
+                open_sample: false,
+                open_welcome: false,
+            })
+        );
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unpaired_surrogate_arg_is_preserved_without_panic() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let cwd = temp_dir();
+        let bad = OsString::from_wide(&[0xD800, b'.' as u16, b'm' as u16, b'd' as u16]);
+        let out = parse_cli_args(std::slice::from_ref(&bad), Some(&cwd));
+        assert_eq!(
+            out,
+            CliOutcome::Launch(CliConfig {
+                initial_paths: vec![cwd.join(&bad)],
+                open_sample: false,
+                open_welcome: false,
+            })
+        );
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_path_is_absolutized() {
+        let cwd = std::env::current_dir().unwrap();
+        let Some(Component::Prefix(prefix)) = cwd.components().next() else {
+            return;
+        };
+        let mut raw = OsString::from(prefix.as_os_str());
+        raw.push("foo.md");
+        let resolved = resolve_cli_path(&raw, None);
+        assert!(
+            resolved.is_absolute(),
+            "expected absolute path, got {resolved:?}"
+        );
+        assert_eq!(resolved.file_name(), Some(OsStr::new("foo.md")));
     }
 }

@@ -2,11 +2,14 @@
 
 mod cli;
 
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cli::{CliOutcome, parse_cli_args};
 use gpui_kit::component::{Root, TitleBar};
@@ -14,10 +17,12 @@ use gpui_kit::*;
 use nib_ui::WorkspaceView;
 
 const MAX_LOG_BYTES: u64 = 512 * 1024;
+const ROTATE_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
 
 struct LogState {
     file: Option<fs::File>,
     len: u64,
+    rotate_retry_at: Option<Instant>,
 }
 
 struct CountingWriter<'a> {
@@ -46,40 +51,64 @@ impl RotatingFileLogger {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
-            state: Mutex::new(LogState { file: None, len: 0 }),
+            state: Mutex::new(LogState {
+                file: None,
+                len: 0,
+                rotate_retry_at: None,
+            }),
         }
     }
 
-    fn rotate(&self, state: &mut LogState) {
+    fn try_rotate_and_reopen(&self, state: &mut LogState, open_existing: Option<fs::File>) {
+        drop(open_existing);
         state.file = None;
-        state.len = 0;
         let rotated = self.path.with_extension("log.1");
         let _ = fs::remove_file(&rotated);
-        let _ = fs::rename(&self.path, &rotated);
+        match fs::rename(&self.path, &rotated) {
+            Ok(()) => {
+                state.len = 0;
+                state.rotate_retry_at = None;
+            }
+            Err(_) => {
+                // Keep appending to the current log file and back off rotation retries
+                // when another Nib instance or external handle blocks rename.
+                state.rotate_retry_at = Some(Instant::now() + ROTATE_RETRY_COOLDOWN);
+            }
+        }
+        if let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            state.len = file.metadata().map(|m| m.len()).unwrap_or(0);
+            state.file = Some(file);
+        }
     }
 
     fn ensure_file(&self, state: &mut LogState) {
-        if state.file.is_some() && state.len < MAX_LOG_BYTES {
+        if state.file.is_some() {
+            if state.len < MAX_LOG_BYTES
+                || state.rotate_retry_at.is_some_and(|at| Instant::now() < at)
+            {
+                return;
+            }
+            let existing = state.file.take();
+            self.try_rotate_and_reopen(state, existing);
             return;
-        }
-        if state.file.is_some() && state.len >= MAX_LOG_BYTES {
-            self.rotate(state);
         }
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let open = |path: &PathBuf| OpenOptions::new().create(true).append(true).open(path);
-        let Ok(file) = open(&self.path) else {
+        let Ok(file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        else {
             return;
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len >= MAX_LOG_BYTES {
-            drop(file);
-            self.rotate(state);
-            if let Ok(fresh) = open(&self.path) {
-                state.len = fresh.metadata().map(|m| m.len()).unwrap_or(0);
-                state.file = Some(fresh);
-            }
+        if len >= MAX_LOG_BYTES && !state.rotate_retry_at.is_some_and(|at| Instant::now() < at) {
+            self.try_rotate_and_reopen(state, Some(file));
         } else {
             state.len = len;
             state.file = Some(file);
@@ -175,7 +204,7 @@ fn show_fatal_error_dialog(message: &str) {
 
 #[cfg(not(target_os = "windows"))]
 fn show_fatal_error_dialog(message: &str) {
-    eprintln!("{message}");
+    let _ = writeln!(std::io::stderr(), "{message}");
 }
 
 gpui_kit::assets::icon_assets!(
@@ -276,17 +305,17 @@ impl gpui_kit::AssetSource for NibAssets {
 fn main() -> ExitCode {
     init_file_logger();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let cwd = std::env::current_dir().ok();
     let cfg = match parse_cli_args(&args, cwd.as_deref()) {
         CliOutcome::ExitSuccess(msg) => {
             attach_parent_console();
-            println!("{msg}");
+            let _ = writeln!(std::io::stdout(), "{msg}");
             return ExitCode::SUCCESS;
         }
         CliOutcome::ExitError { code, message } => {
             attach_parent_console();
-            eprintln!("{message}");
+            let _ = writeln!(std::io::stderr(), "{message}");
             return ExitCode::from(code);
         }
         CliOutcome::Launch(cfg) => cfg,
@@ -311,6 +340,9 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+
+    let open_failed = Arc::new(AtomicBool::new(false));
+    let open_failed_ui = open_failed.clone();
 
     gpui_kit::application()
         .with_assets(NibAssets)
@@ -371,6 +403,7 @@ fn main() -> ExitCode {
             });
             cx.spawn(async move |cx| {
                 if let Err(err) = open_task.await {
+                    open_failed_ui.store(true, Ordering::Release);
                     log::error!("Failed to open Nib main window: {err:#}");
                     show_fatal_error_dialog(&format!(
                         "Nib failed to initialize the application window:\n\n{err:#}"
@@ -382,14 +415,19 @@ fn main() -> ExitCode {
             cx.activate(true);
         });
 
-    ExitCode::SUCCESS
+    if open_failed.load(Ordering::Acquire) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::NibIcons;
+    use super::{MAX_LOG_BYTES, NibIcons, RotatingFileLogger};
     use gpui_kit::AssetSource;
     use nib_ui::Ico;
+    use std::fs;
 
     #[test]
     fn nib_assets_embed_every_ico_variant() {
@@ -400,5 +438,32 @@ mod tests {
                 .unwrap_or_else(|| panic!("{} missing from NibIcons", ico.path()));
             assert!(!bytes.is_empty());
         }
+    }
+
+    #[test]
+    fn rotating_logger_keeps_appending_when_rotation_fails() {
+        let dir = std::env::temp_dir().join(format!("nib_log_retry_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("nib.log");
+        let rotated_blocker = log_path.with_extension("log.1");
+        // A non-empty directory at `nib.log.1` forces remove_file/rename to fail.
+        fs::create_dir_all(&rotated_blocker).unwrap();
+        fs::write(rotated_blocker.join("keep"), b"x").unwrap();
+        fs::write(&log_path, vec![b'a'; MAX_LOG_BYTES as usize]).unwrap();
+
+        let logger = RotatingFileLogger::new(log_path.clone());
+        let record = log::Record::builder()
+            .level(log::Level::Error)
+            .target("test")
+            .args(format_args!("kept-after-failed-rotate"))
+            .build();
+        log::Log::log(&logger, &record);
+        log::Log::log(&logger, &record);
+
+        let contents = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(contents.matches("kept-after-failed-rotate").count(), 2);
+        assert!(logger.state.lock().unwrap().rotate_retry_at.is_some());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,7 @@
 //! retry: the only commit point is a same-directory atomic rename.
 use super::*;
 use crate::doc_tab::{FileStamp, file_stamp};
-use nib_app_core::save_file_atomic_chunks_checked;
+use nib_app_core::save_file_atomic_chunks_checked_stamp;
 
 #[derive(Clone, Copy)]
 struct SaveIntent {
@@ -138,7 +138,13 @@ impl WorkspaceView {
         let snapshot = tab.editor_state.read(cx).text().clone();
         tab.saving = true;
         let write = move || {
-            save_file_atomic_chunks_checked(&path, snapshot.chunks(), encoding, ending, expected)?;
+            save_file_atomic_chunks_checked_stamp(
+                &path,
+                snapshot.chunks(),
+                encoding,
+                ending,
+                expected,
+            )?;
             let stamp = file_stamp(&path);
             Ok((path, stamp))
         };
@@ -188,7 +194,16 @@ impl WorkspaceView {
             }
         };
         tab.disk_stamp = stamp;
-        let changed_path = tab.path.as_ref() != Some(&path);
+        let new_key = normalized_path_key(&path);
+        let duplicate_open = self.tabs.iter().any(|t| {
+            t.id != intent.tab_id && t.normalized_path_key.as_deref() == Some(new_key.as_str())
+        });
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == intent.tab_id)
+            .unwrap();
+        let changed_path = tab.normalized_path_key.as_deref() != Some(new_key.as_str());
         if changed_path {
             tab.title = path
                 .file_name()
@@ -198,6 +213,7 @@ impl WorkspaceView {
             tab.special_state = TabSpecialState::None;
             tab.stream = None;
             tab.decode_lossy = false;
+            tab.on_path_changed(window, cx);
             record_recent(&mut self.session.recent_files, &path);
         }
         // User edits are allowed while the snapshot is being encoded. Never mark
@@ -217,8 +233,21 @@ impl WorkspaceView {
             self.reject_save(Key::SavedOlderRevision, cx);
             return;
         }
-        let msg = fill(t(self.locale(), Key::ToastSaved), &[("name", &name)]);
-        self.show_toast(msg, false, cx);
+        let lang = self.locale();
+        let msg = if duplicate_open {
+            let warn = if lang == Locale::ZhCn {
+                "该路径已在另一个标签页中打开"
+            } else {
+                "path is also open in another tab"
+            };
+            format!(
+                "{} ({warn})",
+                fill(t(lang, Key::ToastSaved), &[("name", &name)])
+            )
+        } else {
+            fill(t(lang, Key::ToastSaved), &[("name", &name)])
+        };
+        self.show_toast(msg, duplicate_open, cx);
         if intent.close_after_save {
             self.force_close_tab_by_id(intent.tab_id, window, cx);
         }

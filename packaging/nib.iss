@@ -3,7 +3,7 @@
   #define MyAppVersion AppVersion
 #else
   #ifndef MyAppVersion
-    #define MyAppVersion "0.3.7"
+    #define MyAppVersion "0.3.8"
   #endif
 #endif
 #ifndef ExeSource
@@ -50,6 +50,7 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.en.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\crates\nib-desktop\assets\fonts\OFL-JetBrainsMono.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Nib"; Filename: "{app}\{#MyAppExeName}"
@@ -61,6 +62,34 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\Nib"; ValueType: string; ValueName
 Root: HKCU; Subkey: "Software\Classes\*\shell\Nib\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Nib"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".txt"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".log"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".md"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".markdown"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".mdown"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".mkd"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".mdx"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".text"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".ini"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".cfg"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".conf"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".toml"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".yaml"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".yml"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".json"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".xml"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".csv"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".tsv"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".html"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".css"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".js"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".ts"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".py"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".rs"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".bat"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".cmd"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".ps1"; ValueData: ""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Applications\Nib.exe\SupportedTypes"; ValueType: string; ValueName: ".sh"; ValueData: ""; Tasks: contextmenu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch Nib"; Flags: nowait postinstall skipifsilent
@@ -110,18 +139,24 @@ var
 function FindRunningNibDir: String;
 var
   Pids: array of DWORD;
-  Needed, Count, i, BufLen: DWORD;
+  Capacity, Needed, Count, i, BufLen: DWORD;
   Handle: THandle;
   Buf, Path: String;
 begin
   Result := '';
-  SetLength(Pids, 4096);
+  Capacity := 4096;
   Needed := 0;
-  if not EnumProcesses(Pids[0], 16384, Needed) then
-    exit;
+  repeat
+    SetLength(Pids, Capacity);
+    if not EnumProcesses(Pids[0], Capacity * 4, Needed) then
+      exit;
+    if (Needed < Capacity * 4) or (Capacity >= 65536) then
+      break;
+    Capacity := Capacity * 2;
+  until False;
   Count := Needed div 4;
-  if Count > 4096 then
-    Count := 4096;
+  if Count > Capacity then
+    Count := Capacity;
   SetLength(Buf, 32768);
   for i := 0 to Count - 1 do
   begin
@@ -162,7 +197,9 @@ begin
   begin
     if DetectedNibDir = '' then
       DetectedNibDir := FindRunningNibDir;
-    if DetectedNibDir <> '' then
+    if (DetectedNibDir <> '') and
+       ((Trim(WizardForm.DirEdit.Text) = '') or
+        not FileExists(AddBackslash(WizardForm.DirEdit.Text) + 'unins000.exe')) then
     begin
       WizardForm.DirEdit.Text := DetectedNibDir;
       Log('Using running app directory for update: ' + DetectedNibDir);
@@ -174,6 +211,39 @@ end;
 // close Nib, which previously skipped `[Run]` and left the app closed. Relaunch
 // Nib after a silent update, while leaving `/VERYSILENT` automation alone.
 function ShouldRelaunchAfterSilentUpdate: Boolean;
+var
+  Tail, Token: String;
+  i, Len: Integer;
+  Ch: Char;
+  InQuotes: Boolean;
 begin
-  Result := Pos('/VERYSILENT', Uppercase(GetCmdTail)) = 0;
+  Result := True;
+  Tail := Uppercase(GetCmdTail);
+  Len := Length(Tail);
+  i := 1;
+  while i <= Len do
+  begin
+    while (i <= Len) and ((Tail[i] = ' ') or (Tail[i] = #9)) do
+      i := i + 1;
+    if i > Len then
+      break;
+    Token := '';
+    InQuotes := False;
+    while i <= Len do
+    begin
+      Ch := Tail[i];
+      if Ch = '"' then
+        InQuotes := not InQuotes
+      else if not InQuotes and ((Ch = ' ') or (Ch = #9)) then
+        break
+      else
+        Token := Token + Ch;
+      i := i + 1;
+    end;
+    if Token = '/VERYSILENT' then
+    begin
+      Result := False;
+      exit;
+    end;
+  end;
 end;

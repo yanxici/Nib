@@ -309,6 +309,10 @@ impl D3D11Renderer {
         if let Some(resources) = &self.resources {
             resources.depth_stencil.lock().take();
         }
+        // Flush deferred resource releases on the immediate context before `Trim()`
+        // so the driver can reclaim the dropped depth-stencil buffer.
+        // SAFETY: Called on minimize when no draw calls are active; does not clear state.
+        unsafe { devices.device_context.Flush() };
         let dxgi3 = devices
             .dxgi_device
             .as_ref()

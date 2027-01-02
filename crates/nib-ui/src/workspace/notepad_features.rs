@@ -106,6 +106,7 @@ impl WorkspaceView {
         if tab.encoding != encoding {
             tab.encoding = encoding;
             tab.dirty = true;
+            tab.revision = tab.revision.wrapping_add(1);
             let msg = fill(
                 t(self.locale(), Key::EncodingSwitchDirtyHint),
                 &[("encoding", encoding.label())],
@@ -127,9 +128,10 @@ impl WorkspaceView {
         if tab.line_ending != ending {
             tab.line_ending = ending;
             tab.dirty = true;
+            tab.revision = tab.revision.wrapping_add(1);
             let msg = fill(
-                t(self.locale(), Key::EncodingSwitchDirtyHint),
-                &[("encoding", ending.label())],
+                t(self.locale(), Key::LineEndingSwitchDirtyHint),
+                &[("ending", ending.label())],
             );
             self.show_toast(msg, false, cx);
         }
@@ -158,6 +160,9 @@ impl WorkspaceView {
             );
             return;
         }
+        if tab.is_markdown() && tab.view_mode == ViewMode::Read {
+            return;
+        }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -176,21 +181,14 @@ impl WorkspaceView {
                 ed.focus(window, cx);
             });
         }
-        tab.pull_from_editor(cx);
-        let target_rev = tab.revision;
+        let changed = tab.pull_from_editor(cx);
+        if changed {
+            crate::wrap_job::on_edit(tab, cx);
+        }
         tab.ensure_derived_synced(cx);
-        let tab_id = tab.id;
-        cx.spawn(async move |weak, cx| {
-            let _ = weak.update(cx, |this, cx| {
-                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
-                    && tab.revision == target_rev
-                {
-                    tab.sync_derived_for_mode(cx);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        if changed && self.find_open {
+            self.refresh_find_matches(cx);
+        }
         cx.notify();
     }
 
@@ -234,7 +232,18 @@ impl WorkspaceView {
         self.go_to_open = false;
         self.go_to_error = None;
         if let Some(tab) = self.active_tab() {
-            tab.editor_state.update(cx, |ed, cx| ed.focus(window, cx));
+            if tab.is_read_only_surface() || (tab.is_markdown() && tab.view_mode == ViewMode::Read)
+            {
+                self.focus_handle.focus(window, cx);
+            } else if tab.is_markdown() && tab.view_mode == ViewMode::Live {
+                if let Some(ta) = tab.block_editor.clone() {
+                    ta.update(cx, |st, cx| st.focus(window, cx));
+                } else {
+                    self.focus_handle.focus(window, cx);
+                }
+            } else {
+                tab.editor_state.update(cx, |ed, cx| ed.focus(window, cx));
+            }
         } else {
             self.focus_handle.focus(window, cx);
         }
@@ -270,6 +279,7 @@ impl WorkspaceView {
         }
 
         tab.commit_active_block(window, cx);
+        tab.pull_from_editor(cx);
         tab.ensure_derived_synced(cx);
         let (byte_offset, row, character) = {
             let ed = tab.editor_state.read(cx);
@@ -277,13 +287,11 @@ impl WorkspaceView {
             let lines_len = text.lines_len().max(1);
             let row = (line_1.min(lines_len as u64).saturating_sub(1)) as usize;
             let line_start = text.line_start_offset(row);
-            let line_text = text.slice_lines(row..row + 1).to_string();
-            let line_text = line_text.trim_end_matches(['\r', '\n']);
             let col0 = col_1.unwrap_or(1).saturating_sub(1);
             let mut char_count = 0u32;
             let mut byte_off = line_start;
-            for ch in line_text.chars() {
-                if char_count as u64 >= col0 {
+            for ch in text.slice_lines(row..row + 1).chars() {
+                if ch == '\r' || ch == '\n' || char_count as u64 >= col0 {
                     break;
                 }
                 byte_off += ch.len_utf8();
@@ -327,14 +335,21 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let mut last_file_idx = None;
+        let mut opened_dir = false;
         for p in paths {
             if p.is_dir() {
                 self.session.workspace_folder = Some(p);
+                self.expanded_dirs.clear();
                 self.left_panel = Some(LeftPanel::Files);
+                self.settings.sidebar_open = true;
+                opened_dir = true;
             } else {
                 self.open_file_path(p, window, cx);
                 last_file_idx = self.active_tab;
             }
+        }
+        if opened_dir {
+            self.refresh_dir_cache_silent(cx);
         }
         if let Some(idx) = last_file_idx {
             self.active_tab = Some(idx);
@@ -406,7 +421,7 @@ pub(crate) fn activate_main_window(_window: &mut Window, cx: &mut App) {
     unsafe {
         use windows::Win32::Foundation::{HWND, LPARAM};
         use windows::Win32::UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_RESTORE,
+            EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE,
             SetForegroundWindow, ShowWindow,
         };
         use windows::core::BOOL;
@@ -435,7 +450,9 @@ pub(crate) fn activate_main_window(_window: &mut Window, cx: &mut App) {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut state as *mut WinEnum as isize));
         if state.hwnd != 0 {
             let hwnd = HWND(state.hwnd as *mut _);
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let _ = SetForegroundWindow(hwnd);
         }
     }

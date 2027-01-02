@@ -1,6 +1,6 @@
 use crate::blocks::{
-    detect_fence_open, detect_frontmatter_end, is_fence_close, is_list_line, is_thematic_break,
-    split_lines_with_offsets,
+    detect_fence_open, detect_frontmatter_end, detect_setext_level, is_fence_close,
+    is_setext_prev_eligible, split_lines_with_offsets, strip_block_indent,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub fn extract_outline(source: &str) -> Vec<HeadingItem> {
             continue;
         }
 
-        let trimmed = line.trim_start();
+        let block_indent = strip_block_indent(line);
         if let Some((fc, flen)) = in_fence {
             if is_fence_close(line, fc, flen) {
                 in_fence = None;
@@ -45,7 +45,7 @@ pub fn extract_outline(source: &str) -> Vec<HeadingItem> {
             continue;
         }
 
-        if let Some((level, title)) = parse_atx_heading(trimmed) {
+        if let Some((level, title)) = block_indent.and_then(parse_atx_heading) {
             headings.push(HeadingItem {
                 level,
                 title,
@@ -76,36 +76,13 @@ pub fn extract_outline(source: &str) -> Vec<HeadingItem> {
             continue;
         }
 
-        prev_eligible = !trimmed.is_empty()
-            && !line.contains('|')
-            && !is_thematic_break(trimmed)
-            && !trimmed.starts_with('>')
-            && !is_list_line(trimmed)
-            && detect_setext_level(line).is_none();
+        prev_eligible = is_setext_prev_eligible(line);
     }
 
     headings
 }
 
-fn detect_setext_level(line: &str) -> Option<u8> {
-    let indent = line.bytes().take_while(|&b| b == b' ').count();
-    if indent > 3 {
-        return None;
-    }
-    let trimmed = line[indent..].trim_end();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.bytes().all(|b| b == b'=') {
-        Some(1)
-    } else if trimmed.bytes().all(|b| b == b'-') {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
+pub(crate) fn strip_atx_markers(trimmed: &str) -> Option<(u8, &str)> {
     let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
     if !(1..=6).contains(&hashes) {
         return None;
@@ -121,10 +98,87 @@ fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
     } else {
         content
     };
+    Some((hashes as u8, cleaned))
+}
+
+fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
+    let (level, cleaned) = strip_atx_markers(trimmed)?;
     if cleaned.is_empty() {
         return None;
     }
-    Some((hashes as u8, strip_inline_md(cleaned)))
+    Some((level, strip_inline_md(cleaned)))
+}
+
+fn find_matching_backtick_run(
+    bytes: &[u8],
+    search_start: usize,
+    tick_len: usize,
+    scan_budget: &mut usize,
+) -> Option<usize> {
+    let mut j = search_start;
+    while j < bytes.len() {
+        if *scan_budget == 0 {
+            return None;
+        }
+        *scan_budget -= 1;
+        if bytes[j] == b'`' {
+            let mut end = j;
+            while end < bytes.len() && bytes[end] == b'`' {
+                end += 1;
+            }
+            if end - j == tick_len {
+                return Some(j);
+            }
+            j = end;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn find_matching_bracket(text: &str, open_pos: usize, scan_budget: &mut usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open_pos;
+    while i < bytes.len() {
+        if *scan_budget == 0 {
+            return None;
+        }
+        *scan_budget -= 1;
+        match bytes[i] {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+            }
+            b'`' => {
+                let mut tick_end = i;
+                while tick_end < bytes.len() && bytes[tick_end] == b'`' {
+                    tick_end += 1;
+                }
+                let tick_len = tick_end - i;
+                if let Some(close) =
+                    find_matching_backtick_run(bytes, tick_end, tick_len, scan_budget)
+                {
+                    i = close + tick_len;
+                } else {
+                    i = tick_end;
+                }
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 fn find_matching_paren(text: &str, open_pos: usize, scan_budget: &mut usize) -> Option<usize> {
@@ -152,16 +206,34 @@ fn find_matching_paren(text: &str, open_pos: usize, scan_budget: &mut usize) -> 
 fn strip_inline_md(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
-    let mut cached_close: Option<Option<usize>> = None;
     let last_paren = memchr::memrchr(b')', bytes);
     let mut paren_budget = bytes.len().saturating_mul(2);
+    let mut bracket_budget = bytes.len().saturating_mul(2);
+    let mut tick_budget = bytes.len().saturating_mul(2);
     let mut i = 0usize;
     let mut prev_alnum = false;
     while i < bytes.len() {
         let ch = text[i..].chars().next().unwrap();
         let next_i = i + ch.len_utf8();
         match ch {
-            '`' | '*' | '~' => {
+            '`' => {
+                let mut tick_end = i;
+                while tick_end < bytes.len() && bytes[tick_end] == b'`' {
+                    tick_end += 1;
+                }
+                let tick_len = tick_end - i;
+                if let Some(close) =
+                    find_matching_backtick_run(bytes, tick_end, tick_len, &mut tick_budget)
+                {
+                    out.push_str(&text[tick_end..close]);
+                    prev_alnum = false;
+                    i = close + tick_len;
+                } else {
+                    prev_alnum = false;
+                    i = tick_end;
+                }
+            }
+            '*' | '~' => {
                 prev_alnum = false;
                 i = next_i;
             }
@@ -177,16 +249,7 @@ fn strip_inline_md(text: &str) -> String {
                 i = next_i;
             }
             '[' => {
-                let close_opt = match cached_close {
-                    Some(Some(pos)) if pos >= next_i => Some(pos),
-                    Some(None) => None,
-                    _ => {
-                        let found = memchr::memchr(b']', &bytes[next_i..]).map(|rel| next_i + rel);
-                        cached_close = Some(found);
-                        found
-                    }
-                };
-                if let Some(close_idx) = close_opt
+                if let Some(close_idx) = find_matching_bracket(text, i, &mut bracket_budget)
                     && bytes.get(close_idx + 1) == Some(&b'(')
                     && last_paren.is_some_and(|lp| lp > close_idx + 1)
                     && let Some(close_p) =
@@ -287,5 +350,13 @@ mod tests {
             (outline[1].level, outline[1].title.as_str(), outline[1].line),
             (1, "Two", 3)
         );
+    }
+
+    #[test]
+    fn code_spans_balanced_brackets_and_block_indent_rules() {
+        let md = "    # indented atx\n    code\n===\n## `_a*b~c_` [not](link) `[ok](url)`\n## [a [b] c](https://example.com) [`]`](#x)\n";
+        let outline = extract_outline(md);
+        let titles: Vec<&str> = outline.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, vec!["_a*b~c_ not [ok](url)", "a [b] c ]"]);
     }
 }

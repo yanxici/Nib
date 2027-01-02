@@ -35,6 +35,20 @@ fn welcome_scroll_handle(entity_id: EntityId) -> ScrollHandle {
     })
 }
 
+fn recent_file_badge(path: &std::path::Path, is_md: bool) -> String {
+    if is_md {
+        return "MD".to_owned();
+    }
+    if let Some(kind) = nib_app_core::classify_extension(path) {
+        return kind.badge().to_owned();
+    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| ext.to_ascii_uppercase())
+        .unwrap_or_else(|| "FILE".to_owned())
+}
+
 fn quick_card(
     id: &'static str,
     p: Palette,
@@ -172,6 +186,7 @@ pub fn render_welcome(
 
     let bento_row1 = div()
         .flex()
+        .flex_wrap()
         .w_full()
         .gap(px(10.))
         .child(
@@ -205,6 +220,7 @@ pub fn render_welcome(
 
     let bento_row2 = div()
         .flex()
+        .flex_wrap()
         .w_full()
         .gap(px(10.))
         .child(
@@ -330,7 +346,7 @@ pub fn render_welcome(
                             } else {
                                 BadgeTone::Subtle
                             },
-                            if is_md { "MD" } else { "TXT" },
+                            recent_file_badge(path, is_md),
                         )),
                 );
             }
@@ -395,17 +411,27 @@ pub fn render_welcome(
                         .px(px(24.))
                         .py(px(44.))
                         .gap(px(20.))
-                        .child(motion::rise_in("welcome-hero", hero, 0))
+                        .child(motion::rise_in_checked("welcome-hero", hero, 0, cx))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .w_full()
                                 .gap(px(10.))
-                                .child(motion::rise_in("welcome-actions", bento_row1, 25))
-                                .child(motion::rise_in("welcome-open", bento_row2, 50)),
+                                .child(motion::rise_in_checked(
+                                    "welcome-actions",
+                                    bento_row1,
+                                    25,
+                                    cx,
+                                ))
+                                .child(motion::rise_in_checked("welcome-open", bento_row2, 50, cx)),
                         )
-                        .child(motion::rise_in("welcome-recent", recent_section, 75)),
+                        .child(motion::rise_in_checked(
+                            "welcome-recent",
+                            recent_section,
+                            75,
+                            cx,
+                        )),
                 ),
         )
         .child(

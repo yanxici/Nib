@@ -4555,8 +4555,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     let anchor = (state.soft_wrap && state.is_multi_line())
                         .then(|| state.top_visible_scroll_anchor())
                         .flatten();
-                    state.display_map.on_layout_changed(target_wrap_width, cx);
+                    let dropped = state
+                        .display_map
+                        .on_layout_changed_returning_dropped(target_wrap_width, cx);
                     state.display_map.set_wrapping_indent(wrapping_indent, cx);
+                    state.sync_post_edit_wrap_state();
+                    if let Some(tree) = dropped {
+                        cx.background_executor()
+                            .spawn(async move { drop(tree) })
+                            .detach();
+                    }
                     if anchor.is_some() {
                         state.apply_scroll_anchor_after_wrap(anchor);
                     }
@@ -4842,6 +4850,36 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
                     {
                         // A cell-indexed line is measured without shaping it.
                         cells.width().max(widest_laid_out_line)
+                    }
+                    None if longest_line.len() > MAX_FULL_SHAPE_LINE_BYTES => {
+                        let sample_end =
+                            floor_char_boundary_slice(longest_line, MAX_FULL_SHAPE_LINE_BYTES);
+                        let sample: SharedString =
+                            longest_line.slice(..sample_end).to_string().into();
+                        let tab_stop =
+                            tab_stop_width(window.text_system(), &key.font, text_size, key.tab_size);
+                        let shaped = window.text_system().shape_line(
+                            sample.clone(),
+                            text_size,
+                            &[TextRun {
+                                len: sample.len(),
+                                font: key.font.clone(),
+                                color: gpui::black(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }],
+                            wrap_width,
+                        );
+                        let sample_width = expanded_width(&shaped, &sample, tab_stop);
+                        let estimated = if sample.is_empty() {
+                            px(0.)
+                        } else {
+                            px((f64::from(f32::from(sample_width))
+                                * (longest_line.len() as f64 / sample.len() as f64))
+                                as f32)
+                        };
+                        estimated.max(widest_laid_out_line)
                     }
                     None => {
                         let longest_line: SharedString = longest_line.to_string().into();

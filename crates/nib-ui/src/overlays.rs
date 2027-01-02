@@ -6,7 +6,7 @@ use nib_ui_kit::{
     icons::{Ico, glyph, icon_button},
     motion,
     primitives::{seg_item, seg_track, surface_card},
-    shortcuts::{Chord, SHORTCUTS},
+    shortcuts::{Chord, SHORTCUTS, ShortcutError, effective},
     theme::{
         ICON_MD, ICON_SM, LINE_2XS, LINE_SM, LINE_XS, Palette, RADIUS_MD, RADIUS_XL, TEXT_2XS,
         TEXT_SM, TEXT_XS, ThemeId, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
@@ -15,6 +15,7 @@ use nib_ui_kit::{
 };
 
 use crate::{
+    shortcuts_state::shortcut_error_text,
     updater_ui::update_settings_presentation,
     workspace::{SettingsTab, WorkspaceView},
 };
@@ -126,7 +127,6 @@ pub fn render_settings_modal(
             .h(px(34.))
             .px(px(10.))
             .rounded(px(RADIUS_MD))
-            .cursor_pointer()
             .text_size(px(TEXT_XS))
             .line_height(px(LINE_XS))
             .font_weight(if active {
@@ -141,14 +141,17 @@ pub fn render_settings_modal(
                     .border_1()
                     .border_color(alpha(p.accent, 0.30))
             })
-            .when(!active, |d| {
+            .when(!active && interactive, |d| {
                 d.hover(move |st| st.bg(p.hover).text_color(p.body))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.settings_tab = target;
-                this.settings_ui.scroll.set_offset(point(px(0.), px(0.)));
-                cx.notify();
-            }))
+            .when(interactive, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.settings_tab = target;
+                        this.settings_ui.scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    }))
+            })
             .child(glyph(ico, ICON_SM, if active { p.accent } else { p.muted }))
             .child(label)
     };
@@ -189,12 +192,14 @@ pub fn render_settings_modal(
                         } else {
                             p.surface
                         })
-                        .cursor_pointer()
                         .when(!active, |d| d.hover(move |st| st.bg(p.hover)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.settings.color_theme = tid.code().into();
-                            this.apply_and_save_settings(window, cx);
-                        }))
+                        .when(interactive, |d| {
+                            d.cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.settings.color_theme = tid.code().into();
+                                    this.apply_and_save_settings(window, cx);
+                                }))
+                        })
                         .child(
                             div()
                                 .flex()
@@ -299,147 +304,152 @@ pub fn render_settings_modal(
                         ),
                 );
 
-            let appearance_rows = card_with_rows(
-                p,
-                vec![
-                    setting_row(
-                        p,
-                        t(lang, Key::SettingsAppearance),
-                        None,
-                        seg_track(p)
-                            .child(
-                                seg_item("st-light", p, !s.dark, t(lang, Key::SettingsLight))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings.dark = false;
-                                        this.apply_and_save_settings(window, cx);
-                                    })),
-                            )
-                            .child(
-                                seg_item("st-dark", p, s.dark, t(lang, Key::SettingsDark))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings.dark = true;
-                                        this.apply_and_save_settings(window, cx);
-                                    })),
-                            ),
-                    ),
-                    setting_row(
-                        p,
-                        t(lang, Key::SettingsGlass),
-                        Some(t(lang, Key::SettingsGlassDesc)),
-                        seg_track(p)
-                            .child(
-                                seg_item(
-                                    "st-glass-off",
-                                    p,
-                                    !s.glass_enabled,
-                                    t(lang, Key::SettingsOff),
+            let appearance_rows =
+                card_with_rows(
+                    p,
+                    vec![
+                        setting_row(
+                            p,
+                            t(lang, Key::SettingsAppearance),
+                            None,
+                            seg_track(p)
+                                .child(
+                                    seg_item("st-light", p, !s.dark, t(lang, Key::SettingsLight))
+                                        .when(interactive, |d| {
+                                            d.on_click(cx.listener(|this, _, window, cx| {
+                                                this.settings.dark = false;
+                                                this.apply_and_save_settings(window, cx);
+                                            }))
+                                        }),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.settings.glass_enabled = false;
-                                        this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                seg_item(
-                                    "st-glass-on",
-                                    p,
-                                    s.glass_enabled,
-                                    t(lang, Key::SettingsOn),
+                                .child(
+                                    seg_item("st-dark", p, s.dark, t(lang, Key::SettingsDark))
+                                        .when(interactive, |d| {
+                                            d.on_click(cx.listener(|this, _, window, cx| {
+                                                this.settings.dark = true;
+                                                this.apply_and_save_settings(window, cx);
+                                            }))
+                                        }),
+                                ),
+                        ),
+                        setting_row(
+                            p,
+                            t(lang, Key::SettingsGlass),
+                            Some(t(lang, Key::SettingsGlassDesc)),
+                            seg_track(p)
+                                .child(
+                                    seg_item(
+                                        "st-glass-off",
+                                        p,
+                                        !s.glass_enabled,
+                                        t(lang, Key::SettingsOff),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.glass_enabled = false;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.settings.glass_enabled = true;
-                                        this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-                    setting_row(
-                        p,
-                        t(lang, Key::SettingsTextRendering),
-                        None,
-                        seg_track(p)
-                            .child(
-                                seg_item(
-                                    "st-gray",
-                                    p,
-                                    s.text_rendering == TextRendering::Grayscale,
-                                    t(lang, Key::SettingsGrayscale),
+                                .child(
+                                    seg_item(
+                                        "st-glass-on",
+                                        p,
+                                        s.glass_enabled,
+                                        t(lang, Key::SettingsOn),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.glass_enabled = true;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
+                                ),
+                        ),
+                        setting_row(
+                            p,
+                            t(lang, Key::SettingsTextRendering),
+                            None,
+                            seg_track(p)
+                                .child(
+                                    seg_item(
+                                        "st-gray",
+                                        p,
+                                        s.text_rendering == TextRendering::Grayscale,
+                                        t(lang, Key::SettingsGrayscale),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.text_rendering = TextRendering::Grayscale;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.settings.text_rendering = TextRendering::Grayscale;
-                                        this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                seg_item(
-                                    "st-subp",
-                                    p,
-                                    s.text_rendering == TextRendering::Subpixel,
-                                    t(lang, Key::SettingsSubpixel),
+                                .child(
+                                    seg_item(
+                                        "st-subp",
+                                        p,
+                                        s.text_rendering == TextRendering::Subpixel,
+                                        t(lang, Key::SettingsSubpixel),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.text_rendering = TextRendering::Subpixel;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
+                                ),
+                        ),
+                        setting_row(
+                            p,
+                            t(lang, Key::SettingsMotion),
+                            None,
+                            seg_track(p)
+                                .child(
+                                    seg_item(
+                                        "st-m-sys",
+                                        p,
+                                        s.motion_mode == MotionMode::System,
+                                        t(lang, Key::SettingsMotionSystem),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.motion_mode = MotionMode::System;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.settings.text_rendering = TextRendering::Subpixel;
-                                        this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-                    setting_row(
-                        p,
-                        t(lang, Key::SettingsMotion),
-                        None,
-                        seg_track(p)
-                            .child(
-                                seg_item(
-                                    "st-m-sys",
-                                    p,
-                                    s.motion_mode == MotionMode::System,
-                                    t(lang, Key::SettingsMotionSystem),
+                                .child(
+                                    seg_item(
+                                        "st-m-allow",
+                                        p,
+                                        s.motion_mode == MotionMode::Allow,
+                                        t(lang, Key::SettingsMotionAllow),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.motion_mode = MotionMode::Allow;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.settings.motion_mode = MotionMode::System;
-                                        this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                seg_item(
-                                    "st-m-allow",
-                                    p,
-                                    s.motion_mode == MotionMode::Allow,
-                                    t(lang, Key::SettingsMotionAllow),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.settings.motion_mode = MotionMode::Allow;
-                                        this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                seg_item(
-                                    "st-m-red",
-                                    p,
-                                    s.motion_mode == MotionMode::Reduce,
-                                    t(lang, Key::SettingsMotionReduce),
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.settings.motion_mode = MotionMode::Reduce;
-                                        this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-                ],
-            );
+                                .child(
+                                    seg_item(
+                                        "st-m-red",
+                                        p,
+                                        s.motion_mode == MotionMode::Reduce,
+                                        t(lang, Key::SettingsMotionReduce),
+                                    )
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.motion_mode = MotionMode::Reduce;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
+                                ),
+                        ),
+                    ],
+                );
 
             let appearance_page = div()
                 .flex()
@@ -467,6 +477,7 @@ pub fn render_settings_modal(
                             p,
                             mono_font.clone(),
                             format!("{:.0} px", s.reading_font_size),
+                            interactive,
                             cx.listener(|this, _, window, cx| {
                                 this.settings.reading_font_size =
                                     (this.settings.reading_font_size - 1.0).clamp(12.0, 24.0);
@@ -488,6 +499,7 @@ pub fn render_settings_modal(
                             p,
                             mono_font.clone(),
                             format!("{:.1} px", s.editor_font_size),
+                            interactive,
                             cx.listener(|this, _, window, cx| {
                                 this.settings.editor_font_size =
                                     (this.settings.editor_font_size - 0.5).clamp(11.0, 26.0);
@@ -509,6 +521,7 @@ pub fn render_settings_modal(
                             p,
                             mono_font.clone(),
                             format!("{:.0} px", s.reading_max_width),
+                            interactive,
                             cx.listener(|this, _, window, cx| {
                                 this.settings.reading_max_width =
                                     (this.settings.reading_max_width - 40.0).clamp(580.0, 1200.0);
@@ -533,12 +546,12 @@ pub fn render_settings_modal(
                                     s.default_md_mode == ViewMode::Live,
                                     t(lang, Key::ModeLive),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(interactive, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.default_md_mode = ViewMode::Live;
                                         this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             )
                             .child(
                                 seg_item(
@@ -547,12 +560,12 @@ pub fn render_settings_modal(
                                     s.default_md_mode == ViewMode::Split,
                                     t(lang, Key::ModeSplit),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(interactive, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.default_md_mode = ViewMode::Split;
                                         this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             )
                             .child(
                                 seg_item(
@@ -561,12 +574,12 @@ pub fn render_settings_modal(
                                     s.default_md_mode == ViewMode::Read,
                                     t(lang, Key::ModeRead),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(interactive, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.default_md_mode = ViewMode::Read;
                                         this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             )
                             .child(
                                 seg_item(
@@ -575,12 +588,12 @@ pub fn render_settings_modal(
                                     s.default_md_mode == ViewMode::Source,
                                     t(lang, Key::ModeSource),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(interactive, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.default_md_mode = ViewMode::Source;
                                         this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             ),
                     ),
                     setting_row(
@@ -590,17 +603,21 @@ pub fn render_settings_modal(
                         seg_track(p)
                             .child(
                                 seg_item("st-wrap-off", p, !s.word_wrap, t(lang, Key::SettingsOff))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings.word_wrap = false;
-                                        this.apply_and_save_settings(window, cx);
-                                    })),
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.word_wrap = false;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
                             )
                             .child(
                                 seg_item("st-wrap-on", p, s.word_wrap, t(lang, Key::SettingsOn))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.settings.word_wrap = true;
-                                        this.apply_and_save_settings(window, cx);
-                                    })),
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, window, cx| {
+                                            this.settings.word_wrap = true;
+                                            this.apply_and_save_settings(window, cx);
+                                        }))
+                                    }),
                             ),
                     ),
                     setting_row(
@@ -615,12 +632,12 @@ pub fn render_settings_modal(
                                     !s.show_line_numbers,
                                     t(lang, Key::SettingsOff),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(interactive, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.show_line_numbers = false;
                                         this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             )
                             .child(
                                 seg_item(
@@ -629,12 +646,12 @@ pub fn render_settings_modal(
                                     s.show_line_numbers,
                                     t(lang, Key::SettingsOn),
                                 )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
+                                .when(interactive, |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.show_line_numbers = true;
                                         this.apply_and_save_settings(window, cx);
-                                    },
-                                )),
+                                    }))
+                                }),
                             ),
                     ),
                 ],
@@ -652,6 +669,8 @@ pub fn render_settings_modal(
                     continue;
                 };
                 let code = def.code;
+                let action_id = def.id;
+                let action_label = def.label;
                 let overridden = s.shortcuts.contains_key(code);
                 let row = div()
                     .flex()
@@ -681,6 +700,7 @@ pub fn render_settings_modal(
                                     Button::new(("st-sh-reset", idx))
                                         .ghost()
                                         .xsmall()
+                                        .disabled(!interactive)
                                         .label(t(lang, Key::SettingsResetOne))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.reset_shortcut(code, window, cx);
@@ -693,10 +713,39 @@ pub fn render_settings_modal(
                                     .font_family(mono_font.clone())
                                     .capture_key_down(cx.listener(
                                         move |this, ev: &KeyDownEvent, window, cx| {
-                                            if ev.prefer_character_input {
+                                            if !interactive || ev.prefer_character_input {
                                                 return;
                                             }
                                             let m = ev.keystroke.modifiers;
+                                            let composing = this
+                                                .settings_ui
+                                                .inputs
+                                                .get(code)
+                                                .is_some_and(|st| st.read(cx).is_composing());
+                                            if !composing
+                                                && ev.keystroke.key.eq_ignore_ascii_case("escape")
+                                                && !m.control
+                                                && !m.platform
+                                                && !m.alt
+                                                && !m.shift
+                                            {
+                                                window.prevent_default();
+                                                cx.stop_propagation();
+                                                if let Some(input) =
+                                                    this.settings_ui.inputs.get(code).cloned()
+                                                {
+                                                    let current = effective(
+                                                        &this.settings.shortcuts,
+                                                        action_id,
+                                                    );
+                                                    input.update(cx, |st, cx| {
+                                                        st.set_value(current, window, cx)
+                                                    });
+                                                }
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                                return;
+                                            }
                                             let is_fn_key =
                                                 Chord::new(false, false, false, &ev.keystroke.key)
                                                     .recorded()
@@ -709,6 +758,21 @@ pub fn render_settings_modal(
                                                     &ev.keystroke.key,
                                                 );
                                                 if chord.reserved() {
+                                                    window.prevent_default();
+                                                    cx.stop_propagation();
+                                                    let reserved_chord =
+                                                        chord.recorded().unwrap_or_else(|| {
+                                                            ev.keystroke.key.clone()
+                                                        });
+                                                    this.settings_ui.error =
+                                                        Some(shortcut_error_text(
+                                                            this.locale(),
+                                                            ShortcutError::Reserved {
+                                                                action: action_label,
+                                                                chord: reserved_chord,
+                                                            },
+                                                        ));
+                                                    cx.notify();
                                                     return;
                                                 }
                                                 window.prevent_default();
@@ -727,42 +791,18 @@ pub fn render_settings_modal(
                 rows.push(row);
             }
 
-            let error_banner = view.settings_ui.error.clone().map(|msg| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(RADIUS_MD))
-                    .bg(p.danger_soft)
-                    .border_1()
-                    .border_color(alpha(p.danger, 0.45))
-                    .child(glyph(Ico::CircleAlert, ICON_SM, p.danger))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .text_size(px(TEXT_XS))
-                            .line_height(px(LINE_XS))
-                            .text_color(p.text)
-                            .child(msg),
-                    )
-            });
-
             let shortcuts_page = div()
                 .flex()
                 .flex_col()
                 .w_full()
                 .gap(px(12.))
-                .when_some(error_banner, |d, banner| d.child(banner))
                 .child(card_with_rows(p, rows))
                 .child(
                     div().flex().justify_end().w_full().child(
                         Button::new("st-shortcuts-restore")
                             .ghost()
                             .small()
+                            .disabled(!interactive)
                             .label(t(lang, Key::SettingsRestoreDefaults))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.restore_default_shortcuts(window, cx);
@@ -776,30 +816,37 @@ pub fn render_settings_modal(
             )
         }
         SettingsTab::General => {
-            let lang_card =
-                card_with_rows(
+            let lang_card = card_with_rows(
+                p,
+                vec![setting_row(
                     p,
-                    vec![setting_row(
-                        p,
-                        t(lang, Key::SettingsLanguage),
-                        None,
-                        seg_track(p)
-                            .child(
-                                seg_item("st-lang-zh", p, lang == Locale::ZhCn, "简体中文")
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                    t(lang, Key::SettingsLanguage),
+                    None,
+                    seg_track(p)
+                        .child(
+                            seg_item("st-lang-zh", p, lang == Locale::ZhCn, "简体中文").when(
+                                interactive,
+                                |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.locale = "zh-CN".into();
                                         this.apply_and_save_settings(window, cx);
-                                    })),
-                            )
-                            .child(
-                                seg_item("st-lang-en", p, lang == Locale::EnUs, "English")
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    }))
+                                },
+                            ),
+                        )
+                        .child(
+                            seg_item("st-lang-en", p, lang == Locale::EnUs, "English").when(
+                                interactive,
+                                |d| {
+                                    d.on_click(cx.listener(|this, _, window, cx| {
                                         this.settings.locale = "en-US".into();
                                         this.apply_and_save_settings(window, cx);
-                                    })),
+                                    }))
+                                },
                             ),
-                    )],
-                );
+                        ),
+                )],
+            );
 
             let upd = update_settings_presentation(lang, &view.update_state);
             let status_color = if upd.is_error {
@@ -812,7 +859,7 @@ pub fn render_settings_modal(
             let action_btn = {
                 let btn = Button::new("st-update-action")
                     .small()
-                    .disabled(upd.busy)
+                    .disabled(!interactive || upd.busy)
                     .label(upd.action_label)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.trigger_update_action(window, cx);
@@ -883,9 +930,11 @@ pub fn render_settings_modal(
                             !s.auto_check_updates,
                             t(lang, Key::SettingsOff),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_auto_check_updates(false, window, cx);
-                        })),
+                        .when(interactive, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_auto_check_updates(false, window, cx);
+                            }))
+                        }),
                     )
                     .child(
                         seg_item(
@@ -894,57 +943,64 @@ pub fn render_settings_modal(
                             s.auto_check_updates,
                             t(lang, Key::SettingsOn),
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_auto_check_updates(true, window, cx);
-                        })),
+                        .when(interactive, |d| {
+                            d.on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_auto_check_updates(true, window, cx);
+                            }))
+                        }),
                     ),
             );
 
             let update_card = card_with_rows(p, vec![update_status_row, auto_check_row]);
 
             let shell_on = view.shell_integration_enabled();
-            let shell_card = settings_card(p)
-                .child(
-                    div()
-                        .text_size(px(TEXT_XS))
-                        .line_height(px(LINE_XS))
-                        .font_weight(WEIGHT_UI_LABEL)
-                        .text_color(p.text)
-                        .child(t(lang, Key::SettingsShellSection)),
-                )
-                .child(setting_row(
-                    p,
-                    t(lang, Key::SettingsShellContextMenu),
-                    Some(t(lang, Key::SettingsShellContextMenuDesc)),
-                    seg_track(p)
-                        .child(
-                            seg_item("st-shell-off", p, !shell_on, t(lang, Key::SettingsOff))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_shell_integration(false, cx);
-                                })),
-                        )
-                        .child(
-                            seg_item("st-shell-on", p, shell_on, t(lang, Key::SettingsOn))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_shell_integration(true, cx);
-                                })),
-                        ),
-                ))
-                .child(div().flex_none().w_full().h(px(1.)).bg(p.soft))
-                .child(
-                    div()
-                        .text_size(px(TEXT_2XS))
-                        .line_height(px(LINE_2XS + 2.))
-                        .text_color(if shell_on { p.accent } else { p.muted })
-                        .child(t(
-                            lang,
-                            if shell_on {
-                                Key::SettingsShellStatusOn
-                            } else {
-                                Key::SettingsShellStatusOff
-                            },
-                        )),
-                );
+            let shell_card =
+                settings_card(p)
+                    .child(
+                        div()
+                            .text_size(px(TEXT_XS))
+                            .line_height(px(LINE_XS))
+                            .font_weight(WEIGHT_UI_LABEL)
+                            .text_color(p.text)
+                            .child(t(lang, Key::SettingsShellSection)),
+                    )
+                    .child(setting_row(
+                        p,
+                        t(lang, Key::SettingsShellContextMenu),
+                        Some(t(lang, Key::SettingsShellContextMenuDesc)),
+                        seg_track(p)
+                            .child(
+                                seg_item("st-shell-off", p, !shell_on, t(lang, Key::SettingsOff))
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_shell_integration(false, cx);
+                                        }))
+                                    }),
+                            )
+                            .child(
+                                seg_item("st-shell-on", p, shell_on, t(lang, Key::SettingsOn))
+                                    .when(interactive, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_shell_integration(true, cx);
+                                        }))
+                                    }),
+                            ),
+                    ))
+                    .child(div().flex_none().w_full().h(px(1.)).bg(p.soft))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_2XS))
+                            .line_height(px(LINE_2XS + 2.))
+                            .text_color(if shell_on { p.accent } else { p.muted })
+                            .child(t(
+                                lang,
+                                if shell_on {
+                                    Key::SettingsShellStatusOn
+                                } else {
+                                    Key::SettingsShellStatusOff
+                                },
+                            )),
+                    );
 
             let general_page = div()
                 .flex()
@@ -993,6 +1049,33 @@ pub fn render_settings_modal(
         )
         .child(page);
 
+    let error_banner = (tab == SettingsTab::Shortcuts)
+        .then(|| view.settings_ui.error.clone())
+        .flatten()
+        .map(|msg| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .px(px(16.))
+                .py(px(8.))
+                .bg(p.danger_soft)
+                .border_b_1()
+                .border_color(alpha(p.danger, 0.45))
+                .child(glyph(Ico::CircleAlert, ICON_SM, p.danger))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(LINE_XS))
+                        .text_color(p.text)
+                        .child(msg),
+                )
+        });
+
     div()
         .id("nib-settings-backdrop")
         .absolute()
@@ -1029,7 +1112,9 @@ pub fn render_settings_modal(
                 .opacity(card_opacity)
                 .shadow(p.shadow_elevated())
                 .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .when(interactive, |d| {
+                    d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                })
                 .child(
                     div()
                         .flex()
@@ -1062,12 +1147,14 @@ pub fn render_settings_modal(
                                 t(lang, Key::SettingsDismiss),
                                 p.muted,
                             )
+                            .disabled(!interactive)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings_open = false;
                                 cx.notify();
                             })),
                         ),
                 )
+                .when_some(error_banner, |d, banner| d.child(banner))
                 .child(
                     div()
                         .flex()
@@ -1145,6 +1232,7 @@ pub fn render_settings_modal(
                             Button::new("st-done-btn")
                                 .primary()
                                 .small()
+                                .disabled(!interactive)
                                 .label(t(lang, Key::SettingsClose))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings_open = false;
@@ -1527,6 +1615,7 @@ fn setting_row(
 ) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(12.))
@@ -1535,7 +1624,7 @@ fn setting_row(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .min_w_0()
+                .min_w(px(140.))
                 .flex_1()
                 .child(
                     div()
@@ -1563,6 +1652,7 @@ fn stepper(
     p: Palette,
     mono_font: SharedString,
     value: String,
+    interactive: bool,
     on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
@@ -1574,6 +1664,7 @@ fn stepper(
             Button::new((id, 0usize))
                 .ghost()
                 .xsmall()
+                .disabled(!interactive)
                 .label("−")
                 .on_click(on_dec),
         )
@@ -1592,6 +1683,7 @@ fn stepper(
             Button::new((id, 1usize))
                 .ghost()
                 .xsmall()
+                .disabled(!interactive)
                 .label("+")
                 .on_click(on_inc),
         )
@@ -1634,8 +1726,16 @@ mod tests {
     #[test]
     fn theme_cards_use_equal_width_two_by_two_rows() {
         let src = include_str!("overlays.rs");
+        let start = src
+            .find("let theme_grid =")
+            .expect("missing theme_grid section");
+        let end = start
+            + src[start..]
+                .find("let appearance_rows =")
+                .expect("missing appearance_rows section");
+        let grid = &src[start..end];
         assert!(
-            !src.contains(concat!("flex_", "wrap")),
+            !grid.contains(concat!("flex_", "wrap")),
             "theme cards must not wrap unevenly"
         );
         assert!(src.contains(".flex_1()"));

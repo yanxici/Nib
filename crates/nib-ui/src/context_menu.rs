@@ -41,7 +41,7 @@ pub(crate) struct TabBarCaps {
 impl TabBarCaps {
     pub(crate) fn from_tabs(tabs: &[DocTab], target: &ContextMenuTarget) -> Self {
         let tab_count = tabs.len();
-        let has_saved = tabs.iter().any(|t| !t.dirty);
+        let has_saved = tabs.iter().any(|t| !t.dirty && !t.is_loading());
         let (tab_index, title) = match target {
             ContextMenuTarget::Tab { tab_id, .. } => {
                 if let Some((idx, tab)) = tabs.iter().enumerate().find(|(_, t)| t.id == *tab_id) {
@@ -271,7 +271,7 @@ fn context_menu_entries(
         ContextMenuTarget::Tab { tab_id, path } => {
             let has_left = caps.tab_index.is_some_and(|i| i > 0);
             let has_right = caps.tab_index.is_some_and(|i| i + 1 < caps.tab_count);
-            let has_others = caps.tab_count > 1;
+            let has_others = caps.tab_index.is_some() && caps.tab_count > 1;
             let file_name = path
                 .as_ref()
                 .and_then(|p| p.file_name())
@@ -481,7 +481,7 @@ pub fn render_context_menu(
                     .text_size(px(TEXT_XS))
                     .line_height(px(LINE_XS))
                     .text_color(fg);
-                if !disabled {
+                if !disabled && interactive {
                     row = row
                         .cursor_pointer()
                         .hover(move |s| {
@@ -554,6 +554,7 @@ fn dialog_buttons(
     lang: Locale,
     confirm_label: Key,
     confirm_danger: bool,
+    interactive: bool,
     on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
@@ -561,12 +562,14 @@ fn dialog_buttons(
         Button::new("file-dialog-confirm")
             .danger()
             .small()
+            .disabled(!interactive)
             .label(t(lang, confirm_label))
             .on_click(on_confirm)
     } else {
         Button::new("file-dialog-confirm")
             .primary()
             .small()
+            .disabled(!interactive)
             .label(t(lang, confirm_label))
             .on_click(on_confirm)
     };
@@ -578,6 +581,7 @@ fn dialog_buttons(
             Button::new("file-dialog-cancel")
                 .ghost()
                 .small()
+                .disabled(!interactive)
                 .label(t(lang, Key::UnsavedCancel))
                 .on_click(cx.listener(|this, _, _, cx| this.close_file_dialog(cx))),
         )
@@ -637,6 +641,7 @@ pub fn render_file_dialog(
                 lang,
                 Key::DialogConfirmCreate,
                 false,
+                interactive,
                 cx.listener(|this, _, window, cx| this.submit_file_dialog(window, cx)),
                 cx,
             ))
@@ -676,6 +681,7 @@ pub fn render_file_dialog(
                 lang,
                 Key::DialogConfirmCreate,
                 false,
+                interactive,
                 cx.listener(|this, _, window, cx| this.submit_file_dialog(window, cx)),
                 cx,
             ))
@@ -715,6 +721,7 @@ pub fn render_file_dialog(
                 lang,
                 Key::DialogConfirmRename,
                 false,
+                interactive,
                 cx.listener(|this, _, window, cx| this.submit_file_dialog(window, cx)),
                 cx,
             ))
@@ -801,6 +808,7 @@ pub fn render_file_dialog(
                 lang,
                 Key::DialogDeleteConfirm,
                 true,
+                interactive,
                 cx.listener(move |this, _, window, cx| {
                     this.confirm_delete_from_dialog(&path, window, cx);
                 }),

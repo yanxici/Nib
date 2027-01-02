@@ -38,7 +38,7 @@ use crate::{
         ContextMenuState, ContextMenuTarget, FileDialogState, MenuAction, render_context_menu,
         render_file_dialog,
     },
-    doc_tab::{DocTab, TabSpecialState, TabStreamState},
+    doc_tab::{DocTab, FileStamp, TabSpecialState, TabStreamState, file_stamp},
     live_view::render_editor_stage,
     overlays::{
         render_settings_modal, render_toast, render_unsaved_dialog, render_update_confirm_dialog,
@@ -152,7 +152,7 @@ pub struct WorkspaceView {
     folder_search: Option<FolderSearch>,
     pub find_input: Entity<InputState>,
     pub replace_input: Entity<InputState>,
-    find_debounce_task: Option<Task<()>>,
+    pub(crate) find_debounce_task: Option<Task<()>>,
     settings_save_gen: Arc<AtomicU64>,
     settings_save_dirty: bool,
     settings_save_task: Option<Task<()>>,
@@ -380,11 +380,14 @@ impl WorkspaceView {
             let saved_active = view.session.active_index;
             for p in restore {
                 if p.is_file() {
-                    view.open_file_path(p, window, cx);
+                    view.open_file_path_inner(p, false, window, cx);
                 }
             }
             if !view.tabs.is_empty() {
-                view.active_tab = Some(saved_active.min(view.tabs.len() - 1));
+                let idx = saved_active.min(view.tabs.len() - 1);
+                view.active_tab = Some(idx);
+                view.tab_scroll.scroll_to_item(idx);
+                view.persist_session(cx);
             }
         }
 
@@ -438,29 +441,37 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let sub = cx.subscribe(editor, move |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change)
-                && let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
-                && tab.pull_from_editor(cx)
-            {
-                crate::wrap_job::on_edit(tab, cx);
-                let target_rev = tab.revision;
-                tab.pending_sync = Some(cx.spawn(async move |weak, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(150))
-                        .await;
-                    let _ = weak.update(cx, |this, cx| {
-                        if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
-                            && tab.revision == target_rev
-                        {
-                            tab.sync_derived_for_mode(cx);
-                            if this.find_open && this.active_tab().is_some_and(|t| t.id == tab_id) {
-                                this.refresh_find_matches(cx);
+            if matches!(ev, InputEvent::Change) {
+                let mut forced_source = false;
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                    && tab.pull_from_editor(cx)
+                {
+                    forced_source = std::mem::take(&mut tab.forced_source_only);
+                    crate::wrap_job::on_edit(tab, cx);
+                    let target_rev = tab.revision;
+                    tab.pending_sync = Some(cx.spawn(async move |weak, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(150))
+                            .await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id)
+                                && tab.revision == target_rev
+                            {
+                                tab.sync_derived_for_mode(cx);
+                                if this.find_open
+                                    && this.active_tab().is_some_and(|t| t.id == tab_id)
+                                {
+                                    this.refresh_find_matches(cx);
+                                }
+                                cx.notify();
                             }
-                            cx.notify();
-                        }
-                    });
-                }));
-                cx.notify();
+                        });
+                    }));
+                    cx.notify();
+                }
+                if forced_source {
+                    this.show_toast(t(this.locale(), Key::LargeSourceOnly).into(), false, cx);
+                }
             }
         });
         self._subscriptions.push((Some(tab_id), sub));
@@ -705,6 +716,9 @@ impl WorkspaceView {
     }
 
     pub fn close_other_tabs(&mut self, keep_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.iter().any(|t| t.id == keep_id) {
+            return;
+        }
         let others: Vec<u64> = self
             .tabs
             .iter()
@@ -741,10 +755,14 @@ impl WorkspaceView {
     }
 
     pub fn close_saved_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in &mut self.tabs {
+            tab.commit_active_block(window, cx);
+            tab.pull_from_editor(cx);
+        }
         let saved: Vec<u64> = self
             .tabs
             .iter()
-            .filter(|t| !t.dirty)
+            .filter(|t| !t.dirty && !t.saving && !t.is_loading())
             .map(|t| t.id)
             .collect();
         for tab_id in saved {
@@ -948,7 +966,8 @@ impl WorkspaceView {
                 }
                 Err(err) => {
                     let msg = fill(t(lang, Key::ToastOpError), &[("err", &err.to_string())]);
-                    self.show_toast(msg, true, cx);
+                    self.set_dialog_error(msg);
+                    cx.notify();
                 }
             },
             Pending::CreateFolder(dir, _) => match create_dir_in(&dir, &name) {
@@ -963,12 +982,18 @@ impl WorkspaceView {
                 }
                 Err(err) => {
                     let msg = fill(t(lang, Key::ToastOpError), &[("err", &err.to_string())]);
-                    self.show_toast(msg, true, cx);
+                    self.set_dialog_error(msg);
+                    cx.notify();
                 }
             },
             Pending::Rename(path, _) => {
-                self.close_file_dialog_silent();
-                self.rename_path_confirmed(&path, &name, window, cx);
+                match self.rename_path_confirmed(&path, &name, window, cx) {
+                    Ok(()) => self.close_file_dialog_silent(),
+                    Err(msg) => {
+                        self.set_dialog_error(msg);
+                        cx.notify();
+                    }
+                }
             }
         }
     }
@@ -1022,6 +1047,8 @@ impl WorkspaceView {
                 let len = *byte_len;
                 tab.cancel_loading();
                 released.push((tab.id, ReleaseKind::Loading(len)));
+            } else if tab.is_streaming() {
+                tab.cancel_loading();
             }
             if let TabSpecialState::HexInspect { info, .. } = &tab.special_state {
                 let info = info.clone();
@@ -1113,7 +1140,7 @@ impl WorkspaceView {
         new_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
         if self.tabs.iter().any(|tab| {
             tab.saving
                 && tab
@@ -1121,8 +1148,7 @@ impl WorkspaceView {
                     .as_deref()
                     .is_some_and(|p| path_matches_or_inside(p, old_path))
         }) {
-            self.show_toast(t(self.locale(), Key::SavingDocument).into(), false, cx);
-            return;
+            return Err(t(self.locale(), Key::SavingDocument).into());
         }
         #[derive(Clone)]
         enum Reattach {
@@ -1144,6 +1170,8 @@ impl WorkspaceView {
                 let len = *byte_len;
                 tab.cancel_loading();
                 reattach.push((tab.id, Reattach::Loading(len)));
+            } else if tab.is_streaming() {
+                tab.cancel_loading();
             }
             if let TabSpecialState::HexInspect { info, .. } = &tab.special_state {
                 let info = info.clone();
@@ -1168,6 +1196,9 @@ impl WorkspaceView {
                     tab.set_path(Some(updated.clone()));
                     if let Some(name) = updated.file_name() {
                         tab.title = name.to_string_lossy().into_owned();
+                    }
+                    if !reattach.iter().any(|(id, _)| *id == tab.id) {
+                        tab.on_path_changed(window, cx);
                     }
                 }
                 let mut restart_loads: Vec<(u64, PathBuf, Arc<LoadProgress>, Option<usize>)> =
@@ -1237,6 +1268,7 @@ impl WorkspaceView {
                 let name = new_name.trim().to_owned();
                 let msg = fill(t(self.locale(), Key::ToastRenamed), &[("name", &name)]);
                 self.show_toast(msg, false, cx);
+                Ok(())
             }
             Err(err) => {
                 // Rename failed; restore handles against the unchanged original path.
@@ -1289,10 +1321,10 @@ impl WorkspaceView {
                     t(self.locale(), Key::ToastOpError),
                     &[("err", &err.to_string())],
                 );
-                self.show_toast(msg, true, cx);
+                cx.notify();
+                Err(msg)
             }
         }
-        cx.notify();
     }
 
     pub fn enter_hex_inspect(&mut self, tab_id: u64, cx: &mut Context<Self>) {
@@ -1374,13 +1406,27 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.open_file_path_inner(path, true, window, cx)
+    }
+
+    fn open_file_path_inner(
+        &mut self,
+        path: PathBuf,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let key = normalized_path_key(&path);
         if let Some(existing) = self
             .tabs
             .iter()
             .position(|t| t.normalized_path_key.as_ref() == Some(&key))
         {
-            self.select_tab(existing, window, cx);
+            if record_history {
+                self.select_tab(existing, window, cx);
+            } else {
+                self.active_tab = Some(existing);
+            }
             return true;
         }
 
@@ -1391,35 +1437,50 @@ impl WorkspaceView {
             .filter(|len| *len > ASYNC_LOAD_THRESHOLD_BYTES as u64);
         if let Some(byte_len) = large_len {
             // O(1) sniff: non-extractable containers (PDF, media, archives...) resolve instantly.
+            let stamp = file_stamp(&path);
             if let Ok(Some(info)) = inspect_file(&path)
                 && !is_extractable_document_kind(info.kind)
             {
-                return self.finish_open_loaded(path, LoadedFile::Unsupported(info), window, cx);
+                return self.finish_open_loaded(
+                    path,
+                    LoadedFile::Unsupported(info),
+                    stamp,
+                    record_history,
+                    window,
+                    cx,
+                );
             }
             let progress = LoadProgress::new(byte_len);
             let id = self.alloc_tab_id();
-            let tab = DocTab::new_loading(id, path.clone(), byte_len, progress.clone(), window, cx);
+            let mut tab =
+                DocTab::new_loading(id, path.clone(), byte_len, progress.clone(), window, cx);
+            tab.disk_stamp = stamp;
             crate::wrap_job::apply(&tab, &self.settings, window, cx);
             self.subscribe_editor(id, &tab.editor_state, cx);
             self.tabs.push(tab);
             let idx = self.tabs.len() - 1;
             self.active_tab = Some(idx);
-            self.tab_scroll.scroll_to_item(idx);
-            record_recent(&mut self.session.recent_files, &path);
+            if record_history {
+                self.tab_scroll.scroll_to_item(idx);
+                record_recent(&mut self.session.recent_files, &path);
+            }
             if self.session.workspace_folder.is_none()
                 && let Some(parent) = path.parent()
             {
                 self.session.workspace_folder = Some(parent.to_path_buf());
                 self.refresh_dir_cache_silent(cx);
             }
-            self.persist_session(cx);
+            if record_history {
+                self.persist_session(cx);
+            }
             self.spawn_stream_load(id, path, progress, window, cx);
             cx.notify();
             return true;
         }
 
+        let stamp = file_stamp(&path);
         match load_file(&path) {
-            Ok(loaded) => self.finish_open_loaded(path, loaded, window, cx),
+            Ok(loaded) => self.finish_open_loaded(path, loaded, stamp, record_history, window, cx),
             Err(err) => {
                 let msg = fill(
                     t(self.locale(), Key::ToastOpenError),
@@ -1435,11 +1496,13 @@ impl WorkspaceView {
         &mut self,
         path: PathBuf,
         loaded: LoadedFile,
+        stamp: Option<FileStamp>,
+        record_history: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let id = self.alloc_tab_id();
-        let tab = DocTab::from_loaded(
+        let mut tab = DocTab::from_loaded(
             id,
             path.clone(),
             loaded,
@@ -1447,20 +1510,25 @@ impl WorkspaceView {
             window,
             cx,
         );
+        tab.disk_stamp = stamp;
         crate::wrap_job::apply(&tab, &self.settings, window, cx);
         self.subscribe_editor(id, &tab.editor_state, cx);
         self.tabs.push(tab);
         let idx = self.tabs.len() - 1;
         self.active_tab = Some(idx);
-        self.tab_scroll.scroll_to_item(idx);
-        record_recent(&mut self.session.recent_files, &path);
+        if record_history {
+            self.tab_scroll.scroll_to_item(idx);
+            record_recent(&mut self.session.recent_files, &path);
+        }
         if self.session.workspace_folder.is_none()
             && let Some(parent) = path.parent()
         {
             self.session.workspace_folder = Some(parent.to_path_buf());
             self.refresh_dir_cache_silent(cx);
         }
-        self.persist_session(cx);
+        if record_history {
+            self.persist_session(cx);
+        }
         cx.notify();
         true
     }
@@ -1660,6 +1728,7 @@ impl WorkspaceView {
                     }
                 }
                 StreamEvent::ExtractedText(doc) => {
+                    let pending_jump = self.tabs[idx].pending_jump_line.take();
                     let path = self.tabs[idx].path.clone().unwrap_or_default();
                     self.replace_tab_with_loaded(
                         idx,
@@ -1669,12 +1738,16 @@ impl WorkspaceView {
                         window,
                         cx,
                     );
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.pending_jump_line = pending_jump;
+                    }
                     finished = true;
                 }
                 StreamEvent::LargeReadOnly(mmap) => {
                     if self.tabs[idx].budget_read_only {
                         self.show_toast(t(self.locale(), Key::LargeFileBudget).into(), false, cx);
                     }
+                    let pending_jump = self.tabs[idx].pending_jump_line.take();
                     let path = self.tabs[idx].path.clone().unwrap_or_default();
                     self.replace_tab_with_loaded(
                         idx,
@@ -1684,6 +1757,9 @@ impl WorkspaceView {
                         window,
                         cx,
                     );
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.pending_jump_line = pending_jump;
+                    }
                     finished = true;
                 }
                 StreamEvent::Unsupported(_)
@@ -1738,18 +1814,53 @@ impl WorkspaceView {
                 break;
             }
         }
-        if finished
-            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            && !tab.is_read_only_surface()
-        {
-            tab.sync_derived_for_mode(cx);
-            crate::wrap_job::apply(tab, &self.settings, window, cx);
-            if self.find_open && self.active_tab().is_some_and(|t| t.id == tab_id) {
-                self.refresh_find_matches(cx);
+        if finished {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+                && !tab.is_read_only_surface()
+            {
+                tab.sync_derived_for_mode(cx);
+                crate::wrap_job::apply(tab, &self.settings, window, cx);
+                if self.find_open && self.active_tab().is_some_and(|t| t.id == tab_id) {
+                    self.refresh_find_matches(cx);
+                }
             }
+            self.apply_pending_jump_for_tab(tab_id, window, cx);
         }
         cx.notify();
         finished
+    }
+
+    fn apply_pending_jump_for_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(line_no) = self.tabs[idx].pending_jump_line.take() else {
+            return;
+        };
+        let is_active = self.active_tab == Some(idx);
+        if self.tabs[idx].is_large_read_only() {
+            self.tabs[idx]
+                .large_scroll
+                .scroll_to_item(line_no.saturating_sub(1), ScrollStrategy::Top);
+            return;
+        }
+        if self.tabs[idx].is_read_only_surface() {
+            return;
+        }
+        let byte_offset = self.tabs[idx].byte_offset_for_line(line_no, cx);
+        if is_active {
+            self.jump_to_heading(byte_offset, line_no, window, cx);
+        } else {
+            let row = line_no.saturating_sub(1) as u32;
+            self.tabs[idx].editor_state.update(cx, |ed, cx| {
+                ed.set_cursor_position(Position::new(row, 0), window, cx);
+            });
+        }
     }
 
     pub fn cancel_stream(&mut self, tab_id: u64, cx: &mut Context<Self>) {
@@ -1787,7 +1898,7 @@ impl WorkspaceView {
         }
         self.tab_scroll.scroll_to_item(idx);
         if self.find_open {
-            self.refresh_find_matches(cx);
+            self.refresh_find_matches_in(Some(window), cx);
         }
         self.persist_session(cx);
         cx.notify();
@@ -1800,6 +1911,7 @@ impl WorkspaceView {
                 return;
             }
             tab.commit_active_block(window, cx);
+            tab.pull_from_editor(cx);
             if tab.dirty {
                 let tab_id = tab.id;
                 self.abort_pending_window_close();
@@ -1821,6 +1933,9 @@ impl WorkspaceView {
         }
         let mut removed = self.tabs.remove(idx);
         removed.cancel_loading();
+        if self.pending_close_tab_id == Some(removed.id) {
+            self.pending_close_tab_id = None;
+        }
         self._subscriptions
             .retain(|(tab_id, _)| *tab_id != Some(removed.id));
         self.active_tab = match self.active_tab {
@@ -1868,6 +1983,7 @@ impl WorkspaceView {
         self.update_confirm_open = false;
         for tab in &mut self.tabs {
             tab.commit_active_block(window, cx);
+            tab.pull_from_editor(cx);
         }
         if let Some((idx, tab_id)) = self
             .tabs
@@ -2186,12 +2302,19 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        if tab.is_loading()
+            || (tab.is_streaming() && line_no > tab.editor_state.read(cx).text().lines_len())
+        {
+            tab.pending_jump_line = Some(line_no);
+            return;
+        }
         if tab.is_large_read_only() {
             tab.large_scroll
                 .scroll_to_item(line_no.saturating_sub(1), ScrollStrategy::Top);
             cx.notify();
             return;
         }
+        tab.pull_from_editor(cx);
         tab.ensure_derived_synced(cx);
         match tab.view_mode {
             ViewMode::Live => {
@@ -2264,12 +2387,81 @@ impl WorkspaceView {
             let lines_len = text.lines_len();
             let edit = if line_idx < lines_len {
                 let start = text.line_start_offset(line_idx);
-                let raw = text.slice_lines(line_idx..line_idx + 1).to_string();
-                let trimmed = raw.trim_end_matches('\n');
-                let body = trimmed.strip_suffix('\r').unwrap_or(trimmed);
-                let body_end = start + body.len();
-                let toggled = toggle_heading_line(body, level);
-                (toggled != body).then_some((start..body_end, toggled))
+                let mut prefix = String::new();
+                let mut leading_ws_len = 0usize;
+                let mut hashes = 0usize;
+                let mut in_leading_ws = true;
+                let mut in_hashes = false;
+                let mut too_many_hashes = false;
+                let mut saw_non_prefix = false;
+                for ch in text.slice_lines(line_idx..line_idx + 1).chars() {
+                    if ch == '\r' || ch == '\n' {
+                        break;
+                    }
+                    if in_leading_ws {
+                        if ch == ' ' || ch == '\t' {
+                            prefix.push(ch);
+                            leading_ws_len += ch.len_utf8();
+                            continue;
+                        }
+                        in_leading_ws = false;
+                        if ch == '#' {
+                            in_hashes = true;
+                            hashes = 1;
+                            prefix.push(ch);
+                            continue;
+                        }
+                        saw_non_prefix = true;
+                        break;
+                    }
+                    if in_hashes {
+                        if ch == '#' {
+                            hashes += 1;
+                            if hashes > 6 {
+                                too_many_hashes = true;
+                                saw_non_prefix = true;
+                                break;
+                            }
+                            prefix.push(ch);
+                            continue;
+                        }
+                        in_hashes = false;
+                        if ch == ' ' || ch == '\t' {
+                            prefix.push(ch);
+                            continue;
+                        }
+                        saw_non_prefix = true;
+                        break;
+                    }
+                    if ch == ' ' || ch == '\t' {
+                        prefix.push(ch);
+                    } else {
+                        saw_non_prefix = true;
+                        break;
+                    }
+                }
+                let is_atx = !too_many_hashes
+                    && (1..=6).contains(&hashes)
+                    && (!saw_non_prefix || prefix.ends_with([' ', '\t']));
+                let (replace_len, orig_prefix, sample) = if is_atx {
+                    let mut sample = prefix.clone();
+                    if saw_non_prefix {
+                        sample.push('x');
+                    }
+                    (prefix.len(), prefix, sample)
+                } else {
+                    let ws = &prefix[..leading_ws_len];
+                    let mut sample = ws.to_owned();
+                    if saw_non_prefix {
+                        sample.push('x');
+                    }
+                    (leading_ws_len, ws.to_owned(), sample)
+                };
+                let mut toggled = toggle_heading_line(&sample, level);
+                if saw_non_prefix && toggled.ends_with('x') {
+                    toggled.pop();
+                }
+                (toggled != orig_prefix).then_some((start..(start + replace_len), toggled))
             } else {
                 None
             };
@@ -2281,8 +2473,14 @@ impl WorkspaceView {
                 ed.replace(replacement, window, cx);
                 ed.set_cursor_position(Position::new(pos.line, 0), window, cx);
             });
-            tab.pull_from_editor(cx);
+            let changed = tab.pull_from_editor(cx);
+            if changed {
+                crate::wrap_job::on_edit(tab, cx);
+            }
             tab.ensure_derived_synced(cx);
+            if changed && self.find_open {
+                self.refresh_find_matches(cx);
+            }
         } else {
             tab.editor_state.update(cx, |ed, cx| {
                 ed.set_cursor_position(Position::new(pos.line, 0), window, cx);
@@ -2345,8 +2543,14 @@ impl WorkspaceView {
         tab.editor_state.update(cx, |ed, cx| {
             ed.replace(snippet, window, cx);
         });
-        tab.pull_from_editor(cx);
+        let changed = tab.pull_from_editor(cx);
+        if changed {
+            crate::wrap_job::on_edit(tab, cx);
+        }
         tab.ensure_derived_synced(cx);
+        if changed && self.find_open {
+            self.refresh_find_matches(cx);
+        }
         cx.notify();
     }
 
@@ -2391,8 +2595,14 @@ impl WorkspaceView {
             ed.set_selected_range(end..end, cx);
             ed.replace(insert_text, window, cx);
         });
-        tab.pull_from_editor(cx);
+        let changed = tab.pull_from_editor(cx);
+        if changed {
+            crate::wrap_job::on_edit(tab, cx);
+        }
         tab.ensure_derived_synced(cx);
+        if changed && self.find_open {
+            self.refresh_find_matches(cx);
+        }
         cx.notify();
     }
 
@@ -2702,12 +2912,34 @@ impl WorkspaceView {
         match result {
             Ok(prepared) => {
                 self.context_menu = None;
-                self.update_state = UpdateState::ReadyToInstall(prepared);
-                self.update_confirm_open = true;
-                cx.notify();
+                self.update_state = UpdateState::ReadyToInstall(prepared.clone());
+                let suppress_modal = self.closing_confirmed
+                    || self.pending_close_window
+                    || self.pending_close_tab_id.is_some()
+                    || self.file_dialog.is_some()
+                    || (self.settings_open && self.settings_tab != SettingsTab::General);
+                if suppress_modal {
+                    self.update_confirm_open = false;
+                    let msg = fill(
+                        t(self.locale(), Key::UpdateBadgeReady),
+                        &[("version", &prepared.version)],
+                    );
+                    self.show_toast(msg, false, cx);
+                } else {
+                    self.update_confirm_open = true;
+                    cx.notify();
+                }
             }
             Err(err) => {
                 let msg = update_error_text(self.locale(), &err);
+                let retry_release = if matches!(
+                    err,
+                    UpdateError::AssetMissing { .. } | UpdateError::UntrustedUrl
+                ) {
+                    None
+                } else {
+                    retry_release
+                };
                 self.update_state = UpdateState::Error {
                     error: err,
                     retry_release,
@@ -2745,6 +2977,7 @@ impl WorkspaceView {
         };
         for tab in &mut self.tabs {
             tab.commit_active_block(window, cx);
+            tab.pull_from_editor(cx);
         }
         if let Some((idx, tab_id)) = self
             .tabs
@@ -2778,10 +3011,7 @@ impl WorkspaceView {
             }
             Err(err) => {
                 let msg = update_error_text(self.locale(), &err);
-                self.update_state = UpdateState::Error {
-                    error: err,
-                    retry_release: None,
-                };
+                self.update_state = UpdateState::ReadyToInstall(prepared);
                 self.show_toast(msg, true, cx);
             }
         }
@@ -2797,6 +3027,7 @@ impl WorkspaceView {
                     input.update(cx, |st, cx| st.set_value(eff, window, cx));
                 }
             }
+            self.focus_handle.focus(window, cx);
         }
         cx.notify();
     }
@@ -2823,6 +3054,9 @@ impl WorkspaceView {
         let Some(def) = SHORTCUTS.iter().find(|d| d.code == code) else {
             return;
         };
+        if value.trim() == effective(&self.settings.shortcuts, def.id) {
+            return;
+        }
         let mut overrides = self.settings.shortcuts.clone();
         match commit_override(&mut overrides, def, value) {
             Ok(canonical) => {
@@ -2986,6 +3220,11 @@ impl WorkspaceView {
             || self.replace_input.read(cx).is_composing()
             || self.file_filter_input.read(cx).is_composing()
             || self.folder_search_input.read(cx).is_composing()
+            || self
+                .settings_ui
+                .inputs
+                .values()
+                .any(|input| input.read(cx).is_composing())
             || dialog_composing
     }
 
@@ -3011,6 +3250,14 @@ impl WorkspaceView {
                 return;
             }
             if self.settings_open {
+                let shortcut_input_focused = self
+                    .settings_ui
+                    .inputs
+                    .values()
+                    .any(|input| input.focus_handle(cx).is_focused(window));
+                if shortcut_input_focused {
+                    return;
+                }
                 self.settings_open = false;
                 cx.stop_propagation();
                 cx.notify();
@@ -3068,16 +3315,41 @@ impl WorkspaceView {
             return;
         }
 
-        // Never steal shortcuts while a modal (settings, file dialog, context menu,
-        // status picker) is open, or when Windows AltGr / character input should win.
-        if self.settings_open
-            || self.file_dialog.is_some()
-            || self.context_menu.is_some()
-            || self.status_picker.is_some()
-            || self.update_confirm_open
-            || self.pending_close_tab_id.is_some()
-            || ev.prefer_character_input
-        {
+        // Block keystrokes from leaking into hidden editors while overlays/modals are open,
+        // while still allowing typing inside an actively focused Settings shortcut or dialog input.
+        if self.settings_open {
+            let shortcut_input_focused = self
+                .settings_ui
+                .inputs
+                .values()
+                .any(|input| input.focus_handle(cx).is_focused(window));
+            if !shortcut_input_focused {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if let Some(dialog) = &self.file_dialog {
+            let dialog_input_focused = match dialog {
+                FileDialogState::CreateFile { input, .. }
+                | FileDialogState::CreateFolder { input, .. }
+                | FileDialogState::Rename { input, .. } => {
+                    input.focus_handle(cx).is_focused(window)
+                }
+                FileDialogState::ConfirmDelete { .. } => false,
+            };
+            if !dialog_input_focused {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.context_menu.is_some() || self.status_picker.is_some() {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if ev.prefer_character_input {
             return;
         }
 
@@ -3095,6 +3367,9 @@ impl WorkspaceView {
 
         if key == "f3" && !ctrl && !mods.alt {
             cx.stop_propagation();
+            if self.active_tab().is_none_or(|t| t.is_read_only_surface()) {
+                return;
+            }
             if !self.find_open {
                 // With a remembered query F3 jumps straight from the editor cursor
                 // and keeps focus in the document, ideal for reading long logs.
@@ -3258,12 +3533,18 @@ fn normalized_path_key(path: &Path) -> String {
 }
 
 fn reveal_preview_source_line(tab: &DocTab, byte_offset: usize, cx: &mut App) {
-    let start = byte_offset.min(tab.content.len());
-    let source_end = tab.content[start..]
+    let mut start = byte_offset.min(tab.content.len());
+    while start > 0 && !tab.content.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut source_end = tab.content[start..]
         .find('\n')
         .map(|rel| start + rel)
         .unwrap_or(tab.content.len())
         .max((start + 1).min(tab.content.len()));
+    while source_end < tab.content.len() && !tab.content.is_char_boundary(source_end) {
+        source_end += 1;
+    }
     tab.preview_state.update(cx, |st, cx| {
         if let Some(target) = st.rendered_text().range_for_source(start..source_end) {
             let _ = st.reveal_range(target, cx);
@@ -3568,8 +3849,11 @@ impl Render for WorkspaceView {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if let Some((start_x, start_w)) = this.resize_drag_start {
                     let delta = f32::from(ev.position.x) - start_x;
-                    this.settings.sidebar_width = (start_w + delta).clamp(200., 480.);
-                    cx.notify();
+                    let next_w = (start_w + delta).clamp(200., 480.);
+                    if (this.settings.sidebar_width - next_w).abs() > f32::EPSILON {
+                        this.settings.sidebar_width = next_w;
+                        cx.notify();
+                    }
                 }
             }))
             .on_mouse_up(

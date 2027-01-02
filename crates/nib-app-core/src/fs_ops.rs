@@ -128,7 +128,7 @@ pub fn rename_entry(path: &Path, new_name: &str) -> Result<PathBuf> {
                             .zip(new.to_str())
                             .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
                 })
-                && fs::canonicalize(path)? == fs::canonicalize(&target)?;
+                && same_link_identity(path, &target);
             #[cfg(not(windows))]
             let case_only = false;
             if !case_only {
@@ -138,15 +138,84 @@ pub fn rename_entry(path: &Path, new_name: &str) -> Result<PathBuf> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    #[cfg(windows)]
+    rename_no_replace(path, &target)?;
+    #[cfg(not(windows))]
     fs::rename(path, &target)
         .with_context(|| format!("rename {} -> {}", path.display(), target.display()))?;
     Ok(target)
 }
 
+#[cfg(windows)]
+fn same_link_identity(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    use windows::core::PCWSTR;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn file_id(path: &Path) -> Option<(u32, u32, u32)> {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+        }
+        .ok()?;
+        let guard = HandleGuard(handle);
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(guard.0, &mut info) }.ok()?;
+        Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    }
+
+    matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(windows)]
+fn rename_no_replace(src: &Path, dst: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::PCWSTR;
+
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    // Omit MOVEFILE_REPLACE_EXISTING so concurrent creation cannot be silently overwritten.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| anyhow::anyhow!("rename {} -> {}: {e}", src.display(), dst.display()))
+}
+
 /// Moves a file or directory to the Windows Recycle Bin (`SHFileOperationW` + `FOF_ALLOWUNDO`).
 /// Falls back to direct deletion on non-Windows platforms.
 pub fn delete_entry_to_trash(path: &Path) -> Result<()> {
-    if !path.exists() && fs::symlink_metadata(path).is_err() {
+    if fs::symlink_metadata(path).is_err() {
         bail!("path does not exist: {}", path.display());
     }
     #[cfg(target_os = "windows")]
@@ -191,7 +260,59 @@ fn shell_path(path: &Path) -> Result<PathBuf> {
             result.push(component);
         }
     }
+    if result.as_os_str().encode_wide_len() >= 260 {
+        return Ok(absolute);
+    }
     Ok(result)
+}
+
+#[cfg(target_os = "windows")]
+trait WideLenExt {
+    fn encode_wide_len(&self) -> usize;
+}
+
+#[cfg(target_os = "windows")]
+impl WideLenExt for std::ffi::OsStr {
+    fn encode_wide_len(&self) -> usize {
+        use std::os::windows::ffi::OsStrExt;
+        self.encode_wide().count()
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_recycle_bin_supported(path: &Path) -> Result<()> {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    // DRIVE_FIXED from Win32 (Win32_System_WindowsProgramming feature not enabled).
+    const DRIVE_FIXED: u32 = 3;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        bail!("recycle bin unavailable for path: {}", path.display());
+    };
+    let drive_letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => char::from(letter),
+        Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
+            bail!(
+                "recycle bin is unavailable for network paths: {}",
+                path.display()
+            );
+        }
+        _ => bail!("recycle bin unavailable for path: {}", path.display()),
+    };
+    let root: Vec<u16> = format!("{drive_letter}:\\")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    if drive_type != DRIVE_FIXED {
+        bail!(
+            "recycle bin is unavailable on drive {drive_letter}:\\ (type {drive_type}): {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -199,12 +320,13 @@ fn delete_to_windows_recycle_bin(path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        FO_DELETE, FOF_ALLOWUNDO, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW,
         SHFileOperationW,
     };
     use windows::core::PCWSTR;
 
     let path = shell_path(path)?;
+    ensure_recycle_bin_supported(&path)?;
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
     wide.push(0); // Double-NUL terminated list required by SHFileOperationW.
@@ -214,7 +336,9 @@ fn delete_to_windows_recycle_bin(path: &Path) -> Result<()> {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(wide.as_ptr()),
         pTo: PCWSTR::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        // Omit FOF_NOCONFIRMATION/FOF_NOERRORUI and set FOF_WANTNUKEWARNING so Windows
+        // never silently permanently deletes if Recycle Bin cannot accept the item.
+        fFlags: (FOF_ALLOWUNDO | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16,
         ..Default::default()
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
@@ -281,13 +405,20 @@ pub fn reveal_in_explorer(path: &Path) -> Result<()> {
         use std::os::windows::process::CommandExt;
         use std::process::Command;
         let path = shell_path(path)?;
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let explorer_abs = PathBuf::from(system_root).join("explorer.exe");
+        let explorer = if explorer_abs.is_file() {
+            explorer_abs
+        } else {
+            PathBuf::from("explorer.exe")
+        };
         if path.is_dir() {
-            Command::new("explorer.exe")
+            Command::new(&explorer)
                 .arg(&path)
                 .spawn()
                 .with_context(|| format!("launch explorer for {}", path.display()))?;
         } else {
-            Command::new("explorer.exe")
+            Command::new(&explorer)
                 .raw_arg(explorer_select_raw_arg(&path))
                 .spawn()
                 .with_context(|| format!("reveal {} in explorer", path.display()))?;
@@ -369,9 +500,45 @@ mod tests {
         ] {
             assert_eq!(shell_path(Path::new(input)).unwrap(), Path::new(expected));
         }
+        let long_name = "a".repeat(265);
+        let long_input = format!(r"\\?\C:\{long_name}.txt");
+        assert_eq!(
+            shell_path(Path::new(&long_input)).unwrap(),
+            Path::new(&long_input)
+        );
+        assert!(ensure_recycle_bin_supported(Path::new(r"\\server\share\file.txt")).is_err());
         assert_eq!(
             explorer_select_raw_arg(Path::new(r"C:\My Notes\doc 1.wps")),
             std::ffi::OsString::from(r#"/select,"C:\My Notes\doc 1.wps""#)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_broken_symlink_case_only_uses_link_identity() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("nib_rename_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("missing_target_dir");
+        fs::create_dir_all(&target).unwrap();
+        let link = dir.join("my_link");
+        let st = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &link.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        if st.status.success() {
+            fs::remove_dir(&target).unwrap();
+            assert!(same_link_identity(&link, &dir.join("MY_LINK")));
+            let renamed = rename_entry(&link, "My_Link").unwrap();
+            assert_eq!(renamed.file_name().unwrap(), "My_Link");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

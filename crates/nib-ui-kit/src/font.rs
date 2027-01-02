@@ -56,5 +56,42 @@ pub fn resolve_mono_font(raw: &str, available: &[String]) -> String {
             return found;
         }
     }
-    "Consolas".to_owned()
+    crate::theme::FONT_MONO.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_font_candidates_strips_quotes_and_generic_names() {
+        assert_eq!(
+            parse_font_candidates(r#" 'JetBrains Mono', "Fira Code", ui-monospace, monospace,  "#),
+            vec!["JetBrains Mono", "Fira Code"]
+        );
+        assert!(parse_font_candidates("monospace, serif, sans-serif").is_empty());
+    }
+
+    #[test]
+    fn resolve_mono_font_prefers_installed_and_falls_back_to_font_mono() {
+        let expected_default = crate::theme::FONT_MONO;
+        assert_eq!(resolve_mono_font("monospace", &[]), expected_default);
+        assert_eq!(
+            resolve_mono_font("'Custom Mono', monospace", &[]),
+            "Custom Mono"
+        );
+
+        let available = vec!["Arial".to_owned(), "fira code".to_owned()];
+        assert_eq!(
+            resolve_mono_font("Unknown, Fira Code", &available),
+            "fira code"
+        );
+        assert_eq!(resolve_mono_font("Unknown", &available), "fira code");
+
+        let no_mono = vec!["Arial".to_owned(), "Segoe UI".to_owned()];
+        assert_eq!(
+            resolve_mono_font("Missing Mono", &no_mono),
+            expected_default
+        );
+    }
 }

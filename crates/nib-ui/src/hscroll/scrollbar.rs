@@ -38,6 +38,7 @@ impl Bar {
         }
         let len = (viewport / content * track_len).clamp(MIN_THUMB.min(track_len), track_len);
         let travel = track_len - len;
+        let offset = if offset.is_finite() { offset } else { 0. };
         let start = (-offset / max_scroll).clamp(0., 1.) * travel;
         Some(Self {
             axis,
@@ -243,4 +244,18 @@ pub(super) fn render(
     .inset_0()
     .size_full()
     .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bar_new_guards_non_finite_offset() {
+        let track = Bounds::new(point(px(0.), px(0.)), size(px(TRACK), px(400.)));
+        let bar = Bar::new(Axis::Vertical, track, px(200.), 1000., f64::NAN).unwrap();
+        assert_eq!(bar.start, 0.);
+        let bar_inf = Bar::new(Axis::Vertical, track, px(200.), 1000., f64::INFINITY).unwrap();
+        assert_eq!(bar_inf.start, 0.);
+    }
 }

@@ -207,6 +207,7 @@ def verify_ico(path: Path) -> None:
         )
         size = 256 if dim_w == 0 else dim_w
         assert dim_w == dim_h and bpp == 32, f"unexpected frame {idx} in {path}"
+        assert offset + byte_len <= len(data), f"frame {size} exceeds file size in {path}"
         frame = data[offset : offset + byte_len]
         assert frame.startswith(b"\x89PNG\r\n\x1a\n"), f"frame {size} is not PNG"
         found_sizes.append(size)

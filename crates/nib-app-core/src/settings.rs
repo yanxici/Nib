@@ -116,10 +116,11 @@ impl NibSettings {
         let Some(path) = settings_path() else {
             return Self::default();
         };
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Self::default();
-        };
-        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        Self::load_from_path(&path)
+    }
+
+    fn load_from_path(path: &Path) -> Self {
+        let mut parsed: Self = load_json_with_backup(path);
         parsed.clamp();
         parsed
     }
@@ -132,6 +133,10 @@ impl NibSettings {
     }
 }
 
+pub fn is_portable_install_dir(dir: &Path) -> bool {
+    dir.join("NibData").is_dir() || dir.join("portable.ini").is_file()
+}
+
 pub fn data_dir() -> Option<PathBuf> {
     static DATA_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     DATA_DIR.get_or_init(resolve_data_dir).clone()
@@ -140,11 +145,9 @@ pub fn data_dir() -> Option<PathBuf> {
 fn resolve_data_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(parent) = exe.parent()
+        && is_portable_install_dir(parent)
     {
-        let portable = parent.join("NibData");
-        if portable.is_dir() {
-            return Some(portable);
-        }
+        return Some(parent.join("NibData"));
     }
     if let Ok(appdata) = std::env::var("APPDATA")
         && !appdata.trim().is_empty()
@@ -161,6 +164,29 @@ fn resolve_data_dir() -> Option<PathBuf> {
 
 fn settings_path() -> Option<PathBuf> {
     Some(data_dir()?.join("settings.json"))
+}
+
+pub(crate) fn load_json_with_backup<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return T::default();
+    };
+    match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("nib: corrupt JSON in {}: {err}", path.display());
+            if let Some(name) = path.file_name() {
+                let backup = path.with_file_name(format!("{}.corrupt", name.to_string_lossy()));
+                if let Ok(mut file) = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&backup)
+                {
+                    let _ = std::io::Write::write_all(&mut file, raw.as_bytes());
+                }
+            }
+            T::default()
+        }
+    }
 }
 
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
@@ -308,5 +334,34 @@ mod tests {
         let loaded3: NibSettings =
             serde_json::from_str(&fs::read_to_string(&self_tmp).unwrap()).unwrap();
         assert_eq!(loaded3.locale, "en-US");
+    }
+
+    #[test]
+    fn corrupt_settings_json_backs_up_once_without_overwriting_existing_backup() {
+        let dir = std::env::temp_dir().join(format!("nib_settings_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = dir.join("settings.json.corrupt");
+        fs::write(&path, "{bad json").unwrap();
+        assert_eq!(NibSettings::load_from_path(&path), NibSettings::default());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{bad json");
+
+        fs::write(&path, "{other bad").unwrap();
+        assert_eq!(NibSettings::load_from_path(&path), NibSettings::default());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{bad json");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_detection_accepts_nibdata_dir_or_portable_ini() {
+        let base =
+            std::env::temp_dir().join(format!("nib_settings_portable_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        assert!(!is_portable_install_dir(&base));
+        fs::write(base.join("portable.ini"), "portable=1\n").unwrap();
+        assert!(is_portable_install_dir(&base));
+        let _ = fs::remove_dir_all(&base);
     }
 }

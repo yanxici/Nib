@@ -6,11 +6,22 @@ use ropey::LineType;
 pub(crate) struct CommentStyle {
     pub slash_slash: bool,
     pub block_slash_star: bool,
+    pub nested_block_comments: bool,
     pub hash: bool,
     pub double_dash: bool,
     pub backtick: bool,
+    pub raw_backtick: bool,
     pub single_quote: bool,
+    pub backslash_escape: bool,
+    pub doubled_single_quote: bool,
     pub rust_lifetimes: bool,
+    pub rust_raw_strings: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ScanState {
+    pub block_comment_depth: usize,
+    pub raw_string_hashes: Option<usize>,
 }
 
 impl CommentStyle {
@@ -19,103 +30,172 @@ impl CommentStyle {
             "rust" => Self {
                 slash_slash: true,
                 block_slash_star: true,
+                nested_block_comments: true,
                 hash: false,
                 double_dash: false,
                 backtick: false,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: true,
+                rust_raw_strings: true,
             },
-            "c" | "cpp" | "go" | "java" | "csharp" | "kotlin" | "swift" | "zig" | "scala"
-            | "dart" | "objective-c" | "objective-c++" | "jsonc" => Self {
+            "go" => Self {
                 slash_slash: true,
                 block_slash_star: true,
+                nested_block_comments: false,
+                hash: false,
+                double_dash: false,
+                backtick: true,
+                raw_backtick: true,
+                single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
+                rust_lifetimes: false,
+                rust_raw_strings: false,
+            },
+            "c" | "cpp" | "java" | "csharp" | "kotlin" | "swift" | "zig" | "scala" | "dart"
+            | "objective-c" | "objective-c++" | "jsonc" => Self {
+                slash_slash: true,
+                block_slash_star: true,
+                nested_block_comments: matches!(language, "kotlin" | "swift"),
                 hash: false,
                 double_dash: false,
                 backtick: false,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "javascript" | "typescript" | "tsx" | "jsx" => Self {
                 slash_slash: true,
                 block_slash_star: true,
+                nested_block_comments: false,
                 hash: false,
                 double_dash: false,
                 backtick: true,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "css" | "scss" | "less" => Self {
                 slash_slash: language != "css",
                 block_slash_star: true,
+                nested_block_comments: false,
                 hash: false,
                 double_dash: false,
                 backtick: false,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "sql" => Self {
                 slash_slash: false,
                 block_slash_star: true,
+                nested_block_comments: false,
                 hash: false,
                 double_dash: true,
                 backtick: true,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: false,
+                doubled_single_quote: true,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "lua" | "haskell" => Self {
                 slash_slash: false,
                 block_slash_star: false,
+                nested_block_comments: false,
                 hash: false,
                 double_dash: true,
                 backtick: false,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "bash" | "shell" | "sh" | "zsh" => Self {
                 slash_slash: false,
                 block_slash_star: false,
+                nested_block_comments: false,
                 hash: true,
                 double_dash: false,
                 backtick: true,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "python" | "toml" | "yaml" | "ruby" | "perl" | "make" | "dockerfile" | "r"
             | "elixir" | "nim" | "ini" => Self {
                 slash_slash: false,
                 block_slash_star: false,
+                nested_block_comments: false,
                 hash: true,
                 double_dash: false,
                 backtick: false,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "php" => Self {
                 slash_slash: true,
                 block_slash_star: true,
+                nested_block_comments: false,
                 hash: true,
                 double_dash: false,
                 backtick: true,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             "json" => Self {
                 slash_slash: false,
                 block_slash_star: false,
+                nested_block_comments: false,
                 hash: false,
                 double_dash: false,
                 backtick: false,
+                raw_backtick: false,
                 single_quote: false,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
             _ => Self {
                 slash_slash: true,
                 block_slash_star: true,
+                nested_block_comments: false,
                 hash: true,
                 double_dash: false,
                 backtick: true,
+                raw_backtick: false,
                 single_quote: true,
+                backslash_escape: true,
+                doubled_single_quote: false,
                 rust_lifetimes: false,
+                rust_raw_strings: false,
             },
         }
     }
@@ -129,6 +209,40 @@ impl CommentStyle {
     }
 }
 
+/// If `bytes[i]` starts a Rust raw string (`r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`),
+/// returns `(hash_count, content_start)`.
+pub(crate) fn rust_raw_string_open(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 {
+        let prev = bytes[i - 1];
+        if prev.is_ascii_alphanumeric() || prev == b'_' {
+            return None;
+        }
+    }
+    let mut p = if bytes.get(i) == Some(&b'r') {
+        i + 1
+    } else if bytes.get(i) == Some(&b'b') && bytes.get(i + 1) == Some(&b'r') {
+        i + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0usize;
+    while bytes.get(p) == Some(&b'#') {
+        hashes += 1;
+        p += 1;
+    }
+    (bytes.get(p) == Some(&b'"')).then_some((hashes, p + 1))
+}
+
+/// If `bytes[i]` closes a Rust raw string with `hashes` trailing `#` delimiters,
+/// returns the index immediately after the closing delimiter.
+pub(crate) fn rust_raw_string_close(bytes: &[u8], i: usize, hashes: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    let rest = bytes.get(i + 1..i + 1 + hashes)?;
+    rest.iter().all(|&c| c == b'#').then_some(i + 1 + hashes)
+}
+
 /// If `bytes[i]` is `'` and starts a valid Rust char literal (not a lifetime like `'a`),
 /// returns the index immediately after the closing `'`.
 pub(crate) fn rust_char_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
@@ -137,23 +251,39 @@ pub(crate) fn rust_char_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
     }
     let next = *bytes.get(i + 1)?;
     if next == b'\\' {
-        // Escaped char literal: '\n', '\'', '\x7f', '\u{1234}'
-        let mut j = i + 2;
-        if j >= bytes.len() {
-            return None;
-        }
-        let max = (j + 10).min(bytes.len());
-        j += 1;
-        while j < max {
-            if bytes[j] == b'\'' {
-                return Some(j + 1);
+        let esc = *bytes.get(i + 2)?;
+        match esc {
+            b'n' | b'r' | b't' | b'\\' | b'0' | b'\'' | b'"' => {
+                (bytes.get(i + 3) == Some(&b'\'')).then_some(i + 4)
             }
-            if bytes[j] == b'\n' || bytes[j] == b'\r' {
-                return None;
+            b'x' => {
+                let h1 = *bytes.get(i + 3)?;
+                let h2 = *bytes.get(i + 4)?;
+                (h1.is_ascii_hexdigit()
+                    && h2.is_ascii_hexdigit()
+                    && bytes.get(i + 5) == Some(&b'\''))
+                .then_some(i + 6)
             }
-            j += 1;
+            b'u' => {
+                if bytes.get(i + 3) != Some(&b'{') {
+                    return None;
+                }
+                let mut j = i + 4;
+                let mut digits = 0usize;
+                while j < bytes.len() && bytes[j] != b'}' {
+                    if !bytes[j].is_ascii_hexdigit() || digits >= 6 {
+                        return None;
+                    }
+                    digits += 1;
+                    j += 1;
+                }
+                if digits == 0 || bytes.get(j) != Some(&b'}') {
+                    return None;
+                }
+                (bytes.get(j + 1) == Some(&b'\'')).then_some(j + 2)
+            }
+            _ => None,
         }
-        None
     } else {
         // Single UTF-8 scalar value followed immediately by `'`.
         let s = std::str::from_utf8(&bytes[i + 1..]).ok()?;
@@ -196,29 +326,29 @@ impl SyntaxContextProvider for NibSyntaxContextProvider {
             return SyntaxContext::Code;
         }
 
-        let mut in_block_comment = false;
-        if self.style.block_slash_star {
+        let mut scan_state = ScanState::default();
+        if self.style.block_slash_star || self.style.rust_raw_strings {
             let start_row = row.saturating_sub(MAX_BLOCK_COMMENT_LOOKBACK_LINES);
             let mut scanned_bytes = 0usize;
-            let mut line_buf = String::new();
-            for r in start_row..row {
+            let mut prev_rows = Vec::new();
+            for r in (start_row..row).rev() {
                 let slice = text.line(r, LineType::LF);
                 if scanned_bytes + slice.len() > MAX_CONTEXT_SCAN_BYTES {
-                    in_block_comment = false;
                     break;
                 }
                 scanned_bytes += slice.len();
+                prev_rows.push(r);
+            }
+            let mut line_buf = String::new();
+            for r in prev_rows.into_iter().rev() {
+                let slice = text.line(r, LineType::LF);
                 line_buf.clear();
                 for chunk in slice.chunks() {
                     line_buf.push_str(chunk);
                 }
-                let (_, next_block) = scan_prefix(
-                    self.style,
-                    line_buf.as_bytes(),
-                    line_buf.len(),
-                    in_block_comment,
-                );
-                in_block_comment = next_block;
+                let (_, next_state) =
+                    scan_prefix(self.style, line_buf.as_bytes(), line_buf.len(), scan_state);
+                scan_state = next_state;
             }
         }
 
@@ -228,15 +358,16 @@ impl SyntaxContextProvider for NibSyntaxContextProvider {
             if line_buf.len() >= col {
                 break;
             }
-            let take = (col - line_buf.len()).min(chunk.len());
+            let mut take = (col - line_buf.len()).min(chunk.len());
+            while take > 0 && !chunk.is_char_boundary(take) {
+                take -= 1;
+            }
+            if take == 0 {
+                break;
+            }
             line_buf.push_str(&chunk[..take]);
         }
-        let (ctx, _) = scan_prefix(
-            self.style,
-            line_buf.as_bytes(),
-            line_buf.len(),
-            in_block_comment,
-        );
+        let (ctx, _) = scan_prefix(self.style, line_buf.as_bytes(), line_buf.len(), scan_state);
         ctx
     }
 }
@@ -245,8 +376,8 @@ fn scan_prefix(
     style: CommentStyle,
     bytes: &[u8],
     limit: usize,
-    mut in_block_comment: bool,
-) -> (SyntaxContext, bool) {
+    mut state: ScanState,
+) -> (SyntaxContext, ScanState) {
     let mut quote: Option<u8> = None;
     let mut escaped = false;
     let mut i = 0usize;
@@ -254,20 +385,42 @@ fn scan_prefix(
 
     while i < end {
         let b = bytes[i];
-        if in_block_comment {
+        if state.block_comment_depth > 0 {
+            if style.nested_block_comments && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                state.block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
             if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                in_block_comment = false;
+                state.block_comment_depth -= 1;
                 i += 2;
                 continue;
             }
             i += 1;
             continue;
         }
+        if let Some(hashes) = state.raw_string_hashes {
+            if let Some(close_end) = rust_raw_string_close(bytes, i, hashes) {
+                state.raw_string_hashes = None;
+                i = close_end;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if let Some(open) = quote {
+            let allows_escape = style.backslash_escape && !(style.raw_backtick && open == b'`');
             if escaped {
                 escaped = false;
-            } else if b == b'\\' {
+            } else if allows_escape && b == b'\\' {
                 escaped = true;
+            } else if style.doubled_single_quote
+                && open == b'\''
+                && b == b'\''
+                && bytes.get(i + 1) == Some(&b'\'')
+            {
+                i += 2;
+                continue;
             } else if b == open {
                 quote = None;
             }
@@ -276,12 +429,22 @@ fn scan_prefix(
         }
 
         if style.block_slash_star && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            in_block_comment = true;
+            state.block_comment_depth = 1;
             i += 2;
             continue;
         }
         if style.is_line_comment_at(bytes, i) {
-            return (SyntaxContext::Comment, false);
+            return (SyntaxContext::Comment, state);
+        }
+        if style.rust_raw_strings
+            && let Some((hashes, content_start)) = rust_raw_string_open(bytes, i)
+        {
+            if content_start > end {
+                return (SyntaxContext::String, state);
+            }
+            state.raw_string_hashes = Some(hashes);
+            i = content_start;
+            continue;
         }
         if b == b'"' {
             quote = Some(b'"');
@@ -297,7 +460,7 @@ fn scan_prefix(
             if style.rust_lifetimes {
                 if let Some(char_end) = rust_char_literal_end(bytes, i) {
                     if char_end > end {
-                        return (SyntaxContext::String, false);
+                        return (SyntaxContext::String, state);
                     }
                     i = char_end;
                     continue;
@@ -312,11 +475,11 @@ fn scan_prefix(
         i += 1;
     }
 
-    if in_block_comment {
-        (SyntaxContext::Comment, true)
-    } else if quote.is_some() {
-        (SyntaxContext::String, false)
+    if state.block_comment_depth > 0 {
+        (SyntaxContext::Comment, state)
+    } else if state.raw_string_hashes.is_some() || quote.is_some() {
+        (SyntaxContext::String, state)
     } else {
-        (SyntaxContext::Code, false)
+        (SyntaxContext::Code, state)
     }
 }

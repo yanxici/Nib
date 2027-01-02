@@ -751,19 +751,95 @@ fn p1_16_resolve_markdown_image_file_uri_and_percent_decoding() {
     fs::create_dir_all(&assets).unwrap();
     let pic = assets.join("my pic.png");
     fs::write(&pic, b"png").unwrap();
+    let outside_dir = TempDir::new("img_uri_outside");
+    let outside_pic = outside_dir.path.join("secret.png");
+    fs::write(&outside_pic, b"png").unwrap();
 
     let rel: SharedUri = "assets/my%20pic.png".into();
     match resolve_markdown_image(Some(dir.path.clone()), &rel) {
-        ImageSource::Resource(Resource::Path(p)) => assert_eq!(*p, pic),
+        ImageSource::Resource(Resource::Path(p)) => {
+            assert_eq!(
+                crate::doc_tab::normalize_path_key(&p),
+                crate::doc_tab::normalize_path_key(&pic)
+            );
+        }
         _ => panic!("expected local Path ImageSource for relative %20 URI"),
     }
 
-    let file_uri: SharedUri = "file:///C:/Users/Test/my%20pic.png".into();
-    match resolve_markdown_image(None, &file_uri) {
+    let with_query: SharedUri = "assets/my%20pic.png?w=200#hero".into();
+    match resolve_markdown_image(Some(dir.path.clone()), &with_query) {
         ImageSource::Resource(Resource::Path(p)) => {
-            assert_eq!(*p, PathBuf::from(r"C:\Users\Test\my pic.png"));
+            assert_eq!(
+                crate::doc_tab::normalize_path_key(&p),
+                crate::doc_tab::normalize_path_key(&pic)
+            );
         }
-        _ => panic!("expected local Path ImageSource for file:// URI"),
+        _ => panic!("expected query/fragment to be stripped for local image"),
+    }
+
+    let pic_url_path = pic.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let inside_uri: SharedUri = if cfg!(windows) {
+        format!("file:///{pic_url_path}?v=1#top").into()
+    } else {
+        format!("file://{pic_url_path}?v=1#top").into()
+    };
+    match resolve_markdown_image(Some(dir.path.clone()), &inside_uri) {
+        ImageSource::Resource(Resource::Path(p)) => {
+            assert_eq!(
+                crate::doc_tab::normalize_path_key(&p),
+                crate::doc_tab::normalize_path_key(&pic)
+            );
+        }
+        _ => panic!("expected contained file:// URI inside base_dir to resolve"),
+    }
+
+    // Without base_dir, outside base_dir, traversal, remote host, and UNC must all be blocked.
+    let outside_url_path = outside_pic
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let outside_uri: SharedUri = if cfg!(windows) {
+        format!("file:///{outside_url_path}").into()
+    } else {
+        format!("file://{outside_url_path}").into()
+    };
+    let traversal: SharedUri = format!(
+        "../{}/secret.png",
+        outside_dir.path.file_name().unwrap().to_string_lossy()
+    )
+    .into();
+    let abs_outside: SharedUri = outside_pic.to_string_lossy().into_owned().into();
+    for blocked in [
+        inside_uri,
+        outside_uri.clone(),
+        "file://evil.example/share/a.png".into(),
+        r"\\evil.example\share\a.png".into(),
+        "//evil.example/share/a.png".into(),
+        "file:////evil.example/share/a.png".into(),
+    ] {
+        assert!(
+            !matches!(
+                resolve_markdown_image(None, &blocked),
+                ImageSource::Resource(Resource::Path(_))
+            ),
+            "expected blocked image URI without base_dir: {blocked}"
+        );
+    }
+    for blocked in [
+        outside_uri,
+        traversal,
+        abs_outside,
+        "file://evil.example/share/a.png".into(),
+        r"\\evil.example\share\a.png".into(),
+        "//evil.example/share/a.png".into(),
+    ] {
+        assert!(
+            !matches!(
+                resolve_markdown_image(Some(dir.path.clone()), &blocked),
+                ImageSource::Resource(Resource::Path(_))
+            ),
+            "expected blocked image URI with base_dir: {blocked}"
+        );
     }
 }
 
@@ -2319,6 +2395,12 @@ fn updater_confirm_modal_blocks_keys_and_esc_dismisses_topmost_modal(cx: &mut Te
             assert!(this.file_dialog.is_some());
 
             this.apply_download_result(Ok(prepared), cx);
+            assert!(
+                !this.update_confirm_open,
+                "download completion must not steal focus while a file dialog is open"
+            );
+            assert!(this.toast.is_some());
+            this.open_update_confirm(cx);
             assert!(this.update_confirm_open);
         });
     });
@@ -2724,4 +2806,267 @@ fn syntect_highlights_supported_languages_and_folds_braces(cx: &mut TestAppConte
             });
         });
     }
+}
+
+#[gpui::test]
+fn ws_1_encoding_and_line_ending_switch_bump_revision_and_use_eol_toast(cx: &mut TestAppContext) {
+    use nib_app_core::{Encoding, LineEnding};
+
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.tabs[0].set_content("hello\nworld\n".into(), false, window, cx);
+            let rev0 = this.tabs[0].revision;
+            this.set_active_encoding(Encoding::Utf8Bom, window, cx);
+            assert_ne!(this.tabs[0].revision, rev0);
+            assert!(this.tabs[0].dirty);
+
+            let rev1 = this.tabs[0].revision;
+            this.set_active_line_ending(LineEnding::CrLf, cx);
+            assert_ne!(this.tabs[0].revision, rev1);
+            assert!(this.tabs[0].dirty);
+            let expected_msg = nib_ui_kit::i18n::fill(
+                t(this.locale(), Key::LineEndingSwitchDirtyHint),
+                &[("ending", LineEnding::CrLf.label())],
+            );
+            assert_eq!(
+                this.toast.as_ref().map(|t| t.0.as_str()),
+                Some(expected_msg.as_str())
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn ws_2_ui_2_close_saved_and_close_other_tabs_guards(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.tabs[0].set_content("clean".into(), false, window, cx);
+            this.new_document(window, cx);
+            this.tabs[1].set_content("edited".into(), false, window, cx);
+            this.tabs[1].view_mode = ViewMode::Source;
+            this.tabs[1].editor_state.update(cx, |ed, cx| {
+                ed.set_selected_range(0..0, cx);
+                ed.insert("!", window, cx);
+            });
+            let dirty_id = this.tabs[1].id;
+
+            let load_prog = nib_app_core::LoadProgress::new(100);
+            let loading_id = 8888;
+            this.tabs.push(crate::doc_tab::DocTab::new_loading(
+                loading_id,
+                PathBuf::from("loading.log"),
+                100,
+                load_prog,
+                window,
+                cx,
+            ));
+
+            // Stale tab id must never close all open tabs.
+            this.close_other_tabs(999_999, window, cx);
+            assert_eq!(this.tabs.len(), 3);
+
+            // close_saved_tabs pulls pending editor edits and keeps dirty + loading tabs.
+            this.close_saved_tabs(window, cx);
+            assert_eq!(this.tabs.len(), 2);
+            assert!(this.tabs.iter().any(|t| t.id == dirty_id && t.dirty));
+            assert!(
+                this.tabs
+                    .iter()
+                    .any(|t| t.id == loading_id && t.is_loading())
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn ui_3_ui_4_settings_modal_blocks_keys_and_blur_noop_preserves_error(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.set_active_view_mode(ViewMode::Source, window, cx);
+            this.tabs[0].set_content("orig".into(), false, window, cx);
+            this.tabs[0]
+                .editor_state
+                .update(cx, |ed, cx| ed.focus(window, cx));
+            this.toggle_settings(window, cx);
+            assert!(this.settings_open);
+            assert!(this.focus_handle.is_focused(window));
+        });
+    });
+    vcx.simulate_keystrokes("x");
+    ws.read_with(vcx, |this, cx| {
+        assert_eq!(
+            this.tabs[0].editor_state.read(cx).text().to_string(),
+            "orig",
+            "typing while settings modal is open must not leak into hidden editor"
+        );
+    });
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.settings_ui.error = Some("existing error".into());
+            // Blurring an untouched shortcut value is a no-op and preserves settings_ui.error.
+            this.commit_shortcut_text("save", "Ctrl+S", window, cx);
+            assert_eq!(this.settings_ui.error.as_deref(), Some("existing error"));
+        });
+    });
+}
+
+#[gpui::test]
+fn ui_7_pending_jump_line_applies_on_stream_finish(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            let prog = nib_app_core::LoadProgress::new(100);
+            let tab_id = 7777;
+            this.tabs.push(crate::doc_tab::DocTab::new_loading(
+                tab_id,
+                PathBuf::from("big.txt"),
+                100,
+                prog.clone(),
+                window,
+                cx,
+            ));
+            this.active_tab = Some(0);
+            this.jump_to_heading(0, 3, window, cx);
+            assert_eq!(this.tabs[0].pending_jump_line, Some(3));
+
+            this.apply_stream_events(
+                tab_id,
+                &prog,
+                vec![nib_app_core::StreamEvent::Start {
+                    total_bytes: 20,
+                    encoding: nib_app_core::Encoding::Utf8,
+                    line_ending: nib_app_core::LineEnding::Lf,
+                    lossy: false,
+                    text: "l1\nl2\nl3\nl4\n".into(),
+                    received_bytes: 12,
+                    done: true,
+                }],
+                window,
+                cx,
+            );
+            assert_eq!(this.tabs[0].pending_jump_line, None);
+            assert_eq!(this.tabs[0].editor_state.read(cx).cursor_position().line, 2);
+        });
+    });
+}
+
+#[gpui::test]
+fn live_3_6_delete_preserves_trailing_newline_and_invalidate_clears_active_block(
+    cx: &mut TestAppContext,
+) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.tabs[0].set_content("# First\r\n\r\n# Second\r\n".into(), false, window, cx);
+            this.tabs[0].activate_block(1, window, cx);
+            this.tabs[0].delete_active_block(window, cx);
+            assert_eq!(this.tabs[0].content, "# First\r\n");
+
+            this.tabs[0].set_content("# Only\n\n# Two  ".into(), false, window, cx);
+            this.tabs[0].activate_block(0, window, cx);
+            this.tabs[0].delete_active_block(window, cx);
+            assert_eq!(this.tabs[0].content, "# Two  ");
+
+            // External set_content unsplices active_block safely.
+            this.tabs[0].activate_block(0, window, cx);
+            assert!(this.tabs[0].active_block.is_some());
+            this.tabs[0].set_content("# Replaced\n".into(), true, window, cx);
+            assert!(this.tabs[0].active_block.is_none());
+            assert!(this.tabs[0].block_editor.is_none());
+        });
+    });
+}
+
+#[gpui::test]
+fn ws_7_on_path_changed_resets_mode_and_clears_md_state(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.tabs[0].set_content("# Heading\n\nBody".into(), false, window, cx);
+            this.tabs[0].view_mode = ViewMode::Live;
+            this.tabs[0].ensure_derived_synced(cx);
+            assert!(!this.tabs[0].outline.is_empty());
+            assert!(!this.tabs[0].blocks.is_empty());
+
+            this.tabs[0].set_path(Some(PathBuf::from("renamed.txt")));
+            this.tabs[0].on_path_changed(window, cx);
+            assert_eq!(this.tabs[0].view_mode, ViewMode::Source);
+            assert!(this.tabs[0].outline.is_empty());
+            assert!(this.tabs[0].blocks.is_empty());
+        });
+    });
+}
+
+#[gpui::test]
+fn ws_15_ws_18_ws_20_readonly_f3_close_pull_and_settings_composing(cx: &mut TestAppContext) {
+    let (ws, vcx) = open_workspace(cx);
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            // Read-only loading tab ignores F3 without opening find bar.
+            let prog = nib_app_core::LoadProgress::new(100);
+            this.tabs.push(crate::doc_tab::DocTab::new_loading(
+                6666,
+                PathBuf::from("ro.log"),
+                100,
+                prog,
+                window,
+                cx,
+            ));
+            this.active_tab = Some(0);
+            this.focus_handle.focus(window, cx);
+        });
+    });
+    vcx.simulate_keystrokes("f3");
+    ws.read_with(vcx, |this, _| {
+        assert!(
+            !this.find_open,
+            "F3 on read-only tab must not open find bar"
+        );
+    });
+
+    // request_close_tab pulls unpulled EditorState edits before deciding clean vs dirty.
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.force_close_tab(0, window, cx);
+            this.new_document(window, cx);
+            this.tabs[0].view_mode = ViewMode::Source;
+            this.tabs[0].set_content("clean".into(), false, window, cx);
+            this.tabs[0].editor_state.update(cx, |ed, cx| {
+                ed.set_selected_range(0..0, cx);
+                ed.insert("dirty ", window, cx);
+            });
+            let id = this.tabs[0].id;
+            this.request_close_tab(0, window, cx);
+            assert_eq!(this.pending_close_tab_id, Some(id));
+            assert!(this.tabs[0].dirty);
+
+            // force_close_tab clears pending_close_tab_id when closing that tab.
+            this.force_close_tab(0, window, cx);
+            assert_eq!(this.pending_close_tab_id, None);
+        });
+    });
+
+    // WS-5 / WS-6: F5 in Read mode is a no-op and closing Go-To in Read mode keeps focus off hidden editor.
+    vcx.update(|window, cx| {
+        ws.update(cx, |this, cx| {
+            this.new_document(window, cx);
+            this.tabs[0].set_content("# ReadOnly".into(), false, window, cx);
+            this.set_active_view_mode(ViewMode::Read, window, cx);
+            this.insert_timestamp_now(window, cx);
+            assert_eq!(this.tabs[0].content, "# ReadOnly");
+            assert!(!this.tabs[0].dirty);
+
+            this.open_go_to_bar(window, cx);
+            this.close_go_to_bar(window, cx);
+            assert!(this.focus_handle.is_focused(window));
+        });
+    });
 }

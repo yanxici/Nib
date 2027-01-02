@@ -258,6 +258,28 @@ pub fn format_header_hex(sample: &[u8]) -> String {
         .join(" ")
 }
 
+/// If `bytes[idx..]` starts a valid ANSI CSI escape sequence (`ESC [` params intermediate final),
+/// returns the index immediately after the sequence so control-byte sniffers ignore terminal styling.
+pub(crate) fn skip_ansi_escape(bytes: &[u8], idx: usize) -> Option<usize> {
+    if bytes.get(idx) != Some(&0x1B) || bytes.get(idx + 1) != Some(&b'[') {
+        return None;
+    }
+    let mut i = idx + 2;
+    while i < bytes.len() && (0x30..=0x3F).contains(&bytes[i]) {
+        i += 1;
+    }
+    while i < bytes.len() && (0x20..=0x2F).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+        Some(i + 1)
+    } else if i == bytes.len() && i - idx <= 64 {
+        Some(i)
+    } else {
+        None
+    }
+}
+
 /// Inspects a sample byte prefix and extension to decide whether the file is unsupported/binary.
 pub fn sniff_bytes(path: &Path, sample: &[u8], byte_len: u64) -> Option<UnsupportedFileInfo> {
     use UnsupportedKind as Kind;
@@ -296,7 +318,13 @@ pub fn sniff_bytes(path: &Path, sample: &[u8], byte_len: u64) -> Option<Unsuppor
                 }
                 let mut controls = 0usize;
                 let mut has_nul = false;
-                for &b in sample {
+                let mut i = 0usize;
+                while i < sample.len() {
+                    if let Some(next) = skip_ansi_escape(sample, i) {
+                        i = next;
+                        continue;
+                    }
+                    let b = sample[i];
                     if b == 0 {
                         has_nul = true;
                         break;
@@ -304,6 +332,7 @@ pub fn sniff_bytes(path: &Path, sample: &[u8], byte_len: u64) -> Option<Unsuppor
                     if matches!(b, 1..=8 | 14..=31 | 127) {
                         controls += 1;
                     }
+                    i += 1;
                 }
                 if !has_nul && (sample.len() < 32 || controls * 100 <= sample.len() * 8) {
                     return None;
@@ -344,7 +373,11 @@ fn is_pe_header(sample: &[u8]) -> bool {
         return false;
     }
     let pe_offset = u32::from_le_bytes([sample[60], sample[61], sample[62], sample[63]]) as usize;
-    if pe_offset >= 64 && sample.get(pe_offset..pe_offset + 4) == Some(b"PE\0\0") {
+    if pe_offset >= 64
+        && pe_offset
+            .checked_add(4)
+            .is_some_and(|end| sample.get(pe_offset..end) == Some(b"PE\0\0"))
+    {
         return true;
     }
     sample[..64].contains(&0)
@@ -359,9 +392,12 @@ fn detect_container_hint(sample: &[u8]) -> ContainerHint {
         ContainerHint::ZipArchive
     } else if sample.starts_with(b"%PDF-") {
         ContainerHint::PdfHeader
+    } else if sample.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+        ContainerHint::BinaryBytes
     } else if sample.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         || sample.starts_with(&[0xFF, 0xD8, 0xFF])
-        || sample.starts_with(b"GIF8")
+        || sample.starts_with(b"GIF87a")
+        || sample.starts_with(b"GIF89a")
         || is_bmp_header(sample)
         || (sample.starts_with(b"RIFF") && sample.get(8..12) == Some(b"WEBP"))
     {
@@ -395,51 +431,28 @@ pub struct HexRow {
 
 /// Zero-hang read-only virtualized Hex + ASCII inspector for unsupported/binary files.
 pub struct HexInspector {
-    #[cfg(target_os = "windows")]
-    mapping: crate::document::WindowsMmap,
-    #[cfg(not(target_os = "windows"))]
-    bytes: Vec<u8>,
+    backing: crate::document::FileBacking,
 }
 
 impl HexInspector {
     pub fn open(path: &Path) -> Result<Self> {
-        #[cfg(target_os = "windows")]
-        let mapping = crate::document::WindowsMmap::open(path)?;
-        #[cfg(not(target_os = "windows"))]
-        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        Ok(Self {
-            #[cfg(target_os = "windows")]
-            mapping,
-            #[cfg(not(target_os = "windows"))]
-            bytes,
-        })
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        #[cfg(target_os = "windows")]
-        {
-            self.mapping.as_bytes()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.bytes.as_slice()
-        }
+        let backing = crate::document::FileBacking::open(path)?;
+        Ok(Self { backing })
     }
 
     pub fn byte_len(&self) -> usize {
-        self.as_bytes().len()
+        self.backing.len()
     }
 
     pub fn row_count(&self) -> usize {
-        self.byte_len().div_ceil(16).max(1)
+        self.byte_len().div_ceil(16)
     }
 
     pub fn format_row(&self, row: usize) -> HexRow {
-        let data = self.as_bytes();
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let start = row.saturating_mul(16);
-        let slice = data
-            .get(start..start.saturating_add(16).min(data.len()))
-            .unwrap_or_default();
+        let mut buf = [0u8; 16];
+        let slice = self.backing.read_into(start, &mut buf);
         let offset = format!("{start:08X}");
         let mut hex = String::with_capacity(49);
         let mut ascii = String::with_capacity(16);
@@ -451,7 +464,8 @@ impl HexInspector {
                 hex.push(' ');
             }
             if let Some(&b) = slice.get(i) {
-                hex.push_str(&format!("{b:02X}"));
+                hex.push(HEX[(b >> 4) as usize] as char);
+                hex.push(HEX[(b & 0x0F) as usize] as char);
                 ascii.push(if (0x20..=0x7E).contains(&b) {
                     b as char
                 } else {
@@ -502,11 +516,28 @@ mod tests {
         for text in [
             b"BM25 ranking algorithm notes\nline two\n".as_slice(),
             b"MZ personal journal entry without extension\n",
+            b"GIF8 notes about vintage graphics formats\n",
         ] {
             assert!(
                 sniff_bytes(Path::new("NOTES"), text, text.len() as u64).is_none(),
                 "plain text should not be flagged as binary"
             );
         }
+
+        // UTF-32 LE BOM must be rejected as binary before UTF-16 LE BOM matching.
+        let utf32_le = b"\xff\xfe\x00\x00A\x00\x00\x00";
+        let info = sniff_bytes(Path::new("u32.txt"), utf32_le, utf32_le.len() as u64).unwrap();
+        assert_eq!(info.kind, Binary);
+        assert_eq!(info.container, ContainerHint::BinaryBytes);
+
+        // PE header offset near usize::MAX must not overflow.
+        let mut bad_pe = [b'x'; 64];
+        bad_pe[0..2].copy_from_slice(b"MZ");
+        bad_pe[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(sniff_bytes(Path::new("notes.txt"), &bad_pe, bad_pe.len() as u64).is_none());
+
+        // ANSI-colored logs must not be flagged as binary.
+        let ansi_log = b"\x1b[1;31mERROR\x1b[0m\n".repeat(16);
+        assert!(sniff_bytes(Path::new("app.log"), &ansi_log, ansi_log.len() as u64).is_none());
     }
 }

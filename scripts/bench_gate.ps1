@@ -15,7 +15,12 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+$cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+    $env:CARGO_HOME
+} else {
+    Join-Path $env:USERPROFILE ".cargo"
+}
+$cargo = Join-Path $cargoHome "bin\cargo.exe"
 if (-not (Test-Path -LiteralPath $cargo)) {
     $cmd = Get-Command cargo -ErrorAction Stop
     $cargo = $cmd.Source
@@ -51,6 +56,7 @@ function Get-CriterionMeasurements {
         [System.Collections.Generic.HashSet[string]]$ActiveNames
     )
     $criterionRoot = [System.IO.Path]::GetFullPath((Join-Path $root "target\criterion"))
+    $criterionPrefix = $criterionRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     if (-not (Test-Path -LiteralPath $criterionRoot)) {
         throw "missing criterion output directory: $criterionRoot"
     }
@@ -60,7 +66,7 @@ function Get-CriterionMeasurements {
             continue
         }
         $benchDir = $file.Directory.Parent.FullName
-        if (-not $benchDir.StartsWith($criterionRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        if (-not $benchDir.StartsWith($criterionPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
             continue
         }
         $relName = $benchDir.Substring($criterionRoot.Length).TrimStart('\', '/').Replace('\', '/')
@@ -123,16 +129,25 @@ for ($run = 1; $run -le $Runs; $run++) {
         $startInfo.CreateNoWindow = $false
         $process = [System.Diagnostics.Process]::Start($startInfo)
         try {
-            $process.PriorityClass = "High"
-            if ($Affinity -gt 0) {
-                $process.ProcessorAffinity = [IntPtr]$Affinity
+            if ($null -eq $process) {
+                throw "failed to start cargo process: $($target -join ' ')"
             }
-        } catch {
-            Write-Warning "could not set benchmark priority/affinity: $($_.Exception.Message)"
-        }
-        $process.WaitForExit()
-        if ($process.ExitCode -ne 0) {
-            throw "criterion bench failed ($($process.ExitCode)): $($target -join ' ')"
+            try {
+                $process.PriorityClass = "High"
+                if ($Affinity -gt 0) {
+                    $process.ProcessorAffinity = [IntPtr]$Affinity
+                }
+            } catch {
+                Write-Warning "could not set benchmark priority/affinity: $($_.Exception.Message)"
+            }
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) {
+                throw "criterion bench failed ($($process.ExitCode)): $($target -join ' ')"
+            }
+        } finally {
+            if ($null -ne $process) {
+                $process.Dispose()
+            }
         }
     }
     $runSamples += [pscustomobject]@{

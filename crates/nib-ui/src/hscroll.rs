@@ -190,12 +190,20 @@ pub fn visible_line_range(
     let line_h = (pure_lines_h / total as f64).max(1.0);
     let top = scroll_top.max(0.0);
     let first = ((top / line_h).floor() as usize).saturating_sub(pad_lines);
-    let last = (((top + vp_h) / line_h).ceil() as usize + pad_lines).min(total - 1);
+    let last = (((top + vp_h) / line_h).ceil() as usize)
+        .saturating_add(pad_lines)
+        .min(total - 1);
     first.min(last)..=last
 }
 
 pub fn clamp_scroll_x(x: Pixels, visible_width: Pixels, viewport_width: Pixels) -> Pixels {
+    if !f32::from(x).is_finite() {
+        return px(0.);
+    }
     let max_scroll = (visible_width - viewport_width).max(px(0.));
+    if !f32::from(max_scroll).is_finite() {
+        return px(0.);
+    }
     x.clamp(-max_scroll, px(0.))
 }
 
@@ -230,10 +238,13 @@ impl ScrollbarHandle for LogHandle {
 pub fn uniform_list_scrollbar(list: &UniformListScrollHandle, content: Size<Pixels>) -> AnyElement {
     let base = list.0.borrow().base_handle.clone();
     let vp_w = f32::from(base.bounds().size.width);
-    let max_scroll = (f32::from(content.width) - vp_w).max(0.0);
     let cur = base.offset();
-    if f32::from(cur.x) < -max_scroll - 0.5 {
-        base.set_offset(point(px(-max_scroll), cur.y));
+    if vp_w.is_finite() && vp_w > 0.0 {
+        let clamped_x = clamp_scroll_x(cur.x, content.width, px(vp_w));
+        let cur_x = f32::from(cur.x);
+        if !cur_x.is_finite() || (cur_x - f32::from(clamped_x)).abs() > 0.5 {
+            base.set_offset(point(clamped_x, cur.y));
+        }
     }
     Scrollbar::new(&LogHandle { base, content })
         .axis(ScrollbarAxis::Both)
@@ -599,5 +610,30 @@ mod tests {
             width,
             line_display_px(&sanitize_display_line(raw), 7., 12.5)
         );
+    }
+
+    #[test]
+    fn clamp_scroll_x_guards_nan_infinity_and_both_bounds() {
+        assert_eq!(clamp_scroll_x(px(f32::NAN), px(1000.), px(400.)), px(0.));
+        assert_eq!(
+            clamp_scroll_x(px(f32::INFINITY), px(1000.), px(400.)),
+            px(0.)
+        );
+        assert_eq!(
+            clamp_scroll_x(px(f32::NEG_INFINITY), px(1000.), px(400.)),
+            px(0.)
+        );
+        assert_eq!(clamp_scroll_x(px(42.), px(1000.), px(400.)), px(0.));
+        assert_eq!(clamp_scroll_x(px(-800.), px(1000.), px(400.)), px(-600.));
+        assert_eq!(clamp_scroll_x(px(-250.), px(1000.), px(400.)), px(-250.));
+        assert_eq!(clamp_scroll_x(px(-50.), px(f32::NAN), px(400.)), px(0.));
+        assert_eq!(clamp_scroll_x(px(-50.), px(1000.), px(f32::NAN)), px(0.));
+    }
+
+    #[test]
+    fn visible_line_range_saturates_huge_padding() {
+        let range = visible_line_range(100.0, 200.0, 10_000.0, 0.0, false, 500, usize::MAX);
+        assert_eq!(*range.start(), 0);
+        assert_eq!(*range.end(), 499);
     }
 }

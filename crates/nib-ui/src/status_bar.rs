@@ -1,14 +1,51 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use nib_app_core::ViewMode;
 use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph},
     motion,
+    shortcuts::{ActionId, effective},
     theme::{
         ICON_2XS, LINE_2XS, Palette, RADIUS_SM, STATUS_BAR_H, TEXT_2XS, TEXT_3XS, WEIGHT_UI_LABEL,
         alpha,
     },
     ui_kit::*,
 };
+
+#[derive(Clone, Copy, Default)]
+struct StatusBadgeBounds {
+    encoding: Option<Bounds<Pixels>>,
+    line_ending: Option<Bounds<Pixels>>,
+}
+
+thread_local! {
+    static STATUS_BADGE_BOUNDS: RefCell<HashMap<EntityId, StatusBadgeBounds>> =
+        RefCell::new(HashMap::new());
+}
+
+fn record_badge_bounds(entity_id: EntityId, is_encoding: bool, bounds: Bounds<Pixels>) {
+    STATUS_BADGE_BOUNDS.with_borrow_mut(|map| {
+        if map.len() >= 8 && !map.contains_key(&entity_id) {
+            map.clear();
+        }
+        let entry = map.entry(entity_id).or_default();
+        if is_encoding {
+            entry.encoding = Some(bounds);
+        } else {
+            entry.line_ending = Some(bounds);
+        }
+    });
+}
+
+fn clear_badge_bounds(entity_id: EntityId) {
+    STATUS_BADGE_BOUNDS.with_borrow_mut(|map| {
+        if let Some(entry) = map.get_mut(&entity_id) {
+            *entry = StatusBadgeBounds::default();
+        }
+    });
+}
 
 use crate::{
     doc_tab::TabSpecialState,
@@ -42,6 +79,9 @@ pub fn render_status_picker(
     let current_encoding = view.active_tab().map(|t| t.encoding);
     let current_ending = view.active_tab().map(|t| t.line_ending);
 
+    let entity_id = cx.entity_id();
+    let is_encoding = matches!(picker, StatusPicker::Encoding(_));
+
     let mut card = div()
         .id("nib-status-picker-menu")
         .flex()
@@ -50,12 +90,25 @@ pub fn render_status_picker(
         .p(px(5.))
         .gap(px(2.))
         .rounded(px(RADIUS_SM + 2.))
-        .bg(p.surface)
+        .bg(p.raised)
         .border_1()
         .border_color(p.hairline())
         .shadow(p.shadow_pop())
         .occlude()
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            let on_active_badge = STATUS_BADGE_BOUNDS.with_borrow(|map| {
+                map.get(&entity_id).is_some_and(|b| {
+                    let target = if is_encoding {
+                        b.encoding
+                    } else {
+                        b.line_ending
+                    };
+                    target.is_some_and(|bounds| bounds.contains(&ev.position))
+                })
+            });
+            if on_active_badge {
+                return;
+            }
             this.status_picker = None;
             cx.notify();
         }))
@@ -144,11 +197,8 @@ pub fn render_status_picker(
         }
     }
 
-    let animated_card: AnyElement = if cx.reduce_motion() {
-        card.into_any_element()
-    } else {
-        motion::rise_in("nib-status-picker-enter", div().child(card), 0).into_any_element()
-    };
+    let animated_card =
+        motion::rise_in_checked("nib-status-picker-enter", div().child(card), 0, cx);
 
     // Position menu above the clicked badge and keep it inside the window.
     let above = Point {
@@ -176,6 +226,8 @@ pub fn render_status_bar(
 ) -> Div {
     let mono_font = Palette::mono_font(cx);
     let reduce_motion = cx.reduce_motion();
+    let entity_id = cx.entity_id();
+    clear_badge_bounds(entity_id);
     let tab = view.active_tab();
     let update_pill = update_badge_text(lang, &view.update_state).map(|label| {
         let downloading = matches!(view.update_state, UpdateState::Downloading { .. });
@@ -347,7 +399,19 @@ pub fn render_status_bar(
             .line_height(px(LINE_2XS))
             .text_color(p.muted)
             .whitespace_nowrap()
-            .child(t(lang, Key::StatusNoDoc))
+            .child(fill(
+                t(lang, Key::StatusNoDoc),
+                &[
+                    (
+                        "new",
+                        &effective(&view.settings.shortcuts, ActionId::NewDoc),
+                    ),
+                    (
+                        "open",
+                        &effective(&view.settings.shortcuts, ActionId::OpenFile),
+                    ),
+                ],
+            ))
     };
 
     let right = if let Some(tab) = tab {
@@ -373,7 +437,8 @@ pub fn render_status_bar(
         let show_cursor = is_plain
             && !tab.is_read_only_surface()
             && !tab.is_streaming()
-            && tab.view_mode != ViewMode::Read;
+            && tab.view_mode != ViewMode::Read
+            && !(tab.is_markdown() && tab.view_mode == ViewMode::Live);
         let cursor_pill = show_cursor.then(|| {
             let (line, col) = {
                 let ed = tab.editor_state.read(cx);
@@ -393,7 +458,14 @@ pub fn render_status_bar(
                 t(lang, Key::StatusCursor),
                 &[("line", &line.to_string()), ("col", &col.to_string())],
             );
-            let go_to_tip: SharedString = t(lang, Key::StatusGoToTip).into();
+            let go_to_tip: SharedString = fill(
+                t(lang, Key::StatusGoToTip),
+                &[(
+                    "chord",
+                    &effective(&view.settings.shortcuts, ActionId::GoToLine),
+                )],
+            )
+            .into();
             div()
                 .id(("status-cursor-pos", tab.id))
                 .flex_none()
@@ -486,6 +558,7 @@ pub fn render_status_bar(
         let eol_tab_id = tab.id;
         let encoding_badge = div()
             .id(("status-encoding-badge", enc_tab_id))
+            .relative()
             .flex_none()
             .px(px(6.))
             .py(px(1.))
@@ -511,9 +584,20 @@ pub fn render_status_bar(
                             .border_color(alpha(p.border, 1.0))
                             .text_color(p.text)
                     })
-                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                    .child(
+                        canvas(
+                            move |bounds, _, _| record_badge_bounds(entity_id, true, bounds),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                         this.context_menu = None;
                         this.find_open = false;
+                        this.find_debounce_task = None;
+                        this.go_to_open = false;
+                        this.go_to_error = None;
                         let pos = ev.position();
                         let next = Some(StatusPicker::Encoding(pos));
                         this.status_picker =
@@ -522,13 +606,13 @@ pub fn render_status_bar(
                             } else {
                                 next
                             };
-                        let _ = window;
                         cx.notify();
                     }))
             })
             .child(tab.encoding.label());
         let line_ending_badge = div()
             .id(("status-eol-badge", eol_tab_id))
+            .relative()
             .flex_none()
             .px(px(6.))
             .py(px(1.))
@@ -554,9 +638,20 @@ pub fn render_status_bar(
                             .border_color(alpha(p.border, 1.0))
                             .text_color(p.text)
                     })
+                    .child(
+                        canvas(
+                            move |bounds, _, _| record_badge_bounds(entity_id, false, bounds),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
                     .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
                         this.context_menu = None;
                         this.find_open = false;
+                        this.find_debounce_task = None;
+                        this.go_to_open = false;
+                        this.go_to_error = None;
                         let pos = ev.position();
                         let next = Some(StatusPicker::LineEnding(pos));
                         this.status_picker =
@@ -628,7 +723,9 @@ pub fn render_status_bar(
 
         div()
             .flex()
-            .flex_none()
+            .flex_initial()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap(px(8.))
             .font_family(mono_font)
@@ -662,7 +759,9 @@ pub fn render_status_bar(
     } else {
         div()
             .flex()
-            .flex_none()
+            .flex_initial()
+            .min_w_0()
+            .overflow_hidden()
             .items_center()
             .gap(px(8.))
             .font_family(mono_font)

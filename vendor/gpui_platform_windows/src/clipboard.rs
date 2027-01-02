@@ -4,7 +4,7 @@ use anyhow::Result;
 use gpui_util::collections::FxHashMap;
 use itertools::Itertools;
 use windows::Win32::{
-    Foundation::{HANDLE, HGLOBAL},
+    Foundation::{ERROR_ACCESS_DENIED, HANDLE, HGLOBAL},
     System::{
         DataExchange::{
             CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
@@ -352,6 +352,10 @@ impl ClipboardGuard {
             match unsafe { OpenClipboard(None) } {
                 Ok(()) => return Some(Self),
                 Err(e) => {
+                    if e.code() != ERROR_ACCESS_DENIED.to_hresult() {
+                        log::error!("Failed to open clipboard: {e}");
+                        return None;
+                    }
                     last_err = Some(e);
                     if attempt + 1 < MAX_ATTEMPTS {
                         let backoff_ms = 1 + (attempt as u64) % 2;

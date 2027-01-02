@@ -60,7 +60,10 @@ fn list_directory_cancellable(dir: &Path, cancel: &AtomicBool) -> Vec<FileEntry>
         }
         let path = entry.path();
         let raw_name = entry.file_name();
-        if raw_name == ".git" {
+        if raw_name
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        {
             continue;
         }
         let Ok(ft) = entry.file_type() else {
@@ -96,7 +99,7 @@ fn list_directory_cancellable(dir: &Path, cancel: &AtomicBool) -> Vec<FileEntry>
             size: if is_dir { 0 } else { meta.len() },
         });
     }
-    out.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+    out.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase(), entry.name.clone()));
     out
 }
 
@@ -184,6 +187,7 @@ pub fn search_folder_cancellable(
         visited.insert(canon.clone());
     }
     let mut hits = Vec::new();
+    let mut raw_scratch = Vec::new();
     search_recursive(
         root,
         canon_root.as_deref(),
@@ -192,6 +196,7 @@ pub fn search_folder_cancellable(
         0,
         &mut visited,
         &mut hits,
+        &mut raw_scratch,
         cancel,
     );
     hits
@@ -206,6 +211,7 @@ fn search_recursive(
     depth: usize,
     visited: &mut HashSet<PathBuf>,
     hits: &mut Vec<SearchHit>,
+    raw_scratch: &mut Vec<u8>,
     cancel: &AtomicBool,
 ) {
     if depth > 6 || hits.len() >= max_hits || cancel.load(Ordering::Relaxed) {
@@ -251,6 +257,7 @@ fn search_recursive(
                     depth + 1,
                     visited,
                     hits,
+                    raw_scratch,
                     cancel,
                 );
                 continue;
@@ -263,13 +270,16 @@ fn search_recursive(
                 &raw_name,
                 meta.len(),
                 &mut prefix,
+                raw_scratch,
                 matcher,
                 max_hits,
                 hits,
                 cancel,
             );
         } else if ft.is_dir() {
-            let child_canon = canon_dir.map(|cd| cd.join(&raw_name));
+            let child_canon = canon_dir
+                .map(|cd| cd.join(&raw_name))
+                .or_else(|| fs::canonicalize(&path).ok());
             if let Some(ref canon) = child_canon
                 && !visited.insert(canon.clone())
             {
@@ -283,6 +293,7 @@ fn search_recursive(
                 depth + 1,
                 visited,
                 hits,
+                raw_scratch,
                 cancel,
             );
         } else if ft.is_file() && !is_likely_unsupported_path(&path) {
@@ -298,6 +309,7 @@ fn search_recursive(
                 &raw_name,
                 len,
                 &mut prefix,
+                raw_scratch,
                 matcher,
                 max_hits,
                 hits,
@@ -307,12 +319,45 @@ fn search_recursive(
     }
 }
 
+fn has_lone_cr(bytes: &[u8]) -> bool {
+    let mut pos = 0;
+    while let Some(rel) = memchr::memchr(b'\r', &bytes[pos..]) {
+        let idx = pos + rel;
+        if bytes.get(idx + 1) != Some(&b'\n') {
+            return true;
+        }
+        pos = idx + 2;
+    }
+    false
+}
+
+fn normalize_line_endings_to_lf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&text[last..i]);
+            out.push('\n');
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+            last = i + 1;
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_file(
     path: &Path,
     raw_name: &std::ffi::OsStr,
     file_len: u64,
     prefix: &mut [u8; SNIFF_BYTES_LEN],
+    raw: &mut Vec<u8>,
     matcher: &SearchMatcher<'_>,
     max_hits: usize,
     hits: &mut Vec<SearchHit>,
@@ -333,22 +378,45 @@ fn search_file(
     if sniff_bytes(path, &prefix[..pre_len], sniff_len).is_some() {
         return;
     }
-    let mut raw = Vec::with_capacity((file_len as usize).max(pre_len));
+    raw.clear();
+    let want_cap = (file_len as usize)
+        .max(pre_len)
+        .min(MAX_SEARCH_FILE_BYTES as usize);
+    if raw.capacity() < want_cap {
+        raw.reserve(want_cap - raw.capacity());
+    }
     raw.extend_from_slice(&prefix[..pre_len]);
     if pre_len == prefix.len() {
         let remaining_cap = MAX_SEARCH_FILE_BYTES.saturating_sub(pre_len as u64);
-        if file.take(remaining_cap).read_to_end(&mut raw).is_err() {
+        if file.take(remaining_cap).read_to_end(raw).is_err() {
+            return;
+        }
+        let is_utf16 = raw.starts_with(b"\xff\xfe")
+            || raw.starts_with(b"\xfe\xff")
+            || crate::document::detect_bomless_utf16(
+                &raw[..raw.len().min(SNIFF_BYTES_LEN)],
+                raw.len() > SNIFF_BYTES_LEN,
+            )
+            .is_some();
+        if !is_utf16 && memchr::memchr(0, &raw[pre_len..]).is_some() {
             return;
         }
     }
     let decoded_owned;
-    let text = if memchr::memchr(0, &raw).is_none()
-        && let Ok(s) = std::str::from_utf8(&raw)
+    let raw_text = if memchr::memchr(0, raw).is_none()
+        && let Ok(s) = std::str::from_utf8(raw)
     {
         s.strip_prefix('\u{feff}').unwrap_or(s)
     } else {
-        decoded_owned = decode_bytes(&raw).0;
+        decoded_owned = decode_bytes(raw).0;
         decoded_owned.as_str()
+    };
+    let normalized_owned;
+    let text = if has_lone_cr(raw_text.as_bytes()) {
+        normalized_owned = normalize_line_endings_to_lf(raw_text);
+        normalized_owned.as_str()
+    } else {
+        raw_text
     };
 
     let mut file_name_cache: Option<String> = None;
@@ -564,5 +632,36 @@ mod tests {
         let hits = search_folder(dir.path(), "unique_junction_token", 50);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].file_name, "target.md");
+    }
+
+    #[test]
+    fn search_skips_late_nul_binary_and_counts_lone_cr_lines() {
+        let dir = TempDir::new("late_nul_and_cr");
+        let mut late_bin = vec![b'a'; SNIFF_BYTES_LEN + 100];
+        late_bin.extend_from_slice(b"late_needle\0binary");
+        fs::write(dir.path().join("late.dat"), late_bin).unwrap();
+        fs::write(dir.path().join("mac.txt"), "one\rtwo\rthree late_needle\r").unwrap();
+        fs::write(dir.path().join("uni.txt"), "one\rtwo\rÉ late_needle\r").unwrap();
+
+        let hits_ascii = search_folder(dir.path(), "late_needle", 10);
+        assert_eq!(hits_ascii.len(), 2);
+        assert!(hits_ascii.iter().all(|h| h.line == 3));
+
+        let hits_uni = search_folder(dir.path(), "é late_needle", 10);
+        assert_eq!(hits_uni.len(), 1);
+        assert_eq!(hits_uni[0].line, 3);
+    }
+
+    #[test]
+    fn list_directory_skips_git_case_insensitively_and_sorts_deterministically() {
+        let dir = TempDir::new("git_and_sort");
+        fs::write(dir.path().join(".GIT"), "gitdir: ../foo").unwrap();
+        fs::write(dir.path().join("a.txt"), "a").unwrap();
+        fs::write(dir.path().join("b.txt"), "b").unwrap();
+        let entries = list_directory(dir.path());
+        assert!(entries.iter().all(|e| !e.name.eq_ignore_ascii_case(".git")));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a.txt");
+        assert_eq!(entries[1].name, "b.txt");
     }
 }

@@ -91,7 +91,8 @@ fn biff(mut data: &[u8], p: Progress<'_>) -> Option<String> {
                         return None;
                     }
                     let s = cursor.string(2)?;
-                    sst_bytes = sst_bytes.checked_add(s.len())?;
+                    sst_bytes = sst_bytes
+                        .checked_add(s.len().checked_add(std::mem::size_of::<String>())?)?;
                     if sst_bytes > LIMIT {
                         return None;
                     }
@@ -150,13 +151,17 @@ impl Sectors<'_> {
             return Some(Vec::new());
         }
         let max_sectors = (self.bytes.len() / self.size).max(1);
-        let target_sectors = len
-            .map(|n| n.div_ceil(self.size))
-            .unwrap_or(max_sectors)
-            .min(LIMIT / self.size)
-            .min(max_sectors);
-        let mut seen = HashSet::with_capacity(target_sectors.min(65536));
-        let mut out = Vec::with_capacity(target_sectors.saturating_mul(self.size).min(LIMIT));
+        let init_sectors = len
+            .map(|n| {
+                n.div_ceil(self.size)
+                    .min(max_sectors)
+                    .min(LIMIT / self.size)
+            })
+            .unwrap_or(16)
+            .min(4096);
+        let mut seen = HashSet::with_capacity(init_sectors);
+        let init_bytes = len.unwrap_or(0).min(self.bytes.len()).min(64 * 1024);
+        let mut out = Vec::with_capacity(init_bytes);
         let mut steps = 0usize;
         while id != END {
             steps += 1;
@@ -221,24 +226,66 @@ pub(super) fn extract(data: &[u8], kind: UnsupportedKind, p: Progress<'_>) -> Op
     }
     disk.fat = &fat;
     let directory = disk.chain(dword(data, 48)?, None)?;
-    let mut streams = HashMap::new();
-    let mut root = None;
-    for entry in directory.as_chunks::<128>().0 {
+    let entries = directory.as_chunks::<128>().0;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut root_entry = None;
+    for (idx, entry) in entries.iter().enumerate() {
         if cancelled(p) {
             return None;
         }
-        if !matches!(entry[66], 2 | 5) {
+        if !matches!(entry[66], 1 | 2 | 5) {
             continue;
         }
-        let name = wide(entry.get(..word(entry, 64)?.checked_sub(2)?)?)?.to_ascii_lowercase();
+        let name_len = word(entry, 64)?;
+        if !(2..=64).contains(&name_len) || !name_len.is_multiple_of(2) {
+            return None;
+        }
+        let name = wide(entry.get(..name_len - 2)?)?.to_ascii_lowercase();
         if name == "encryptedpackage" || name == "encryptioninfo" {
             return None;
         }
-        let location = (dword(entry, 116)?, dword(entry, 120)?);
         if entry[66] == 5 {
-            root = Some(location)
-        } else if streams.insert(name, location).is_some() {
+            if idx != 0 || root_entry.is_some() {
+                return None;
+            }
+            root_entry = Some(entry);
+        }
+    }
+    let root_entry = root_entry?;
+    let root = Some((dword(root_entry, 116)?, dword(root_entry, 120)?));
+    // Traverse only Root Entry's direct child RB-tree so embedded storage streams cannot collide.
+    const NO_STREAM: usize = 0xffff_ffff;
+    let mut streams = HashMap::new();
+    let mut stack = vec![dword(root_entry, 76)?];
+    let mut visited = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if cancelled(p) {
             return None;
+        }
+        if id == NO_STREAM {
+            continue;
+        }
+        if !visited.insert(id) {
+            return None;
+        }
+        let entry = entries.get(id)?;
+        let left = dword(entry, 68)?;
+        let right = dword(entry, 72)?;
+        if left != NO_STREAM {
+            stack.push(left);
+        }
+        if right != NO_STREAM {
+            stack.push(right);
+        }
+        if entry[66] == 2 {
+            let name_len = word(entry, 64)?;
+            let name = wide(entry.get(..name_len - 2)?)?.to_ascii_lowercase();
+            let location = (dword(entry, 116)?, dword(entry, 120)?);
+            if streams.insert(name, location).is_some() {
+                return None;
+            }
         }
     }
     let mini_count = dword(data, 64)?;
@@ -507,13 +554,14 @@ fn slides(mut data: &[u8], depth: usize, out: &mut String, p: Progress<'_>) -> O
                 }
             }
             0xfa8 => {
-                for &b in body {
-                    let ch = if matches!(b, b'\r' | 0x0b) {
+                let (decoded, _, _) = encoding_rs::WINDOWS_1252.decode(body);
+                for ch in decoded.chars() {
+                    let mapped = if matches!(ch, '\r' | '\x0b') {
                         '\n'
                     } else {
-                        char::from(b)
+                        ch
                     };
-                    append(out, ch.encode_utf8(&mut [0; 4]))?;
+                    append(out, mapped.encode_utf8(&mut [0; 4]))?;
                 }
             }
             _ => {

@@ -91,7 +91,8 @@ impl LongLineCache {
     ) -> Option<Rc<CellIndex>> {
         let frame = self.frame;
         if let Some(entry) = self.lines.get_mut(&buffer_line)
-            && (entry.revision == revision || line == entry.text.as_ref())
+            && (entry.revision == revision
+                || (entry.index.is_some() && line == entry.text.as_ref()))
         {
             entry.revision = revision;
             entry.frame = frame;
@@ -110,11 +111,19 @@ impl LongLineCache {
         })
         .map(Rc::new);
 
-        self.cached_bytes += text.len();
+        // Do not retain multi-MB line text for rejected lines; keeping an empty
+        // negative-cache entry still avoids re-scanning while `revision` is unchanged.
+        let (stored_text, stored_len) = if index.is_some() {
+            let len = text.len();
+            (text, len)
+        } else {
+            (SharedString::default(), 0)
+        };
+        self.cached_bytes += stored_len;
         if let Some(old) = self.lines.insert(
             buffer_line,
             Entry {
-                text,
+                text: stored_text,
                 index: index.clone(),
                 revision,
                 frame,
@@ -148,6 +157,8 @@ impl LongLineCache {
             .map(|glyph| (glyph.index, glyph.position.x));
         let on_grid = cells.glyphs_match(range, glyphs, shaped.width);
         if !on_grid && let Some(entry) = self.lines.get_mut(&buffer_line) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(entry.text.len());
+            entry.text = SharedString::default();
             entry.index = None;
         }
         on_grid

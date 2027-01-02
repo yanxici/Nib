@@ -112,6 +112,7 @@ pub fn render_title_bar(
     let active_is_md = view.active_tab().is_some_and(|t| t.is_markdown());
     let active_mode = view.active_tab().map(|t| t.view_mode);
     let active_dirty = view.active_tab().is_some_and(|t| t.dirty);
+    let active_can_save = view.active_tab().is_some_and(|t| !t.is_read_only_surface());
     let has_doc = view.active_tab().is_some();
     let shortcuts = &view.settings.shortcuts;
 
@@ -129,13 +130,13 @@ pub fn render_title_bar(
                 .rounded(px(RADIUS_MD))
                 .cursor_pointer()
                 .hover(move |s| s.bg(alpha(p.hover, 0.72)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.active_tab = None;
-                        cx.notify();
-                    }),
-                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(tab) = this.active_tab_mut() {
+                        tab.commit_active_block(window, cx);
+                    }
+                    this.active_tab = None;
+                    cx.notify();
+                }))
                 .child(brand_mark(p, 20., BrandVariant::Subtle))
                 .child(
                     div()
@@ -179,9 +180,12 @@ pub fn render_title_bar(
                 }),
             );
 
-        for (idx, tab) in view.tabs.iter().enumerate() {
+        let middle_down_tab = window.use_keyed_state("nib-tab-middle-down", cx, |_, _| None::<u64>);
+        for tab in view.tabs.iter() {
             let is_active = Some(tab.id) == active_tab_id;
             let tab_id = tab.id;
+            let middle_down_for_down = middle_down_tab.clone();
+            let middle_down_for_up = middle_down_tab.clone();
             let selection = motion::transition_f32(
                 ElementId::from(("nib-tab-selection", tab_id)),
                 if is_active { 1. } else { 0. },
@@ -281,7 +285,9 @@ pub fn render_title_bar(
                     d.hover(move |s| s.bg(alpha(p.hover, 0.72)).text_color(p.body))
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.select_tab(idx, window, cx);
+                    if let Some(i) = this.tabs.iter().position(|t| t.id == tab_id) {
+                        this.select_tab(i, window, cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
@@ -299,14 +305,23 @@ pub fn render_title_bar(
                         );
                     }),
                 )
-                .on_mouse_down(MouseButton::Middle, |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                })
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |_, _, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        middle_down_for_down.update(cx, |slot, _| *slot = Some(tab_id));
+                    }),
+                )
                 .on_mouse_up(
                     MouseButton::Middle,
                     cx.listener(move |this, _, window, cx| {
-                        this.request_close_tab(idx, window, cx);
+                        let started = middle_down_for_up.update(cx, |slot, _| slot.take());
+                        if started == Some(tab_id)
+                            && let Some(i) = this.tabs.iter().position(|t| t.id == tab_id)
+                        {
+                            this.request_close_tab(i, window, cx);
+                        }
                     }),
                 )
                 .when(show_tooltips, |d| {
@@ -372,7 +387,9 @@ pub fn render_title_bar(
                             cx.stop_propagation();
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.request_close_tab(idx, window, cx);
+                            if let Some(i) = this.tabs.iter().position(|t| t.id == tab_id) {
+                                this.request_close_tab(i, window, cx);
+                            }
                         }))
                         .child(glyph(Ico::X, 11.5, p.muted)),
                 );
@@ -516,8 +533,13 @@ pub fn render_title_bar(
                         "tb-save",
                         Ico::Save,
                         shortcut_tip(lang, Key::TipSave, shortcuts, ActionId::Save),
-                        if active_dirty { p.accent } else { p.muted },
+                        if active_dirty && active_can_save {
+                            p.accent
+                        } else {
+                            p.muted
+                        },
                     )
+                    .disabled(!active_can_save)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.save_active_document(false, window, cx);
                     })),

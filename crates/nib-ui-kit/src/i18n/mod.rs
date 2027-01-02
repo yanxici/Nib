@@ -20,7 +20,9 @@ pub enum Locale {
 
 impl Locale {
     pub fn parse(code: &str) -> Self {
-        if code == "en-US" {
+        let trimmed = code.trim();
+        let lang = trimmed.split(['-', '_']).next().unwrap_or("");
+        if lang.eq_ignore_ascii_case("en") {
             Self::EnUs
         } else {
             Self::ZhCn
@@ -97,6 +99,16 @@ pub fn t(locale: Locale, key: Key) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_parse_trims_and_accepts_english_variants() {
+        for code in ["en", "EN", " en-US ", "en_US", "en-GB", "en_gb"] {
+            assert_eq!(Locale::parse(code), Locale::EnUs, "failed for {code:?}");
+        }
+        for code in ["zh-CN", "zh", " english ", "", "fr-FR"] {
+            assert_eq!(Locale::parse(code), Locale::ZhCn, "failed for {code:?}");
+        }
+    }
 
     #[test]
     fn locale_defaults_to_zh_cn_and_fills_templates() {

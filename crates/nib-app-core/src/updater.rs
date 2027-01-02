@@ -5,7 +5,7 @@
 //! sent; network requests only contact trusted GitHub HTTPS hosts for
 //! `yanxici/Nib` when checking or downloading an update.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -25,6 +25,8 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 #[cfg(target_os = "windows")]
 use std::rc::Rc;
+#[cfg(target_os = "windows")]
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
@@ -129,15 +131,92 @@ pub fn auto_check_disabled_by_env() -> bool {
     std::env::var_os("NIB_NO_UPDATE_CHECK").is_some()
 }
 
-pub fn is_portable_install_dir(dir: &Path) -> bool {
-    dir.join("NibData").is_dir() || dir.join("portable.ini").is_file()
-}
+pub use crate::settings::is_portable_install_dir;
 
 pub fn is_portable_install() -> bool {
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(is_portable_install_dir))
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn verified_asset_hashes() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+fn create_unique_staging_dir() -> Result<PathBuf, UpdateError> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let temp = std::env::temp_dir();
+    if is_reparse_point(&temp) {
+        return Err(UpdateError::Io("temp directory is a reparse point".into()));
+    }
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let r1 = RandomState::new().build_hasher().finish();
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(nanos);
+        h2.write_u64(seq);
+        h2.write_u32(std::process::id());
+        let r2 = h2.finish();
+        let dir = temp.join(format!("NibUpdate-{r1:016x}{r2:016x}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                if is_reparse_point(&dir) {
+                    let _ = fs::remove_dir(&dir);
+                    return Err(UpdateError::Io(
+                        "update staging directory is a reparse point".into(),
+                    ));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(UpdateError::Io(e.to_string())),
+        }
+    }
+    Err(UpdateError::Io(
+        "failed to create unique update staging directory".into(),
+    ))
+}
+
+#[cfg(target_os = "windows")]
+fn asset_hash_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(target_os = "windows")]
+fn verify_recorded_sha256(asset_path: &Path) -> Result<PathBuf, UpdateError> {
+    let key = asset_hash_key(asset_path);
+    let expected = verified_asset_hashes()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+        .ok_or(UpdateError::ChecksumMismatch)?;
+    let actual = sha256_file(asset_path)?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(UpdateError::ChecksumMismatch);
+    }
+    Ok(key)
 }
 
 #[cfg(target_os = "windows")]
@@ -165,11 +244,10 @@ pub fn check_latest_release() -> Result<CheckOutcome, UpdateError> {
             }
         }
         Ok((404, _)) => return Ok(CheckOutcome::NoRelease),
-        Ok(_) => {}
-        Err(err) => return Err(err),
+        Ok(_) | Err(_) => {}
     }
 
-    // Fallback: GitHub REST API (used only if the web redirect format changed).
+    // Fallback: GitHub REST API (used if HEAD fails or the web redirect format changed).
     let url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
     let (status, body) = winhttp_get_bytes(&url, true)?;
     if status == 404 {
@@ -218,21 +296,28 @@ where
         return Err(UpdateError::InvalidPayload);
     }
 
-    let update_dir = std::env::temp_dir().join(format!("NibUpdate-{}", std::process::id()));
-    fs::create_dir_all(&update_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let update_dir = create_unique_staging_dir()?;
     let dest_path = update_dir.join(&asset.name);
     let partial_path = update_dir.join(format!("{}.part", asset.name));
-    let _ = fs::remove_file(&partial_path);
 
-    struct PartialCleanup(Option<PathBuf>);
+    struct PartialCleanup {
+        partial: Option<PathBuf>,
+        dir: Option<PathBuf>,
+    }
     impl Drop for PartialCleanup {
         fn drop(&mut self) {
-            if let Some(path) = self.0.take() {
+            if let Some(path) = self.partial.take() {
                 let _ = fs::remove_file(path);
+            }
+            if let Some(dir) = self.dir.take() {
+                let _ = fs::remove_dir(dir);
             }
         }
     }
-    let mut cleanup = PartialCleanup(Some(partial_path.clone()));
+    let mut cleanup = PartialCleanup {
+        partial: Some(partial_path.clone()),
+        dir: Some(update_dir.clone()),
+    };
 
     let mut client = WinHttpClient::new(30_000)?;
     on_progress(0);
@@ -267,9 +352,15 @@ where
         release.synthesized_from_redirect,
     )?;
 
-    let _ = fs::remove_file(&dest_path);
+    if fs::symlink_metadata(&dest_path).is_ok() {
+        return Err(UpdateError::Io("update target already exists".into()));
+    }
     fs::rename(&partial_path, &dest_path).map_err(|e| UpdateError::Io(e.to_string()))?;
-    cleanup.0 = None;
+    if sha256_verified && let Ok(mut map) = verified_asset_hashes().lock() {
+        map.insert(asset_hash_key(&dest_path), actual_sha);
+    }
+    cleanup.partial = None;
+    cleanup.dir = None;
     on_progress(100);
 
     Ok(PreparedUpdate {
@@ -293,12 +384,33 @@ where
 
 #[cfg(target_os = "windows")]
 pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateError> {
+    if is_reparse_point(&prepared.asset_path) {
+        return Err(UpdateError::Io("update asset is a reparse point".into()));
+    }
+    if let Some(parent) = prepared.asset_path.parent()
+        && is_reparse_point(parent)
+    {
+        return Err(UpdateError::Io(
+            "update staging directory is a reparse point".into(),
+        ));
+    }
+    let verified_key = if prepared.sha256_verified {
+        Some(verify_recorded_sha256(&prepared.asset_path)?)
+    } else {
+        None
+    };
+
     if !prepared.portable {
         let install_dir = current_install_dir()?;
         Command::new(&prepared.asset_path)
             .args(installer_update_args(&install_dir))
             .spawn()
             .map_err(|e| UpdateError::Io(e.to_string()))?;
+        if let Some(key) = verified_key
+            && let Ok(mut map) = verified_asset_hashes().lock()
+        {
+            map.remove(&key);
+        }
         return Ok(());
     }
 
@@ -307,11 +419,18 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateErr
         .parent()
         .ok_or_else(|| UpdateError::Io("unable to locate portable directory".into()))?;
     let pid = std::process::id();
-    let update_dir = std::env::temp_dir().join(format!("NibUpdate-{pid}"));
-    fs::create_dir_all(&update_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let update_dir = create_unique_staging_dir()?;
     let script_path = update_dir.join("apply_portable_update.ps1");
     let script = build_portable_update_script();
-    fs::write(&script_path, script).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let mut script_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&script_path)
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
+    script_file
+        .write_all(script.as_bytes())
+        .and_then(|_| script_file.sync_all())
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
 
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let ps_abs = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -334,7 +453,16 @@ pub fn launch_prepared_update(prepared: &PreparedUpdate) -> Result<(), UpdateErr
         .arg(&current_exe)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .map_err(|e| UpdateError::Io(e.to_string()))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&script_path);
+            let _ = fs::remove_dir(&update_dir);
+            UpdateError::Io(e.to_string())
+        })?;
+    if let Some(key) = verified_key
+        && let Ok(mut map) = verified_asset_hashes().lock()
+    {
+        map.remove(&key);
+    }
     Ok(())
 }
 
@@ -371,39 +499,129 @@ pub fn build_portable_update_script() -> String {
 
 $ErrorActionPreference = 'Stop'
 $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ('NibUpdateStage_' + [guid]::NewGuid().ToString('N'))
-
-for ($i = 0; $i -lt 120; $i++) {
-    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 250
-}
+$backupDir = Join-Path ([System.IO.Path]::GetTempPath()) ('NibUpdateBackup_' + [guid]::NewGuid().ToString('N'))
+$copied = @()
 
 try {
+    $exited = $false
+    for ($i = 0; $i -lt 120; $i++) {
+        if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) {
+            $exited = $true
+            break
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not $exited) {
+        throw "Target process $TargetPid did not exit in time."
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-    Expand-Archive -LiteralPath $ZipPath -DestinationPath $stageDir -Force
+    $stageRoot = [System.IO.Path]::GetFullPath($stageDir)
+    $stageRootTrimmed = $stageRoot.TrimEnd('\')
+    if (-not $stageRoot.EndsWith('\')) { $stageRoot += '\' }
+    $maxBytes = 536870912L
+    $totalBytes = 0L
+
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        foreach ($entry in $zip.Entries) {
+            $destFile = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($stageRoot, $entry.FullName))
+            if (-not $destFile.Equals($stageRootTrimmed, [System.StringComparison]::OrdinalIgnoreCase) -and -not $destFile.StartsWith($stageRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Unsafe zip entry path: $($entry.FullName)"
+            }
+            $totalBytes += $entry.Length
+            if ($totalBytes -gt $maxBytes) {
+                throw 'Zip archive exceeds uncompressed size limit.'
+            }
+        }
+        foreach ($entry in $zip.Entries) {
+            $destFile = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($stageRoot, $entry.FullName))
+            if ($destFile.Equals($stageRootTrimmed, [System.StringComparison]::OrdinalIgnoreCase)) {
+                continue
+            }
+            if ([string]::IsNullOrEmpty($entry.Name) -and ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\'))) {
+                New-Item -ItemType Directory -Force -Path $destFile | Out-Null
+                continue
+            }
+            $destParent = [System.IO.Path]::GetDirectoryName($destFile)
+            if (-not [string]::IsNullOrEmpty($destParent)) {
+                New-Item -ItemType Directory -Force -Path $destParent | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destFile, $true)
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
     $payloadDir = $stageDir
     $subdirs = @(Get-ChildItem -LiteralPath $stageDir -Directory)
     if ($subdirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subdirs[0].FullName 'Nib.exe'))) {
         $payloadDir = $subdirs[0].FullName
     }
-    foreach ($item in Get-ChildItem -LiteralPath $payloadDir -Force) {
-        if ($item.Name -ieq 'portable.ini' -or $item.Name -ieq 'NibData') {
-            continue
-        }
-        $dest = Join-Path $InstallDir $item.Name
-        for ($attempt = 0; $attempt -lt 15; $attempt++) {
-            try {
-                Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
-                break
-            } catch {
-                if ($attempt -eq 14) { throw }
-                Start-Sleep -Milliseconds 250
+
+    New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+    try {
+        foreach ($item in Get-ChildItem -LiteralPath $payloadDir -Force) {
+            if ($item.Name -ieq 'portable.ini' -or $item.Name -ieq 'NibData') {
+                continue
+            }
+            $dest = Join-Path $InstallDir $item.Name
+            $hadExisting = Test-Path -LiteralPath $dest
+            $bak = Join-Path $backupDir $item.Name
+            if ($hadExisting) {
+                Copy-Item -LiteralPath $dest -Destination $bak -Recurse -Force
+            }
+            $copied += [pscustomobject]@{ Dest = $dest; Backup = $bak; HadExisting = $hadExisting }
+            for ($attempt = 0; $attempt -lt 15; $attempt++) {
+                try {
+                    Copy-Item -LiteralPath $item.FullName -Destination $dest -Recurse -Force
+                    break
+                } catch {
+                    if ($attempt -eq 14) { throw }
+                    Start-Sleep -Milliseconds 250
+                }
             }
         }
+    } catch {
+        foreach ($rec in $copied) {
+            try {
+                if ($rec.HadExisting) {
+                    Remove-Item -LiteralPath $rec.Dest -Recurse -Force -ErrorAction SilentlyContinue
+                    Copy-Item -LiteralPath $rec.Backup -Destination $rec.Dest -Recurse -Force
+                } else {
+                    Remove-Item -LiteralPath $rec.Dest -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+        throw
     }
+
     Start-Process -FilePath $ExePath
 } finally {
     Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    $zipParent = $null
+    if ($ZipPath) {
+        $zipParent = Split-Path -Parent $ZipPath
+        Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($PSCommandPath) {
+        $scriptParent = Split-Path -Parent $PSCommandPath
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+        if ($scriptParent -and (Test-Path -LiteralPath $scriptParent)) {
+            $remaining = @(Get-ChildItem -LiteralPath $scriptParent -Force -ErrorAction SilentlyContinue)
+            if ($remaining.Count -eq 0) {
+                Remove-Item -LiteralPath $scriptParent -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    if ($zipParent -and (Test-Path -LiteralPath $zipParent)) {
+        $remaining = @(Get-ChildItem -LiteralPath $zipParent -Force -ErrorAction SilentlyContinue)
+        if ($remaining.Count -eq 0) {
+            Remove-Item -LiteralPath $zipParent -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 "#
     .to_owned()
@@ -447,17 +665,29 @@ pub fn validate_download_written(total: Option<u64>, written: u64) -> Result<(),
 
 pub fn parse_release_from_redirect(location: &str) -> Option<ReleaseInfo> {
     let clean = location.split(['?', '#']).next()?.trim_end_matches('/');
-    let (_, tag) = clean.rsplit_once("/releases/tag/")?;
+    let (host, port, path) = split_https_url(clean)?;
+    if port != 443 || !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let expected_prefix = format!("/{REPO_OWNER}/{REPO_NAME}/releases/tag/");
+    let tag = path
+        .get(..expected_prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(&expected_prefix))
+        .map(|_| &path[expected_prefix.len()..])?;
+    let tag_lower = tag.to_ascii_lowercase();
     if tag.is_empty()
         || tag.contains(['/', '\\'])
         || tag.contains("..")
+        || tag_lower.contains("%2f")
+        || tag_lower.contains("%5c")
+        || tag_lower.contains("%2e%2e")
         || tag
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return None;
     }
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let version = strip_single_v(tag).to_string();
     parse_semver(&version)?;
     let base = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}");
     let html_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{tag}");
@@ -484,6 +714,10 @@ pub fn parse_release_from_redirect(location: &str) -> Option<ReleaseInfo> {
     })
 }
 
+fn strip_single_v(s: &str) -> &str {
+    s.strip_prefix(['v', 'V']).unwrap_or(s)
+}
+
 #[derive(Deserialize)]
 struct GhReleasePayload {
     tag_name: String,
@@ -500,11 +734,14 @@ struct GhReleaseAsset {
 
 pub fn parse_release_json(json: &str) -> Option<ReleaseInfo> {
     let payload: GhReleasePayload = serde_json::from_str(json).ok()?;
-    let version = payload.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let version = strip_single_v(&payload.tag_name).to_string();
     parse_semver(&version)?;
     let html_url = payload
         .html_url
-        .filter(|u| !u.trim().is_empty())
+        .filter(|u| {
+            let trimmed = u.trim();
+            !trimmed.is_empty() && is_allowed_update_url(trimmed)
+        })
         .unwrap_or_else(|| format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases"));
     let assets = payload
         .assets
@@ -537,9 +774,44 @@ pub fn select_release_asset(release: &ReleaseInfo, portable: bool) -> Option<&Re
     }
 }
 
-pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
-    let clean = version.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split(['-', '+']).next()?;
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PreId {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<PreId>,
+}
+
+fn parse_semver_full(version: &str) -> Option<SemVer> {
+    let clean = strip_single_v(version.trim());
+    let without_build = clean.split('+').next()?;
+    let (core, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next()?.parse().ok()?;
@@ -550,29 +822,81 @@ pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    let mut pre = Vec::new();
+    if let Some(p) = pre_str {
+        if p.is_empty() {
+            return None;
+        }
+        for ident in p.split('.') {
+            if ident.is_empty()
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                pre.push(PreId::Numeric(ident.parse().ok()?));
+            } else {
+                pre.push(PreId::AlphaNum(ident.to_owned()));
+            }
+        }
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let parsed = parse_semver_full(version)?;
+    Some((parsed.major, parsed.minor, parsed.patch))
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_semver(current), parse_semver(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
-        _ => false,
+    let (Some(cur), Some(cand)) = (parse_semver_full(current), parse_semver_full(candidate)) else {
+        return false;
+    };
+    // Do not offer prerelease builds to users running a stable release.
+    if cur.pre.is_empty() && !cand.pre.is_empty() {
+        return false;
+    }
+    match (cur.major, cur.minor, cur.patch).cmp(&(cand.major, cand.minor, cand.patch)) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => match (cur.pre.is_empty(), cand.pre.is_empty()) {
+            (true, true) => false,
+            (false, true) => true,
+            (true, false) => false,
+            (false, false) => cand.pre > cur.pre,
+        },
     }
 }
 
 pub fn is_allowed_update_url(url: &str) -> bool {
-    let Some((host, _port, _path)) = split_https_url(url) else {
+    let Some((host, port, path)) = split_https_url(url) else {
         return false;
     };
+    if port != 443 {
+        return false;
+    }
     let host = host.to_ascii_lowercase();
-    matches!(
-        host.as_str(),
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-    )
+    match host.as_str() {
+        "api.github.com" => {
+            let prefix = format!("/repos/{REPO_OWNER}/{REPO_NAME}/");
+            path.len() >= prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        }
+        "github.com" => {
+            let prefix = format!("/{REPO_OWNER}/{REPO_NAME}/");
+            path.len() >= prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(&prefix)
+        }
+        "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com"
+        | "github-releases.githubusercontent.com" => true,
+        _ => false,
+    }
 }
 
 pub fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
@@ -594,7 +918,13 @@ pub fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
 }
 
 fn split_https_url(url: &str) -> Option<(String, u16, String)> {
-    let rest = url.strip_prefix("https://")?;
+    if !url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        return None;
+    }
+    let rest = &url[8..];
     if rest.bytes().any(|b| b.is_ascii_control() || b == b' ') {
         return None;
     }
@@ -602,7 +932,7 @@ fn split_https_url(url: &str) -> Option<(String, u16, String)> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains(['@', '\\']) {
         return None;
     }
     let (host, port) = match authority.rsplit_once(':') {
@@ -616,7 +946,8 @@ fn split_https_url(url: &str) -> Option<(String, u16, String)> {
 }
 
 pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut conflicted: HashSet<String> = HashSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -636,7 +967,19 @@ pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or(file);
-            map.insert(basename.to_ascii_lowercase(), hash.to_ascii_lowercase());
+            let key = basename.to_ascii_lowercase();
+            let val = hash.to_ascii_lowercase();
+            if conflicted.contains(&key) {
+                continue;
+            }
+            if let Some(existing) = map.get(&key) {
+                if existing != &val {
+                    map.remove(&key);
+                    conflicted.insert(key);
+                }
+            } else {
+                map.insert(key, val);
+            }
         }
     }
     map
@@ -756,8 +1099,9 @@ fn winhttp_query_content_length(request: *mut c_void) -> Option<u64> {
 
 #[cfg(target_os = "windows")]
 struct WinHttpClient {
-    session: Rc<HInternetGuard>,
+    // Field drop order is declaration order: close connect before session.
     connect: Option<(String, u16, Rc<HInternetGuard>)>,
+    session: Rc<HInternetGuard>,
 }
 
 #[cfg(target_os = "windows")]
@@ -944,6 +1288,10 @@ fn winhttp_get_bytes_with_client(
     github_api_headers: bool,
 ) -> Result<(u32, Vec<u8>), UpdateError> {
     let resp = winhttp_open_get_following_redirects(client, url, github_api_headers)?;
+    let is_ok_status = (200..300).contains(&resp.status);
+    if is_ok_status && resp.total_bytes.is_some_and(|n| n > MAX_JSON_BYTES as u64) {
+        return Err(UpdateError::DownloadTooLarge);
+    }
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -974,7 +1322,12 @@ fn winhttp_get_bytes_with_client(
             break;
         }
         if out.len() + read as usize > MAX_JSON_BYTES {
-            return Err(UpdateError::DownloadTooLarge);
+            if is_ok_status {
+                return Err(UpdateError::DownloadTooLarge);
+            }
+            let remain = MAX_JSON_BYTES.saturating_sub(out.len());
+            out.extend_from_slice(&buf[..remain]);
+            break;
         }
         out.extend_from_slice(&buf[..read as usize]);
     }
@@ -998,7 +1351,11 @@ where
         });
     }
     validate_download_total(resp.total_bytes)?;
-    let raw_file = File::create(dest).map_err(|e| UpdateError::Io(e.to_string()))?;
+    let raw_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
     let mut file = BufWriter::with_capacity(128 * 1024, raw_file);
     let mut buf = vec![0u8; 128 * 1024];
     let mut hasher = Sha256::new();
@@ -1048,6 +1405,12 @@ where
         }
     }
     file.flush().map_err(|e| UpdateError::Io(e.to_string()))?;
+    let inner = file
+        .into_inner()
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
+    inner
+        .sync_all()
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
     validate_download_written(resp.total_bytes, written)?;
     Ok(hasher.finalize_hex())
 }
@@ -1535,9 +1898,15 @@ mod tests {
         );
         assert!(
             parse_release_from_redirect(
-                "https://github.com/yanxici/Nib/releases/tag/v0.2.4-beta%201"
+                "https://github.com/yanxici/Nib/releases/tag/v0.2.4-beta.1"
             )
             .is_some()
+        );
+        assert!(
+            parse_release_from_redirect(
+                "https://github.com/yanxici/Nib/releases/tag/v0.2.4-beta%201"
+            )
+            .is_none()
         );
         assert!(
             parse_release_from_redirect(
@@ -1545,5 +1914,105 @@ mod tests {
             )
             .is_none()
         );
+        assert!(
+            parse_release_from_redirect("https://github.com/other/Nib/releases/tag/v0.2.4")
+                .is_none()
+        );
+        assert!(
+            parse_release_from_redirect(
+                "https://github.com/yanxici/Nib/releases/tag/v0.2.4%2f..%2f..%2fevil"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_release_from_redirect(
+                "https://github.com/yanxici/Nib/releases/tag/v0.2.4%5cevil"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_release_from_redirect("https://github.com/yanxici/Nib/releases/tag/v0.2.4%2E%2E")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn enforces_url_port_repo_and_uppercase_scheme_plus_prerelease_and_dup_sums() {
+        assert!(is_allowed_update_url(
+            "HTTPS://api.github.com/repos/yanxici/Nib/releases/latest"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com:8443/yanxici/Nib/releases/latest"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com/other/repo/releases/latest"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://api.github.com/repos/other/repo/releases/latest"
+        ));
+
+        let bad_html = r#"{
+            "tag_name": "v0.3.8",
+            "html_url": "https://evil.example.com/phish",
+            "assets": []
+        }"#;
+        let rel = parse_release_json(bad_html).unwrap();
+        assert_eq!(rel.html_url, "https://github.com/yanxici/Nib/releases");
+
+        assert!(is_newer_version("0.3.7-rc.1", "0.3.7"));
+        assert!(is_newer_version("0.3.7-rc.1", "0.3.7-rc.2"));
+        assert!(!is_newer_version("0.3.7", "0.3.7-rc.1"));
+        assert!(!is_newer_version("0.3.7", "0.4.0-rc.1"));
+        assert_eq!(parse_semver("vv0.3.7"), None);
+
+        let conflict = format!(
+            "{}  Nib-Setup-0.3.7.exe\n{}  sub/Nib-Setup-0.3.7.exe\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        assert!(parse_sha256sums(&conflict).is_empty());
+        assert_eq!(
+            verify_checksum_against_sums(
+                "Nib-Setup-0.3.7.exe",
+                &"a".repeat(64),
+                Some((200, conflict.as_bytes())),
+                false
+            ),
+            Err(UpdateError::ChecksumMissingEntry {
+                asset: "Nib-Setup-0.3.7.exe".into()
+            })
+        );
+        let script = build_portable_update_script();
+        assert!(script.contains("ZipFile]::OpenRead"));
+        assert!(script.contains("Zip archive exceeds uncompressed size limit."));
+        assert!(script.contains("did not exit in time."));
+        assert!(script.contains("NibUpdateBackup_"));
+        assert!(script.contains("$PSCommandPath"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn launch_prepared_update_rejects_unverified_or_tampered_sha_record() {
+        let dir = create_unique_staging_dir().unwrap();
+        let asset = dir.join("Nib-Setup-9.9.9.exe");
+        fs::write(&asset, b"original").unwrap();
+        let key = asset_hash_key(&asset);
+        verified_asset_hashes()
+            .lock()
+            .unwrap()
+            .insert(key.clone(), "0".repeat(64));
+        let prepared = PreparedUpdate {
+            version: "9.9.9".into(),
+            asset_path: asset.clone(),
+            portable: false,
+            sha256_verified: true,
+        };
+        assert_eq!(
+            launch_prepared_update(&prepared),
+            Err(UpdateError::ChecksumMismatch)
+        );
+        verified_asset_hashes().lock().unwrap().remove(&key);
+        let _ = fs::remove_file(&asset);
+        let _ = fs::remove_dir(&dir);
     }
 }

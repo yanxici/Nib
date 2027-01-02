@@ -1538,7 +1538,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let was_ignoring = self.undo_manager.ignoring();
         let was_emit_events = self.emit_events;
-        self.undo_manager.set_ignoring(true);
+        self.undo_manager.set_ignoring_without_commit(true);
         self.emit_events = false;
 
         self.with_edits_allowed(|this| {
@@ -1569,6 +1569,10 @@ impl<M: InputModeKind> InputBaseState<M> {
 
             this.mode.adjust_auto_closed_pair(&range, tail.len());
             this.text.replace(start..start, tail);
+            if let Some(original) = this.ime_original_text.as_mut() {
+                let orig_end = original.len();
+                original.replace(orig_end..orig_end, tail);
+            }
             this.document_revision = this.document_revision.wrapping_add(1);
             let _ = this.edit_tokens(&range, tail.len());
 
@@ -1607,7 +1611,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         });
 
-        self.undo_manager.set_ignoring(was_ignoring);
+        self.undo_manager.set_ignoring_without_commit(was_ignoring);
         self.emit_events = was_emit_events;
         cx.notify();
     }
@@ -11460,6 +11464,113 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn append_without_undo_preserves_open_ime_transaction_and_reconciles_original(
+        cx: &mut TestAppContext,
+    ) {
+        let view = InputView::build_textarea(cx, |state| state.default_value("hello world"));
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        let change_events = Rc::new(std::cell::Cell::new(0usize));
+        let seen = change_events.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&input, move |_, event: &InputEvent, _| {
+                if matches!(event, InputEvent::Change) {
+                    seen.set(seen.get() + 1);
+                }
+            })
+        });
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(Some(0..5), "X", Some(1..1), window, cx);
+                assert!(state.undo_manager.has_open_transaction());
+                assert_eq!(state.undo_manager.undo_count(), 0);
+                assert_eq!(
+                    state.ime_original_text.as_ref().map(ToString::to_string),
+                    Some("hello world".to_string())
+                );
+                let changes_before = change_events.get();
+
+                state.append_without_undo("\nlog", window, cx);
+                assert!(state.undo_manager.has_open_transaction());
+                assert_eq!(state.undo_manager.undo_count(), 0);
+                assert_eq!(state.text().to_string(), "X world\nlog");
+                assert_eq!(
+                    state.ime_original_text.as_ref().map(ToString::to_string),
+                    Some("hello world\nlog".to_string())
+                );
+
+                // Canceling the composition back to the original prefix must not emit a spurious Change.
+                state.replace_and_mark_text_in_range(Some(0..1), "hello", None, window, cx);
+                state.unmark_text(window, cx);
+                assert_eq!(state.text().to_string(), "hello world\nlog");
+                assert!(state.ime_original_text.is_none());
+                assert_eq!(change_events.get(), changes_before);
+                assert_eq!(state.undo_manager.undo_count(), 0);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn set_plain_rope_clears_deferred_scroll_and_disables_wrap(cx: &mut TestAppContext) {
+        let view = InputView::build_editor(cx, |state| {
+            state.default_value("old line 1\nold line 2").soft_wrap(true)
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.run_until_parked();
+        let input = view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.deferred_scroll_offset = Some(point(px(0.), px(-240.)));
+                state.deferred_scroll_y_f64 = Some(-240.0);
+                state.set_plain_rope(Rope::from("alpha\nbeta"), window, cx);
+
+                assert!(!state.is_soft_wrap());
+                assert!(state.display_map.wrap_width().is_none());
+                assert!(state.deferred_scroll_offset.is_none());
+                assert!(state.deferred_scroll_y_f64.is_none());
+                assert_eq!(state.text().to_string(), "alpha\nbeta");
+
+                // Calling again while already unwrapped still safely clears deferred state.
+                state.deferred_scroll_offset = Some(point(px(0.), px(-48.)));
+                state.deferred_scroll_y_f64 = Some(-48.0);
+                state.set_plain_rope(Rope::from("gamma"), window, cx);
+                assert!(state.deferred_scroll_offset.is_none());
+                assert!(state.deferred_scroll_y_f64.is_none());
+                assert_eq!(state.text().to_string(), "gamma");
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn set_soft_wrap_syncs_deferred_wrap_state_and_disables_cleanly(cx: &mut TestAppContext) {
+        let many_lines = "line\n".repeat(600);
+        let view = InputView::build_editor(cx, move |state| {
+            state.default_value(many_lines).soft_wrap(false)
+        });
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        cx.run_until_parked();
+        let input = view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_defer_wrap_recompute(true);
+                let version_before = state.wrap_layout_version();
+                state.set_soft_wrap(true, window, cx);
+                assert!(state.wrap_metrics_dirty());
+                assert!(state.wrap_layout_version() > version_before);
+
+                state.set_soft_wrap(false, window, cx);
+                assert!(!state.is_soft_wrap());
+                assert!(state.display_map.wrap_width().is_none());
+            });
+        });
+        cx.run_until_parked();
+    }
+
     /// Apply an emitted batch as an incremental consumer would and verify every snapshot.
     fn replay_input_edits(text: &mut String, event: &InputEditsEvent) {
         for (edit, after) in event.edits() {
@@ -16311,13 +16422,20 @@ impl<M: crate::input::MultiLineMode> InputBaseState<M> {
                 .unwrap_or(self.input_bounds.size.width);
 
             self.display_map.on_layout_changed(Some(wrap_width), cx);
+            self.sync_post_edit_wrap_state();
 
             // Reset scroll to left 0
             let mut offset = self.scroll_handle.offset();
             offset.x = px(0.);
             self.scroll_handle.set_offset(offset);
         } else {
-            self.display_map.on_layout_changed(None, cx);
+            let dropped = self.display_map.disable_wrap_returning_dropped(cx);
+            self.sync_post_edit_wrap_state();
+            if let Some(tree) = dropped {
+                cx.background_executor()
+                    .spawn(async move { drop(tree) })
+                    .detach();
+            }
         }
         cx.notify();
     }
@@ -16740,15 +16858,18 @@ impl InputBaseState<crate::input::EditorMode> {
     /// a SharedString. Like set_value, this resets selections and history. The host
     /// owns re-enabling soft wrap once the new document is installed.
     pub fn set_plain_rope(&mut self, text: Rope, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_soft_wrap() {
-            let tree = self.disable_soft_wrap_preserving_anchor(cx);
-            cx.background_executor().spawn(async move { drop(tree) }).detach();
+        if let Some(tree) = self.take_wrap_tree_for_drop() {
+            cx.background_executor()
+                .spawn(async move { drop(tree) })
+                .detach();
         }
         self.set_folding(false, window, cx);
         self.set_highlighter("plain", cx);
         // Use the regular reset path on an empty value to clear IME, tokens, folds,
         // diagnostics, history and pending edits against the previous revision.
         self.set_value("", window, cx);
+        self.deferred_scroll_offset = None;
+        self.deferred_scroll_y_f64 = None;
         self.text = text;
         self.document_revision = self.document_revision.wrapping_add(1);
         self.display_map.set_text(&self.text, cx);

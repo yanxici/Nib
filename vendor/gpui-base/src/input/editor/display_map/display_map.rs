@@ -541,6 +541,16 @@ impl DisplayMap {
         self.rebuild_fold_projection();
     }
 
+    pub(crate) fn on_layout_changed_returning_dropped(
+        &mut self,
+        wrap_width: Option<Pixels>,
+        cx: &mut App,
+    ) -> Option<super::text_wrapper::DroppedWrapTree> {
+        let dropped = self.wrap_map.on_layout_changed(wrap_width, cx);
+        self.rebuild_fold_projection();
+        dropped
+    }
+
     pub(crate) fn disable_wrap_returning_dropped(
         &mut self,
         cx: &mut App,

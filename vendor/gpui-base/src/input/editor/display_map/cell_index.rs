@@ -396,7 +396,7 @@ impl CellIndex {
                                     wide_advance = Some(w);
                                     x += w;
                                 }
-                                Some(wa) if (w - wa).abs() <= eps => {
+                                Some(wa) if (w - wa).abs() <= wa * WINDOW_TOLERANCE_RATIO => {
                                     x += wa;
                                 }
                                 Some(_) => {
@@ -500,7 +500,8 @@ impl CellIndex {
         let cp = checkpoints[slot];
         let mut x = cp.x;
         for (rel, c) in self.text[cp.byte..].char_indices() {
-            if cp.byte + rel >= byte {
+            let char_start = cp.byte + rel;
+            if char_start + c.len_utf8() > byte {
                 break;
             }
             x = self.step_x(c, x);
@@ -924,5 +925,36 @@ mod tests {
         // Existing is_cell contract remains strictly 1-cell only.
         assert!(!cells.is_cell('中', &mut mixed));
         assert!(!cells.is_cell('\t', &mut mixed));
+    }
+
+    #[test]
+    fn wide_cjk_slight_advance_mismatch_uses_override_instead_of_drifting() {
+        let text = "中汉".repeat(500);
+        let index = CellIndex::build_with_layout(text.into(), px(8.), 32.0, |c| match c {
+            '中' => CellAdvance::Fixed(14.0),
+            '汉' => CellAdvance::Fixed(14.009),
+            _ => CellAdvance::Fixed(8.0),
+        })
+        .unwrap();
+        let expected_total = 500.0 * (14.0 + 14.009);
+        assert!(
+            (f64::from(f32::from(index.width())) - expected_total).abs() < 0.01,
+            "expected {expected_total}, got {:?}",
+            index.width()
+        );
+    }
+
+    #[test]
+    fn x_for_byte_returns_left_edge_for_interior_utf8_bytes() {
+        let index = CellIndex::build_with_layout("中a".into(), px(8.), 32.0, |c| match c {
+            '中' => CellAdvance::Fixed(14.0),
+            _ => CellAdvance::Fixed(8.0),
+        })
+        .unwrap();
+        assert_eq!(index.x_for_byte(0), px(0.));
+        assert_eq!(index.x_for_byte(1), px(0.));
+        assert_eq!(index.x_for_byte(2), px(0.));
+        assert_eq!(index.x_for_byte(3), px(14.));
+        assert_eq!(index.x_for_byte(4), px(22.));
     }
 }

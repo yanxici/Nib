@@ -578,6 +578,8 @@ pub(crate) struct TextWrapper {
 
 impl Drop for TextWrapper {
     fn drop(&mut self) {
+        let tree = std::mem::replace(&mut self.lines, SumTree::new(&()));
+        drop(tree);
         if self.tracked_wrap_bytes > 0 {
             async_wrap::release_wrap_bytes(self.tracked_wrap_bytes);
             self.tracked_wrap_bytes = 0;
@@ -757,12 +759,25 @@ impl TextWrapper {
         // Kept, they would outlive it: the first layout of a shorter text replaces only as many
         // rows as the new text has, and its lines are then read past their end.
         if !self._initialized {
+            let old_tree = std::mem::replace(&mut self.lines, SumTree::new(&()));
+            drop(old_tree);
             if self.tracked_wrap_bytes > 0 {
                 async_wrap::release_wrap_bytes(self.tracked_wrap_bytes);
                 self.tracked_wrap_bytes = 0;
             }
-            self.lines = SumTree::new(&());
             self.unwrapped_ready = false;
+            self.unwrapped_longest_row.set(None);
+            self.version = self.version.wrapping_add(1);
+        } else if self.wrap_width.is_none() {
+            if !self.lines.is_empty() {
+                let old_tree = std::mem::replace(&mut self.lines, SumTree::new(&()));
+                drop(old_tree);
+            }
+            if self.tracked_wrap_bytes > 0 {
+                async_wrap::release_wrap_bytes(self.tracked_wrap_bytes);
+                self.tracked_wrap_bytes = 0;
+            }
+            self.unwrapped_ready = true;
             self.unwrapped_longest_row.set(None);
             self.version = self.version.wrapping_add(1);
         }
@@ -1438,6 +1453,8 @@ impl TextWrapper {
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<PrecomputedWrap> {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(batch);
+            drop(tree);
             async_wrap::release_wrap_bytes(tracked_bytes);
             return None;
         }
@@ -1445,6 +1462,8 @@ impl TextWrapper {
             tree.extend(batch.drain(..), &());
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(batch);
+            drop(tree);
             async_wrap::release_wrap_bytes(tracked_bytes);
             return None;
         }
@@ -1455,6 +1474,8 @@ impl TextWrapper {
             final_bytes = exact;
         } else if exact > final_bytes {
             if async_wrap::reserve_wrap_bytes(exact - final_bytes, final_bytes).is_err() {
+                drop(batch);
+                drop(tree);
                 async_wrap::release_wrap_bytes(final_bytes);
                 return None;
             }
@@ -4234,5 +4255,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn set_default_text_in_identity_mode_invalidates_cached_longest_row_and_version() {
+        let mut wrapper = TextWrapper::new(gpui::font(".SystemUIFont"), px(14.), None);
+        wrapper._initialized = true;
+        wrapper.unwrapped_ready = true;
+        wrapper.set_default_text(&Rope::from("short\nvery_long_first_line"));
+        assert_eq!(wrapper.longest_row(), 1);
+        assert_eq!(wrapper.unwrapped_longest_row.get(), Some((1, 20)));
+        let version_before = wrapper.version();
+
+        // Populate a stale wrap tree entry to ensure identity replacement clears it too.
+        wrapper.lines.push(TextWrapper::identity_line_item(5), &());
+        wrapper.set_default_text(&Rope::from("longer_line_at_zero\nx"));
+        assert!(wrapper.version() > version_before);
+        assert!(wrapper.lines.is_empty());
+        assert!(wrapper.is_identity());
+        assert_eq!(wrapper.unwrapped_longest_row.get(), None);
+        assert_eq!(wrapper.longest_row(), 0);
     }
 }

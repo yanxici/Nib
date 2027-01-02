@@ -46,6 +46,7 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
         let start_idx = i;
         let start_byte = lines[i].0;
         let trimmed = lines[i].3.trim_start();
+        let block_indent = strip_block_indent(lines[i].3);
 
         // 1. YAML Frontmatter at line 0 (only when properly closed and not immediately blank-separated)
         if i == 0
@@ -94,7 +95,7 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
         }
 
         // 3. ATX Heading
-        if let Some(level) = detect_atx_level(trimmed) {
+        if let Some(level) = block_indent.and_then(detect_atx_level) {
             let end_byte = lines[i].1;
             blocks.push(MdBlock {
                 index: blocks.len(),
@@ -109,7 +110,7 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
         }
 
         // 4. Thematic break (---, ***, ___)
-        if is_thematic_break(trimmed) {
+        if block_indent.is_some_and(is_thematic_break) {
             let end_byte = lines[i].1;
             blocks.push(MdBlock {
                 index: blocks.len(),
@@ -124,9 +125,11 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
         }
 
         // 5. Blockquote
-        if trimmed.starts_with('>') {
+        if block_indent.is_some_and(|bt| bt.starts_with('>')) {
             let mut j = i + 1;
-            while j < n && !lines[j].3.trim().is_empty() && lines[j].3.trim_start().starts_with('>')
+            while j < n
+                && !lines[j].3.trim().is_empty()
+                && strip_block_indent(lines[j].3).is_some_and(|bt| bt.starts_with('>'))
             {
                 j += 1;
             }
@@ -144,10 +147,10 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // 6. GFM Table (header row with | followed by separator row)
-        if i + 1 < n && lines[i].3.contains('|') && is_table_separator(lines[i + 1].3) {
+        // 6. GFM Table (header row with unescaped | followed by matching separator row)
+        if i + 1 < n && is_table_header_and_separator(lines[i].3, lines[i + 1].3) {
             let mut j = i + 2;
-            while j < n && !lines[j].3.trim().is_empty() && lines[j].3.contains('|') {
+            while j < n && !lines[j].3.trim().is_empty() && has_unescaped_pipe(lines[j].3) {
                 j += 1;
             }
             let end_idx = j - 1;
@@ -165,24 +168,35 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
         }
 
         // 7. List (unordered or ordered, including nested indented continuations)
-        if is_list_line(trimmed) {
+        if block_indent.is_some_and(is_list_line) {
             let mut j = i + 1;
             while j < n {
                 let raw = lines[j].3;
                 if raw.trim().is_empty() {
                     // Keep loose list together if next non-empty line is another list item
-                    if j + 1 < n && is_list_line(lines[j + 1].3.trim_start()) {
+                    if j + 1 < n
+                        && let Some(next_bt) = strip_block_indent(lines[j + 1].3)
+                        && !is_thematic_break(next_bt)
+                        && is_list_line(next_bt)
+                    {
                         j += 1;
                         continue;
                     }
                     break;
                 }
-                let t = raw.trim_start();
-                if is_list_line(t) || raw.starts_with("  ") || raw.starts_with('\t') {
+                if let Some(bt) = strip_block_indent(raw) {
+                    if is_thematic_break(bt) {
+                        break;
+                    }
+                    if is_list_line(bt) || raw.starts_with("  ") {
+                        j += 1;
+                        continue;
+                    }
+                } else if raw.starts_with("  ") || raw.starts_with('\t') {
                     j += 1;
-                } else {
-                    break;
+                    continue;
                 }
+                break;
             }
             let mut end_idx = j - 1;
             while end_idx > start_idx && lines[end_idx].3.trim().is_empty() {
@@ -201,18 +215,41 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // 8. Paragraph (runs until blank line or block boundary)
+        // 8. Setext Heading (eligible line followed by === or ---)
+        if i + 1 < n
+            && is_setext_prev_eligible(lines[i].3)
+            && let Some(level) = detect_setext_level(lines[i + 1].3)
+        {
+            let end_byte = lines[i + 1].1;
+            blocks.push(MdBlock {
+                index: blocks.len(),
+                kind: BlockKind::Heading(level),
+                byte_range: start_byte..end_byte,
+                start_line: start_idx + 1,
+                end_line: start_idx + 2,
+                raw: source[start_byte..end_byte].to_owned(),
+            });
+            i += 2;
+            continue;
+        }
+
+        // 9. Paragraph (runs until blank line or block boundary)
         let mut j = i + 1;
         while j < n {
             let raw = lines[j].3;
-            let t = raw.trim_start();
+            let bt = strip_block_indent(raw);
             if raw.trim().is_empty()
                 || detect_fence_open(raw).is_some()
-                || detect_atx_level(t).is_some()
-                || is_thematic_break(t)
-                || t.starts_with('>')
-                || is_list_line(t)
-                || (j + 1 < n && raw.contains('|') && is_table_separator(lines[j + 1].3))
+                || bt.is_some_and(|t| {
+                    detect_atx_level(t).is_some()
+                        || is_thematic_break(t)
+                        || t.starts_with('>')
+                        || is_list_line(t)
+                })
+                || (j + 1 < n && is_table_header_and_separator(raw, lines[j + 1].3))
+                || (j + 1 < n
+                    && is_setext_prev_eligible(raw)
+                    && detect_setext_level(lines[j + 1].3).is_some())
             {
                 break;
             }
@@ -235,8 +272,11 @@ pub fn split_blocks(source: &str) -> Vec<MdBlock> {
 }
 
 pub fn replace_block(source: &str, block_range: Range<usize>, new_raw: &str) -> String {
+    if block_range.start > block_range.end {
+        return source.to_owned();
+    }
     let start = block_range.start.min(source.len());
-    let end = block_range.end.min(source.len()).max(start);
+    let end = block_range.end.min(source.len());
     if !source.is_char_boundary(start) || !source.is_char_boundary(end) {
         return source.to_owned();
     }
@@ -317,19 +357,138 @@ pub(crate) fn split_lines_with_offsets(source: &str) -> Vec<(usize, usize, usize
     lines
 }
 
+/// Strips up to 3 leading ASCII spaces; returns `None` for 4+ spaces or a leading tab.
+pub(crate) fn strip_block_indent(line: &str) -> Option<&str> {
+    let indent = line.bytes().take_while(|&b| b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    if rest.starts_with('\t') {
+        return None;
+    }
+    Some(rest)
+}
+
 pub(crate) fn detect_frontmatter_end(lines: &[(usize, usize, usize, &str)]) -> Option<usize> {
-    if lines.is_empty() || lines[0].3.trim() != "---" {
+    if lines.is_empty() {
+        return None;
+    }
+    let open = strip_block_indent(lines[0].3)?;
+    if open.trim_end_matches([' ', '\t']) != "---" {
         return None;
     }
     let close_idx = (1..lines.len()).find(|&j| {
-        let t = lines[j].3.trim();
-        t == "---" || t == "..."
+        strip_block_indent(lines[j].3)
+            .is_some_and(|t| matches!(t.trim_end_matches([' ', '\t']), "---" | "..."))
     })?;
-    if close_idx == 1 || !lines[1].3.trim().is_empty() {
-        Some(close_idx)
-    } else {
-        None
+    if close_idx == 1 {
+        return Some(close_idx);
     }
+    if lines[1].3.trim().is_empty() {
+        return None;
+    }
+    let mut has_mapping_key = false;
+    let mut saw_entry = false;
+    let mut block_scalar_indent: Option<usize> = None;
+    let mut prev_entry_indent: usize = 0;
+
+    for &(_, _, _, line) in &lines[1..close_idx] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if let Some(bs_indent) = block_scalar_indent {
+            if indent > bs_indent {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+        let t = line.trim_start();
+        if t.starts_with('#') {
+            continue;
+        }
+        if saw_entry && indent > prev_entry_indent {
+            continue;
+        }
+        if let Some(starts_block_scalar) = is_yaml_mapping_line(t) {
+            has_mapping_key = true;
+            saw_entry = true;
+            prev_entry_indent = indent;
+            if starts_block_scalar {
+                block_scalar_indent = Some(indent);
+            }
+        } else if t == "-" || t.starts_with("- ") {
+            saw_entry = true;
+            prev_entry_indent = indent;
+        } else {
+            return None;
+        }
+    }
+
+    has_mapping_key.then_some(close_idx)
+}
+
+/// Checks whether a trimmed line looks like a YAML mapping entry (`key:` or `key: value`).
+/// Returns `Some(starts_block_scalar)` if it matches.
+fn is_yaml_mapping_line(t: &str) -> Option<bool> {
+    let bytes = t.as_bytes();
+    let &first = bytes.first()?;
+    let colon_idx = if first == b'"' || first == b'\'' {
+        let quote = first;
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if quote == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                break;
+            }
+            i += 1;
+        }
+        let after_quote = i + 1;
+        if after_quote < bytes.len()
+            && bytes[after_quote] == b':'
+            && bytes
+                .get(after_quote + 1)
+                .is_none_or(|&n| n == b' ' || n == b'\t')
+        {
+            after_quote
+        } else {
+            return None;
+        }
+    } else {
+        if matches!(
+            first,
+            b'#' | b'-' | b'*' | b'>' | b'|' | b'!' | b'&' | b'[' | b'{'
+        ) {
+            return None;
+        }
+        let mut found = None;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b':' {
+                if idx > 0 && bytes.get(idx + 1).is_none_or(|&n| n == b' ' || n == b'\t') {
+                    found = Some(idx);
+                }
+                break;
+            }
+            if b == b'#' && idx > 0 && (bytes[idx - 1] == b' ' || bytes[idx - 1] == b'\t') {
+                return None;
+            }
+        }
+        found?
+    };
+
+    if colon_idx == 0 {
+        return None;
+    }
+    let val = t[colon_idx + 1..].trim();
+    let starts_block_scalar = matches!(val, "|" | "|-" | "|+" | ">" | ">-" | ">+");
+    Some(starts_block_scalar)
 }
 
 pub(crate) fn detect_fence_open(line: &str) -> Option<(char, usize)> {
@@ -361,7 +520,9 @@ pub(crate) fn is_fence_close(line: &str, fc: char, flen: usize) -> bool {
     let t = &line[indent..];
     t.starts_with(fc)
         && t.chars().take_while(|&c| c == fc).count() >= flen
-        && t.trim_start_matches(fc).trim().is_empty()
+        && t.trim_start_matches(fc)
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t')
 }
 
 pub(crate) fn detect_atx_level(trimmed: &str) -> Option<u8> {
@@ -397,27 +558,107 @@ pub(crate) fn is_thematic_break(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn is_table_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.contains('|') {
+fn is_escaped_at(s: &str, idx: usize) -> bool {
+    s.as_bytes()[..idx]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+pub(crate) fn has_unescaped_pipe(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr(b'|', &bytes[i..]) {
+        let pos = i + rel;
+        if !is_escaped_at(line, pos) {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+pub(crate) fn split_table_cells(line: &str) -> Vec<&str> {
+    let t = line.trim();
+    let after_lead = t.strip_prefix('|').unwrap_or(t);
+    let inner = if after_lead.ends_with('|') && !is_escaped_at(after_lead, after_lead.len() - 1) {
+        &after_lead[..after_lead.len() - 1]
+    } else {
+        after_lead
+    };
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut cells = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    let mut scan = 0usize;
+    while let Some(rel) = memchr::memchr(b'|', &bytes[scan..]) {
+        let pos = scan + rel;
+        if !is_escaped_at(inner, pos) {
+            cells.push(inner[start..pos].trim());
+            start = pos + 1;
+        }
+        scan = pos + 1;
+    }
+    cells.push(inner[start..].trim());
+    cells
+}
+
+fn is_table_header_and_separator(header: &str, separator: &str) -> bool {
+    if !has_unescaped_pipe(header) || !is_table_separator(separator) {
         return false;
     }
-    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
-    let inner = inner.strip_suffix('|').unwrap_or(inner);
-    let mut count = 0usize;
-    for raw_cell in inner.split('|') {
-        let cell = raw_cell.trim();
+    let header_cells = split_table_cells(header);
+    let sep_cells = split_table_cells(separator);
+    !sep_cells.is_empty() && header_cells.len() == sep_cells.len()
+}
+
+fn is_table_separator(line: &str) -> bool {
+    if !has_unescaped_pipe(line) {
+        return false;
+    }
+    let cells = split_table_cells(line);
+    if cells.is_empty() {
+        return false;
+    }
+    cells.iter().all(|cell| {
         if cell.is_empty() {
             return false;
         }
         let mid = cell.strip_prefix(':').unwrap_or(cell);
         let mid = mid.strip_suffix(':').unwrap_or(mid);
-        if mid.is_empty() || !mid.bytes().all(|b| b == b'-') {
-            return false;
-        }
-        count += 1;
+        !mid.is_empty() && mid.bytes().all(|b| b == b'-')
+    })
+}
+
+pub(crate) fn detect_setext_level(line: &str) -> Option<u8> {
+    let trimmed = strip_block_indent(line)?.trim_end();
+    if trimmed.is_empty() {
+        return None;
     }
-    count > 0
+    if trimmed.bytes().all(|b| b == b'=') {
+        Some(1)
+    } else if trimmed.bytes().all(|b| b == b'-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_setext_prev_eligible(line: &str) -> bool {
+    let Some(bt) = strip_block_indent(line) else {
+        return false;
+    };
+    !bt.trim().is_empty()
+        && !has_unescaped_pipe(line)
+        && !is_thematic_break(bt)
+        && !bt.starts_with('>')
+        && !is_list_line(bt)
+        && detect_setext_level(line).is_none()
 }
 
 pub(crate) fn is_list_line(trimmed: &str) -> bool {
@@ -565,5 +806,66 @@ mod tests {
         let blocks2 = split_blocks(doc);
         assert_eq!(blocks2.len(), 1);
         assert_eq!(blocks2[0].kind, BlockKind::Paragraph);
+        assert!(!is_fence_close("```\u{00a0}", '`', 3));
+        assert!(is_fence_close("``` \t", '`', 3));
+    }
+
+    #[test]
+    fn frontmatter_rejects_indented_delimiters_and_markdown_between_breaks() {
+        let indented = "    ---\ntitle: demo\n---\n";
+        assert!(split_blocks(indented)[0].kind != BlockKind::Frontmatter);
+        let tabbed = "\t---\ntitle: demo\n---\n";
+        assert!(split_blocks(tabbed)[0].kind != BlockKind::Frontmatter);
+        let heading_wrapped = "---\n# Heading\n---\n";
+        let b1 = split_blocks(heading_wrapped);
+        assert_eq!(b1[0].kind, BlockKind::ThematicBreak);
+        assert_eq!(b1[1].kind, BlockKind::Heading(1));
+        assert_eq!(b1[2].kind, BlockKind::ThematicBreak);
+        let setext_wrapped = "---\nJust prose here.\n---\n";
+        let b2 = split_blocks(setext_wrapped);
+        assert_eq!(b2[0].kind, BlockKind::ThematicBreak);
+        assert_eq!(b2[1].kind, BlockKind::Heading(2));
+        let prose_wrapped = "---\nJust prose here.\n\n---\n";
+        let b3 = split_blocks(prose_wrapped);
+        assert_eq!(b3[0].kind, BlockKind::ThematicBreak);
+        assert_eq!(b3[1].kind, BlockKind::Paragraph);
+        assert_eq!(b3[2].kind, BlockKind::ThematicBreak);
+        let yaml_block_scalar = "---\n# meta\ntitle: demo\nbody: |\n  prose line\n---\n";
+        assert_eq!(
+            split_blocks(yaml_block_scalar)[0].kind,
+            BlockKind::Frontmatter
+        );
+    }
+
+    #[test]
+    fn respects_block_indent_escaped_pipes_setext_and_list_break() {
+        let indented = "    # Not heading\n\t> Not quote\n    - Not list\n    ---\n";
+        let b = split_blocks(indented);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].kind, BlockKind::Paragraph);
+
+        assert_eq!(split_table_cells(r"| a \| b | c |"), vec![r"a \| b", "c"]);
+        assert_eq!(split_table_cells(r"| a \|"), vec![r"a \|"]);
+        assert_eq!(split_table_cells(r"| a \\|"), vec![r"a \\"]);
+        let mismatched = "| A | B | C |\n| --- | --- |\n";
+        assert_eq!(split_blocks(mismatched)[0].kind, BlockKind::Paragraph);
+        let escaped_header = "a \\| b\n| --- |\n";
+        assert_eq!(split_blocks(escaped_header)[0].kind, BlockKind::Paragraph);
+
+        let setext = "Intro\nHeading\n===\nSub\n---\n";
+        let sb = split_blocks(setext);
+        assert_eq!(sb.len(), 3);
+        assert_eq!(sb[0].kind, BlockKind::Paragraph);
+        assert_eq!(sb[1].kind, BlockKind::Heading(1));
+        assert_eq!(sb[2].kind, BlockKind::Heading(2));
+
+        let list_then_hr = "- item\n  ---\n";
+        let lb = split_blocks(list_then_hr);
+        assert_eq!(lb.len(), 2);
+        assert_eq!(lb[0].kind, BlockKind::List);
+        assert_eq!(lb[1].kind, BlockKind::ThematicBreak);
+
+        let s = "你好😀世界";
+        assert_eq!(replace_block(s, Range { start: 10, end: 6 }, "X"), s);
     }
 }

@@ -8,7 +8,12 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-$cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe"
+$cargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+    $env:CARGO_HOME
+} else {
+    Join-Path $env:USERPROFILE ".cargo"
+}
+$cargo = Join-Path $cargoHome "bin\cargo.exe"
 if (-not (Test-Path -LiteralPath $cargo)) {
     $cargo = "cargo"
 }
@@ -61,6 +66,9 @@ $fileVersion = $exeItem.VersionInfo.FileVersion
 Write-Host "Executable: $exe"
 Write-Host "Size: $($exeItem.Length) bytes"
 Write-Host "VersionInfo.FileVersion: $fileVersion"
+if ([string]::IsNullOrWhiteSpace($fileVersion) -or $fileVersion.Trim() -ne $version) {
+    throw "Executable FileVersion '$fileVersion' does not match workspace version '$version'"
+}
 
 $icaclsOutput = (& icacls $exe 2>&1) -join "`n"
 if ($LASTEXITCODE -eq 0) {
@@ -126,6 +134,7 @@ Copy-Item -LiteralPath (Join-Path $root "README.md") -Destination $portableDir -
 Copy-Item -LiteralPath (Join-Path $root "README.en.md") -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $root "LICENSE-MIT") -Destination $portableDir -Force
 Copy-Item -LiteralPath (Join-Path $root "LICENSE-APACHE") -Destination $portableDir -Force
+Copy-Item -LiteralPath (Join-Path $root "crates\nib-desktop\assets\fonts\OFL-JetBrainsMono.txt") -Destination $portableDir -Force
 Set-Content -LiteralPath (Join-Path $portableDir "NibData\README.txt") `
     -Value "Nib portable data. settings.json and session.json are created here.`r`n" -Encoding ascii
 Compress-Archive -Path $portableDir -DestinationPath $portableZip -CompressionLevel Optimal
@@ -187,23 +196,33 @@ foreach ($artifact in @($setup, $portableZip)) {
 }
 Set-Content -LiteralPath $sha256Path -Value ($sumLines -join "`n") -Encoding ascii
 
+$exeReport = Get-FileReport $exe
+$portableZipReport = Get-FileReport $portableZip
+$setupReport = Get-FileReport $setup
+$sha256Report = Get-FileReport $sha256Path
+$signedArtifacts = @($exeReport)
+if ($null -ne $setupReport) {
+    $signedArtifacts += $setupReport
+}
+$allSignedValid = -not [string]::IsNullOrWhiteSpace($env:NIB_SIGNTOOL) -and
+    @($signedArtifacts | Where-Object { $_.signature -ne "Valid" }).Count -eq 0
+
 $report = [pscustomobject]@{
     generated_at = (Get-Date).ToString("o")
     version = $version
     profile = $Profile
     file_version = $fileVersion
-    exe = Get-FileReport $exe
-    portable_zip = Get-FileReport $portableZip
-    installer = Get-FileReport $setup
-    sha256sums = Get-FileReport $sha256Path
+    exe = $exeReport
+    portable_zip = $portableZipReport
+    installer = $setupReport
+    sha256sums = $sha256Report
     inno_setup = $iscc
     signing_interface = [pscustomobject]@{
         sign_tool_env = "NIB_SIGNTOOL"
         certificate_sha1_env = "NIB_CERT_SHA1"
         pfx_path_env = "NIB_PFX_PATH"
         timestamp_url_env = "NIB_TIMESTAMP_URL"
-        signed = -not [string]::IsNullOrWhiteSpace($env:NIB_CERT_SHA1) -or
-            -not [string]::IsNullOrWhiteSpace($env:NIB_PFX_PATH)
+        signed = $allSignedValid
     }
 }
 $report | ConvertTo-Json -Depth 8

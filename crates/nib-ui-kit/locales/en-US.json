@@ -87,7 +87,7 @@
   "StatusReadMin": "~{n} min",
   "StatusLines": "{n} lines",
   "StatusCursor": "Ln {line}, Col {col}",
-  "StatusNoDoc": "No document open · Press Ctrl+N for new or Ctrl+O to open",
+  "StatusNoDoc": "No document open · {new} new · {open} open",
   "ToastSaved": "Saved to {name}",
   "ToastExported": "Exported HTML to {name}",
   "WordWrapLabel": "Word wrap",
@@ -156,7 +156,7 @@
   "SettingsRestoreDefaults": "Restore Defaults",
   "SettingsResetOne": "Reset",
   "ShortcutCaptureHint": "Click a field and press a new key combination to record. Valid changes save automatically.",
-  "ShortcutInvalidAction": "Invalid shortcut for \"{action}\": requires Ctrl or Alt modifier.",
+  "ShortcutInvalidAction": "Invalid shortcut for \"{action}\": requires Ctrl, Alt, or F1–F24.",
   "ShortcutReservedAction": "\"{action}\" cannot use reserved editing shortcut {chord}.",
   "ShortcutTaken": "\"{action}\" conflicts with \"{other}\" ({chord}).",
   "ShortcutNewDoc": "New Document",
@@ -303,6 +303,7 @@
   "EncodingUnrepresentableSwitch": "Document contains characters not representable in {encoding}. Choose UTF-8 first.",
   "EncodingUnrepresentableShort": "Current document contains characters {encoding} cannot encode; use UTF-8 or change the target encoding.",
   "EncodingSwitchDirtyHint": "The file will be written using {encoding} when saved",
+  "LineEndingSwitchDirtyHint": "Line ending will be converted to {ending} when saved.",
   "InsertTimestampReadOnly": "This document is read-only; cannot insert a timestamp.",
   "SettingsShellSection": "Explorer Integration",
   "SettingsShellContextMenu": "\"Open with Nib\" in context menu & Open with",
@@ -318,5 +319,5 @@
   "WrapBudgetExceeded": "Word wrap exceeded the memory budget; reverted to horizontal scroll.",
   "TreeTruncatedHint": "Showing first {count} items.",
   "StatusWrapTip": "Toggle word wrap (Alt+Z)",
-  "StatusGoToTip": "Go to line (Ctrl+G)"
+  "StatusGoToTip": "Go to line ({chord})"
 }

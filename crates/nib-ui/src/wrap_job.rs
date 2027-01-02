@@ -46,15 +46,42 @@ struct PrewarmKey {
     style: FontStyle,
 }
 
+const PREWARM_CACHE_CAP: usize = 16;
+
 thread_local! {
-    static PREWARM_CACHE: RefCell<HashMap<PrewarmKey, HashMap<char, f64>>> = RefCell::new(HashMap::new());
+    static PREWARM_CACHE: RefCell<Vec<(PrewarmKey, HashMap<char, f64>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn cache_get(
+    cache: &mut Vec<(PrewarmKey, HashMap<char, f64>)>,
+    key: &PrewarmKey,
+) -> Option<HashMap<char, f64>> {
+    let pos = cache.iter().position(|(k, _)| k == key)?;
+    let entry = cache.remove(pos);
+    let map = entry.1.clone();
+    cache.push(entry);
+    Some(map)
+}
+
+fn cache_insert(
+    cache: &mut Vec<(PrewarmKey, HashMap<char, f64>)>,
+    key: PrewarmKey,
+    map: HashMap<char, f64>,
+) {
+    if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+        cache.remove(pos);
+    } else if cache.len() >= PREWARM_CACHE_CAP {
+        cache.remove(0);
+    }
+    cache.push((key, map));
 }
 
 /// Common characters outside gpui-base's narrow ASCII/fullwidth CJK fast ranges
 /// (curly quotes, em/en dashes, ellipsis, middle dot, bullets, arrows, symbols,
 /// Greek and Latin accents). Without prewarming these land on the UI-thread
 /// DirectWrite fallback path on the first wrap of any Chinese document.
-const PREWARM_CHARS: &str = "“”‘’—–‒―…‥·•‧′″℃℉№§¶†‡※©®™°±×÷≠≈≤≥∞∑∏∫√π→←↑↓↔↗↘↙↖★☆✓✔✕✖✗■□▪▫●○◆◇€£¥₹₽₩₫₴฿αβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩéèêëàáâäåãçìíîïòóôöõúùûüñýÿÉÈÊËÀÁÂÄÅÃÇÌÍÎÏÒÓÔÖÕÚÙÛÜÑß";
+const PREWARM_CHARS: &str = "“”‘’—–‒―…‥·•‧′″℃℉№§¶†‡※©®™°±×÷≠≈≤≥∞∑∏∫√π→←↑↓↔↗↘↙↖★☆✓✔✕✖✗■□▪▫●○◆◇€£¥₹₽₩₫₴฿αβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩéèêëàáâäåãçìíîïòóôöõúùûüñýÿÉÈÊËÀÁÂÄÅÃÇÌÍÎÏÒÓÔÖÕÚÙÛÜÑß\u{3000}\u{00A0}\u{30FB}«»−ẞ￥￠￡￦";
 
 fn prewarm_snapshot(
     snapshot: &mut AsyncWrapSnapshot,
@@ -81,7 +108,7 @@ fn prewarm_char_map(
         weight_bits: font.weight.0.to_bits(),
         style: font.style,
     };
-    if let Some(cached) = PREWARM_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    if let Some(cached) = PREWARM_CACHE.with(|c| cache_get(&mut c.borrow_mut(), &key)) {
         return cached;
     }
     let mut map = HashMap::with_capacity(PREWARM_CHARS.chars().count());
@@ -109,13 +136,7 @@ fn prewarm_char_map(
             map.insert(ch, w);
         }
     }
-    PREWARM_CACHE.with(|c| {
-        let mut cache = c.borrow_mut();
-        if cache.len() >= 16 {
-            cache.clear();
-        }
-        cache.insert(key, map.clone());
-    });
+    PREWARM_CACHE.with(|c| cache_insert(&mut c.borrow_mut(), key, map.clone()));
     map
 }
 
@@ -165,7 +186,7 @@ impl Request {
     // platform shaping and merge. Proportional fonts skip the fast pass.
     fn percent(&self) -> usize {
         let lines = self.lines.load(Ordering::Relaxed).min(self.total);
-        (lines * 80 / self.total).max(self.shaped.load(Ordering::Relaxed))
+        (lines.saturating_mul(80) / self.total).max(self.shaped.load(Ordering::Relaxed))
     }
 
     fn stage(&self) -> u8 {
@@ -174,7 +195,8 @@ impl Request {
 
     fn shaping(&self, start: usize, done: usize, total: usize) {
         self.stage.store(1, Ordering::Relaxed);
-        let pct = start + done.min(total) * (97 - start) / total.max(1);
+        let span = 97usize.saturating_sub(start);
+        let pct = start.saturating_add(done.min(total).saturating_mul(span) / total.max(1));
         self.shaped.store(pct, Ordering::Relaxed);
     }
 }
@@ -402,6 +424,7 @@ fn queue(tab: &DocTab, cx: &mut Context<WorkspaceView>) {
                     && !token.cancel.load(Ordering::Relaxed)
                 {
                     tab.wrap_job.running.borrow_mut().take();
+                    tab.wrap_job.revision.set(None);
                     cx.notify();
                 }
             });
@@ -914,6 +937,43 @@ mod tests {
         let proportional = Request::new(500);
         proportional.shaping(0, 250, 500);
         assert!((40..50).contains(&proportional.percent()));
+    }
+
+    #[test]
+    fn request_progress_saturates_on_extreme_values() {
+        let request = Request::new(usize::MAX);
+        request.lines.store(usize::MAX, Ordering::Relaxed);
+        let _ = request.percent();
+        request.shaping(100, usize::MAX, usize::MAX);
+        assert_eq!(request.shaped.load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn prewarm_cache_evicts_single_lru_entry_and_includes_symbols() {
+        let key = |i: u32| PrewarmKey {
+            family: "Mono".into(),
+            size_bits: i,
+            scale_bits: 1,
+            weight_bits: 400.0f32.to_bits(),
+            style: FontStyle::Normal,
+        };
+        let mut cache = Vec::new();
+        for i in 0..PREWARM_CACHE_CAP as u32 {
+            cache_insert(&mut cache, key(i), HashMap::new());
+        }
+        // Touch key 0 so key 1 becomes least recently used.
+        assert!(cache_get(&mut cache, &key(0)).is_some());
+        cache_insert(&mut cache, key(99), HashMap::new());
+        assert_eq!(cache.len(), PREWARM_CACHE_CAP);
+        assert!(cache_get(&mut cache, &key(0)).is_some());
+        assert!(cache_get(&mut cache, &key(1)).is_none());
+        assert!(cache_get(&mut cache, &key(99)).is_some());
+
+        for ch in [
+            '\u{3000}', '\u{00A0}', '\u{30FB}', '«', '»', '−', 'ẞ', '￥', '￠', '￡', '￦',
+        ] {
+            assert!(PREWARM_CHARS.contains(ch), "missing prewarm char {ch:?}");
+        }
     }
     #[gpui::test]
     fn prewarmed_common_punctuation_stays_on_background_fast_pass(cx: &mut gpui::TestAppContext) {

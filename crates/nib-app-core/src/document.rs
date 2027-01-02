@@ -137,12 +137,13 @@ impl Encoding {
     ];
 
     /// Choices offered in the status bar encoding menu, ordered by everyday usage.
-    pub const PICKER_ALL: [Self; 5] = [
+    pub const PICKER_ALL: [Self; 6] = [
         Self::Utf8,
         Self::Utf8Bom,
         Self::Gbk,
         Self::Gb18030,
         Self::Utf16Le,
+        Self::Utf16Be,
     ];
 
     pub fn label(self) -> &'static str {
@@ -278,23 +279,36 @@ pub fn normalize_stream_chunk<'a>(
 /// avoiding a second `String` allocation on Windows CRLF files.
 /// Returns `true` if any `\r\n` pair was observed in this chunk (including across `carry`).
 pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) -> bool {
+    normalize_crlf_in_place_counts(text, carry, last).0 > 0
+}
+
+/// Same as `normalize_crlf_in_place`, also returning `(crlf_count, lf_count)` where `lf_count`
+/// counts `\r\n` pairs and original `\n` bytes (excluding lone `\r` conversions).
+fn normalize_crlf_in_place_counts(
+    text: &mut String,
+    carry: &mut bool,
+    last: bool,
+) -> (usize, usize) {
     let bytes = text.as_bytes();
     let first_cr = memchr(b'\r', bytes);
     if !*carry && first_cr.is_none() {
-        return false;
+        let lf = memchr::memchr_iter(b'\n', bytes).count();
+        return (0, lf);
     }
     if bytes.is_empty() {
         if last {
             *carry = false;
             text.push('\n');
         }
-        return false;
+        return (0, 0);
     }
     let prev_carry = std::mem::take(carry);
-    let mut saw_crlf = false;
+    let mut crlf = 0usize;
+    let mut lf = 0usize;
     let start_scan = if prev_carry {
         if bytes[0] == b'\n' {
-            saw_crlf = true;
+            crlf += 1;
+            lf += 1;
             1
         } else {
             let mut out = String::with_capacity(text.len() + 1);
@@ -302,11 +316,13 @@ pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) 
             let mut start = 0usize;
             while let Some(rel) = memchr(b'\r', &bytes[start..]) {
                 let cr = start + rel;
+                lf += memchr::memchr_iter(b'\n', &bytes[start..cr]).count();
                 out.push_str(&text[start..cr]);
                 if cr + 1 < bytes.len() {
                     out.push('\n');
                     if bytes[cr + 1] == b'\n' {
-                        saw_crlf = true;
+                        crlf += 1;
+                        lf += 1;
                         start = cr + 2;
                     } else {
                         start = cr + 1;
@@ -318,12 +334,13 @@ pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) 
                         *carry = true;
                     }
                     *text = out;
-                    return saw_crlf;
+                    return (crlf, lf);
                 }
             }
+            lf += memchr::memchr_iter(b'\n', &bytes[start..]).count();
             out.push_str(&text[start..]);
             *text = out;
-            return saw_crlf;
+            return (crlf, lf);
         }
     } else {
         0
@@ -333,8 +350,10 @@ pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) 
     } else {
         memchr(b'\r', &bytes[start_scan..]).map(|rel| start_scan + rel)
     }) else {
-        return saw_crlf;
+        lf += memchr::memchr_iter(b'\n', &bytes[start_scan..]).count();
+        return (crlf, lf);
     };
+    lf += memchr::memchr_iter(b'\n', &bytes[start_scan..first_cr]).count();
     // SAFETY: Only ASCII `\r` (0x0D) and `\r\n` (0x0D 0x0A) are rewritten to
     // ASCII `\n` (0x0A) or dropped at chunk end when carrying `\r`. Neither byte
     // can appear inside a multi-byte UTF-8 sequence, so UTF-8 validity is preserved.
@@ -345,6 +364,9 @@ pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) 
     while src < len {
         let next_cr = memchr(b'\r', &vec[src..]).map(|rel| src + rel);
         let copy_end = next_cr.unwrap_or(len);
+        if copy_end > src {
+            lf += memchr::memchr_iter(b'\n', &vec[src..copy_end]).count();
+        }
         if dst != src && copy_end > src {
             vec.copy_within(src..copy_end, dst);
         }
@@ -356,7 +378,8 @@ pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) 
             vec[dst] = b'\n';
             dst += 1;
             if vec[cr + 1] == b'\n' {
-                saw_crlf = true;
+                crlf += 1;
+                lf += 1;
                 src = cr + 2;
             } else {
                 src = cr + 1;
@@ -372,7 +395,15 @@ pub fn normalize_crlf_in_place(text: &mut String, carry: &mut bool, last: bool) 
         }
     }
     vec.truncate(dst);
-    saw_crlf
+    (crlf, lf)
+}
+
+fn line_ending_from_counts(crlf: usize, lf: usize) -> LineEnding {
+    if crlf > 0 && crlf * 2 >= lf {
+        LineEnding::CrLf
+    } else {
+        LineEnding::Lf
+    }
 }
 
 /// Sends the first decoded block as soon as it is available.
@@ -415,6 +446,7 @@ fn stream_file(
             file,
             byte_len,
             prefix,
+            ..
         } => (file, byte_len, prefix),
         Prepared::Extracted(doc) => return Ok(Some(StreamEvent::ExtractedText(doc))),
         Prepared::Unsupported(info) => return Ok(Some(StreamEvent::Unsupported(info))),
@@ -434,6 +466,7 @@ fn stream_file(
     let mut decoder = stream_decoder(encoding);
     let mut undecided = encoding == Encoding::Utf8;
     let mut pending = Vec::new();
+    let mut peeked = Vec::new();
     let mut received = block.len();
     let mut first = true;
     let mut carry = false;
@@ -462,6 +495,9 @@ fn stream_file(
                 header_hex: format_header_hex(&header),
             })));
         }
+        if first {
+            progress.set_phase(LoadPhase::Decoding);
+        }
         let bytes = if first { &block[skip..] } else { &block[..] };
         // ASCII is identical in both encodings. Keep only an incomplete first
         // character until the next block can distinguish UTF-8 from GB18030.
@@ -488,8 +524,35 @@ fn stream_file(
         }
         let (mut decoded, errors) = decode_block(&mut decoder, input, done);
         lossy |= errors;
-        let ending = first.then(|| detect_line_ending(&decoded));
-        normalize_crlf_in_place(&mut decoded, &mut carry, done);
+        let (crlf, lf) = normalize_crlf_in_place_counts(&mut decoded, &mut carry, done);
+        let ending = if first {
+            let line_ending = if crlf == 0 && lf == 0 && carry && !done {
+                let want = if matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be) {
+                    2
+                } else {
+                    1
+                }
+                .min(size - received);
+                let mut peek = vec![0u8; want];
+                file.read_exact(&mut peek)?;
+                let is_crlf = match encoding {
+                    Encoding::Utf16Le => peek == [0x0A, 0x00],
+                    Encoding::Utf16Be => peek == [0x00, 0x0A],
+                    _ => peek == *b"\n",
+                };
+                peeked = peek;
+                if is_crlf {
+                    LineEnding::CrLf
+                } else {
+                    LineEnding::Lf
+                }
+            } else {
+                line_ending_from_counts(crlf, lf)
+            };
+            Some(line_ending)
+        } else {
+            None
+        };
         let text = decoded;
         if progress.is_cancelled() {
             return Ok(Some(StreamEvent::Cancelled));
@@ -525,8 +588,16 @@ fn stream_file(
             return Ok(Some(StreamEvent::Cancelled));
         }
         first = false;
-        block.truncate(size - received);
-        file.read_exact(&mut block)?;
+        let next_len = (size - received).min(STREAM_CHUNK_BYTES);
+        block.resize(next_len, 0);
+        let pre = peeked.len().min(next_len);
+        if pre > 0 {
+            block[..pre].copy_from_slice(&peeked[..pre]);
+            peeked.drain(..pre);
+        }
+        if next_len > pre {
+            file.read_exact(&mut block[pre..])?;
+        }
         received += block.len();
     }
 }
@@ -543,7 +614,13 @@ fn contains_binary_data(bytes: &[u8], encoding: Encoding) -> bool {
         let mut suspicious = 0usize;
         let mut has_nul = false;
         let threshold = sample.len() * 8;
-        for &b in sample {
+        let mut i = 0usize;
+        while i < sample.len() {
+            if let Some(next) = crate::format::skip_ansi_escape(sample, i) {
+                i = next;
+                continue;
+            }
+            let b = sample[i];
             if b == 0 {
                 has_nul = true;
                 if suspicious >= 2 {
@@ -557,6 +634,7 @@ fn contains_binary_data(bytes: &[u8], encoding: Encoding) -> bool {
                     return true;
                 }
             }
+            i += 1;
         }
         false
     })
@@ -573,19 +651,35 @@ fn stream_decoder(encoding: Encoding) -> encoding_rs::Decoder {
     .new_decoder_without_bom_handling()
 }
 
-fn decode_block(decoder: &mut encoding_rs::Decoder, bytes: &[u8], done: bool) -> (String, bool) {
-    let mut decoded = String::with_capacity(decoder.max_utf8_buffer_length(bytes.len()).unwrap());
-    let (_, consumed, errors) = decoder.decode_to_string(bytes, &mut decoded, done);
-    debug_assert_eq!(consumed, bytes.len());
-    (decoded, errors)
+fn decode_block(
+    decoder: &mut encoding_rs::Decoder,
+    mut bytes: &[u8],
+    done: bool,
+) -> (String, bool) {
+    let mut decoded = String::with_capacity(bytes.len());
+    let mut had_errors = false;
+    loop {
+        let (result, consumed, errors) = decoder.decode_to_string(bytes, &mut decoded, done);
+        had_errors |= errors;
+        bytes = &bytes[consumed..];
+        match result {
+            encoding_rs::CoderResult::InputEmpty => return (decoded, had_errors),
+            encoding_rs::CoderResult::OutputFull => {
+                let extra = decoder
+                    .max_utf8_buffer_length(bytes.len())
+                    .unwrap_or_else(|| bytes.len().saturating_mul(3))
+                    .max(64);
+                decoded.reserve(extra);
+            }
+        }
+    }
 }
 
 /// Memory-mapped read-only viewer for text/log files with sparse line indexing.
+/// Falls back to bounded positional reads when a file cannot be opened immutably
+/// (actively written logs, remote/removable drives, or non-Windows platforms).
 pub struct LargeMmapFile {
-    #[cfg(target_os = "windows")]
-    mapping: WindowsMmap,
-    #[cfg(not(target_os = "windows"))]
-    bytes: Vec<u8>,
+    backing: FileBacking,
     sparse_offsets: Vec<usize>,
     total_lines: usize,
     encoding: Encoding,
@@ -593,6 +687,200 @@ pub struct LargeMmapFile {
     line_ending: LineEnding,
     max_line_bytes: usize,
     last_cursor: Mutex<Option<(usize, usize)>>,
+}
+
+struct LineIndexer {
+    sparse_offsets: Vec<usize>,
+    line_idx: usize,
+    lf_count: usize,
+    crlf_count: usize,
+    max_line_bytes: usize,
+    pos: usize,
+    encoding: Encoding,
+    undecided: bool,
+    pending_narrow: Vec<u8>,
+    prev_tail: [u8; 2],
+    prev_tail_len: usize,
+}
+
+impl LineIndexer {
+    fn new(byte_len: usize, bom_len: usize, encoding: Encoding, undecided: bool) -> Self {
+        let pos = bom_len.min(byte_len);
+        let mut sparse_offsets = Vec::with_capacity((byte_len / 4096).clamp(1, 1_048_576));
+        sparse_offsets.push(pos);
+        Self {
+            sparse_offsets,
+            line_idx: 0,
+            lf_count: 0,
+            crlf_count: 0,
+            max_line_bytes: 0,
+            pos,
+            encoding,
+            undecided,
+            pending_narrow: Vec::new(),
+            prev_tail: [0; 2],
+            prev_tail_len: 0,
+        }
+    }
+
+    fn feed(
+        &mut self,
+        base: usize,
+        block: &[u8],
+        done: bool,
+        progress: Option<&LoadProgress>,
+    ) -> bool {
+        // UTF-8 and GB18030 share ASCII line breaks. Refine the encoding
+        // during indexing, retaining at most a split leading UTF-8/GB18030 char.
+        if self.undecided {
+            let joined;
+            let sample = if self.pending_narrow.is_empty() {
+                block
+            } else {
+                self.pending_narrow.extend_from_slice(block);
+                joined = std::mem::take(&mut self.pending_narrow);
+                &joined
+            };
+            if let Some(len) = ascii_prefix(sample, done) {
+                self.pending_narrow.extend_from_slice(&sample[len..]);
+            } else {
+                self.undecided = false;
+                self.encoding = detect_narrow(sample, done);
+            }
+        }
+        let unit = if matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be) {
+            2
+        } else {
+            1
+        };
+        let mut record = |start: usize, next: usize| {
+            let had_cr = block_preceded_by_cr(
+                block,
+                start,
+                &self.prev_tail,
+                self.prev_tail_len,
+                self.encoding,
+            );
+            let raw_len = (base + start).saturating_sub(self.pos);
+            let line_len = raw_len.saturating_sub(if had_cr { unit } else { 0 });
+            if had_cr {
+                self.crlf_count += 1;
+            } else {
+                self.lf_count += 1;
+            }
+            self.max_line_bytes = self.max_line_bytes.max(line_len);
+            self.pos = next;
+            self.line_idx += 1;
+            if self.line_idx.is_multiple_of(SPARSE_STRIDE) {
+                self.sparse_offsets.push(next);
+            }
+            self.line_idx.is_multiple_of(4096) && report_cancelled(progress, next)
+        };
+        match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 | Encoding::Gbk => {
+                for offset in memchr::memchr_iter(b'\n', block) {
+                    if record(offset, base + offset + 1) {
+                        return true;
+                    }
+                }
+            }
+            Encoding::Utf16Le | Encoding::Utf16Be => {
+                // BLOCK is even and the first block starts immediately after the BOM.
+                let mut from = 0;
+                while let Some((start, next)) = find_next_newline(block, from, self.encoding, 0) {
+                    if record(start, base + next) {
+                        return true;
+                    }
+                    from = next;
+                }
+            }
+        }
+        if block.len() >= 2 {
+            self.prev_tail = [block[block.len() - 2], block[block.len() - 1]];
+            self.prev_tail_len = 2;
+        } else if block.len() == 1 {
+            if self.prev_tail_len >= 1 {
+                self.prev_tail = [self.prev_tail[self.prev_tail_len - 1], block[0]];
+                self.prev_tail_len = 2;
+            } else {
+                self.prev_tail[0] = block[0];
+                self.prev_tail_len = 1;
+            }
+        }
+        report_cancelled(progress, base + block.len())
+    }
+
+    fn finish(mut self, byte_len: usize) -> (Vec<usize>, usize, Encoding, LineEnding, usize) {
+        let tail_had_cr = match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 | Encoding::Gbk => {
+                self.prev_tail_len >= 1 && self.prev_tail[self.prev_tail_len - 1] == b'\r'
+            }
+            Encoding::Utf16Le => self.prev_tail_len == 2 && self.prev_tail == [0x0D, 0x00],
+            Encoding::Utf16Be => self.prev_tail_len == 2 && self.prev_tail == [0x00, 0x0D],
+        };
+        let unit = if matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be) {
+            2
+        } else {
+            1
+        };
+        let tail_raw = byte_len.saturating_sub(self.pos);
+        let tail_len = tail_raw.saturating_sub(if tail_had_cr && tail_raw >= unit {
+            unit
+        } else {
+            0
+        });
+        self.max_line_bytes = self.max_line_bytes.max(tail_len);
+        let total_lines = self.line_idx + 1;
+        let line_ending =
+            if self.crlf_count > 0 && self.crlf_count * 2 >= (self.crlf_count + self.lf_count) {
+                LineEnding::CrLf
+            } else {
+                LineEnding::Lf
+            };
+        (
+            self.sparse_offsets,
+            total_lines,
+            self.encoding,
+            line_ending,
+            self.max_line_bytes,
+        )
+    }
+}
+
+fn block_preceded_by_cr(
+    block: &[u8],
+    start: usize,
+    prev_tail: &[u8; 2],
+    prev_tail_len: usize,
+    encoding: Encoding,
+) -> bool {
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 | Encoding::Gbk => {
+            if start >= 1 {
+                block[start - 1] == b'\r'
+            } else {
+                prev_tail_len >= 1 && prev_tail[prev_tail_len - 1] == b'\r'
+            }
+        }
+        Encoding::Utf16Le => {
+            if start >= 2 {
+                block[start - 2..start] == [0x0D, 0x00]
+            } else if start == 1 {
+                prev_tail_len >= 1 && prev_tail[prev_tail_len - 1] == 0x0D && block[0] == 0x00
+            } else {
+                prev_tail_len == 2 && *prev_tail == [0x0D, 0x00]
+            }
+        }
+        Encoding::Utf16Be => {
+            if start >= 2 {
+                block[start - 2..start] == [0x00, 0x0D]
+            } else if start == 1 {
+                prev_tail_len >= 1 && prev_tail[prev_tail_len - 1] == 0x00 && block[0] == 0x0D
+            } else {
+                prev_tail_len == 2 && *prev_tail == [0x00, 0x0D]
+            }
+        }
+    }
 }
 
 impl LargeMmapFile {
@@ -611,9 +899,9 @@ impl LargeMmapFile {
             }
             p.set_phase(LoadPhase::Indexing);
         }
-        let file = open_shared_read(path)?;
+        let (file, immutable) = open_shared_read(path)?;
         let raw_len = file.metadata()?.len();
-        Self::open_from_file(file, raw_len, path, progress)
+        Self::open_from_file(file, raw_len, path, progress, immutable)
     }
 
     fn open_from_file(
@@ -621,6 +909,7 @@ impl LargeMmapFile {
         raw_len: u64,
         path: &Path,
         progress: Option<&LoadProgress>,
+        immutable: bool,
     ) -> Result<Option<Self>> {
         if let Some(p) = progress {
             if p.is_cancelled() {
@@ -628,115 +917,82 @@ impl LargeMmapFile {
             }
             p.set_phase(LoadPhase::Indexing);
         }
-        #[cfg(target_os = "windows")]
-        let mapping = WindowsMmap::from_file(file, raw_len, path)?;
-        #[cfg(not(target_os = "windows"))]
-        let bytes = {
-            use std::io::Seek;
-            let _ = raw_len;
-            let mut file = file;
-            file.seek(io::SeekFrom::Start(0))?;
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)
-                .with_context(|| format!("read {}", path.display()))?;
-            buf
-        };
-
-        #[cfg(target_os = "windows")]
-        let slice = mapping.as_bytes();
-        #[cfg(not(target_os = "windows"))]
-        let slice = bytes.as_slice();
+        let backing = FileBacking::from_file(file, raw_len, path, immutable)?;
+        let byte_len = backing.len();
 
         if let Some(p) = progress {
-            p.set_total(slice.len() as u64);
+            p.set_total(byte_len as u64);
         }
 
-        let (mut encoding, bom_len) = detect_large_encoding(slice);
-        let mut undecided = (encoding == Encoding::Utf8).then_some(0);
+        let head_len = byte_len.min(65536);
+        let mut head_buf = Vec::new();
+        let head = match &backing {
+            #[cfg(target_os = "windows")]
+            FileBacking::Mmap(m) => &m.as_bytes()[..head_len],
+            FileBacking::File { .. } => {
+                head_buf.resize(head_len, 0);
+                let n = backing
+                    .read_checked(0, &mut head_buf)
+                    .with_context(|| format!("read {}", path.display()))?;
+                head_buf.truncate(n);
+                &head_buf[..]
+            }
+        };
 
-        let mut pos = bom_len.min(slice.len());
-        let mut sparse_offsets = Vec::with_capacity((slice.len() / 4096).clamp(1, 1_048_576));
-        sparse_offsets.push(pos);
-        let mut line_idx = 0usize;
-        let mut lf_count = 0usize;
-        let mut crlf_count = 0usize;
-        let mut max_line_bytes = 0usize;
+        let (encoding, bom_len) = detect_encoding(head, head.len() == byte_len);
+        let undecided = encoding == Encoding::Utf8
+            && head.len() < byte_len
+            && ascii_prefix(head, false).is_some();
 
         // Bound cancellation latency even for a single line spanning the entire file.
         const BLOCK: usize = 1024 * 1024;
-        for (index, block) in slice[bom_len..].chunks(BLOCK).enumerate() {
-            let base = bom_len + index * BLOCK;
-            // UTF-8 and GB18030 share ASCII line breaks. Refine the encoding
-            // during indexing, retaining a split first character by offset only.
-            if let Some(start) = undecided {
-                let end = base + block.len();
-                let sample = &slice[start..end];
-                let done = end == slice.len();
-                undecided = ascii_prefix(sample, done).map(|len| start + len);
-                if undecided.is_none() {
-                    encoding = detect_narrow(sample, done);
-                }
-            }
-            let mut record = |start: usize, next: usize| {
-                let line = strip_trailing_cr(&slice[pos..start], encoding);
-                if line.len() < start - pos {
-                    crlf_count += 1;
-                } else {
-                    lf_count += 1;
-                }
-                max_line_bytes = max_line_bytes.max(line.len());
-                pos = next;
-                line_idx += 1;
-                if line_idx.is_multiple_of(SPARSE_STRIDE) {
-                    sparse_offsets.push(next);
-                }
-                line_idx.is_multiple_of(4096) && report_cancelled(progress, next)
-            };
-            match encoding {
-                Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Gb18030 | Encoding::Gbk => {
-                    for offset in memchr::memchr_iter(b'\n', block) {
-                        if record(base + offset, base + offset + 1) {
-                            return Ok(None);
-                        }
-                    }
-                }
-                Encoding::Utf16Le | Encoding::Utf16Be => {
-                    // BLOCK is even and the first block starts immediately after the BOM.
-                    let mut from = 0;
-                    while let Some((start, next)) = find_next_newline(block, from, encoding, 0) {
-                        if record(base + start, base + next) {
-                            return Ok(None);
-                        }
-                        from = next;
+        let mut indexer = LineIndexer::new(byte_len, bom_len, encoding, undecided);
+        let bom_start = bom_len.min(byte_len);
+
+        match &backing {
+            #[cfg(target_os = "windows")]
+            FileBacking::Mmap(m) => {
+                let slice = m.as_bytes();
+                for (index, block) in slice[bom_start..].chunks(BLOCK).enumerate() {
+                    let base = bom_start + index * BLOCK;
+                    let done = base + block.len() == byte_len;
+                    if indexer.feed(base, block, done, progress) {
+                        return Ok(None);
                     }
                 }
             }
-            if report_cancelled(progress, base + block.len()) {
-                return Ok(None);
+            FileBacking::File { .. } => {
+                let mut buf = vec![0u8; BLOCK];
+                let mut base = bom_start;
+                while base < byte_len {
+                    let want = (byte_len - base).min(BLOCK);
+                    let n = backing
+                        .read_checked(base, &mut buf[..want])
+                        .with_context(|| format!("read {}", path.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    let done = base + n == byte_len;
+                    if indexer.feed(base, &buf[..n], done, progress) {
+                        return Ok(None);
+                    }
+                    base += n;
+                }
             }
         }
-        let tail_slice = strip_trailing_cr(&slice[pos..], encoding);
-        max_line_bytes = max_line_bytes.max(tail_slice.len());
+
+        let (sparse_offsets, total_lines, encoding, line_ending, max_line_bytes) =
+            indexer.finish(byte_len);
         if let Some(p) = progress {
             if p.is_cancelled() {
                 return Ok(None);
             }
-            p.set_processed(slice.len() as u64);
+            p.set_processed(byte_len as u64);
             p.set_phase(LoadPhase::Done);
         }
 
-        let total_lines = line_idx + 1;
-        let line_ending = if crlf_count > 0 && crlf_count * 2 >= (crlf_count + lf_count) {
-            LineEnding::CrLf
-        } else {
-            LineEnding::Lf
-        };
-
         Ok(Some(Self {
-            #[cfg(target_os = "windows")]
-            mapping,
-            #[cfg(not(target_os = "windows"))]
-            bytes,
+            backing,
             sparse_offsets,
             total_lines,
             encoding,
@@ -747,19 +1003,8 @@ impl LargeMmapFile {
         }))
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        #[cfg(target_os = "windows")]
-        {
-            self.mapping.as_bytes()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            self.bytes.as_slice()
-        }
-    }
-
     pub fn byte_len(&self) -> usize {
-        self.as_bytes().len()
+        self.backing.len()
     }
 
     pub fn line_count(&self) -> usize {
@@ -782,7 +1027,7 @@ impl LargeMmapFile {
         if line >= self.total_lines {
             return String::new();
         }
-        let data = self.as_bytes();
+        let byte_len = self.backing.len();
         let bucket = line / SPARSE_STRIDE;
         let mut cur_line = bucket * SPARSE_STRIDE;
         let mut pos = self
@@ -790,106 +1035,171 @@ impl LargeMmapFile {
             .get(bucket)
             .copied()
             .unwrap_or(self.bom_len)
-            .min(data.len());
+            .min(byte_len);
         if let Ok(guard) = self.last_cursor.lock()
             && let Some((cached_line, cached_pos)) = *guard
             && cached_line >= cur_line
             && cached_line <= line
-            && cached_pos <= data.len()
+            && cached_pos <= byte_len
         {
             cur_line = cached_line;
             pos = cached_pos;
         }
-        while cur_line < line {
-            let Some((_, next_pos)) = find_next_newline(data, pos, self.encoding, self.bom_len)
-            else {
-                return String::new();
-            };
-            pos = next_pos;
-            cur_line += 1;
-        }
-        let next_nl = find_next_newline(data, pos, self.encoding, self.bom_len);
-        let end = next_nl.map_or(data.len(), |(nl, _)| nl);
-        if let Ok(mut guard) = self.last_cursor.lock() {
-            *guard = Some(match next_nl {
-                Some((_, next_pos)) => (line + 1, next_pos),
-                None => (line, pos),
-            });
-        }
-        let slice = strip_trailing_cr(&data[pos..end], self.encoding);
-
-        // Cap single pathological minified lines so UI layout never stalls.
-        const MAX_LINE_BYTES: usize = 8192;
-        match self.encoding {
-            Encoding::Utf8 | Encoding::Utf8Bom => {
-                if slice.len() > MAX_LINE_BYTES {
-                    let mut cut = MAX_LINE_BYTES;
-                    let mut steps = 0usize;
-                    while cut > 0 && steps < 3 && (slice[cut] & 0xC0) == 0x80 {
-                        cut -= 1;
-                        steps += 1;
-                    }
-                    let mut out = String::from_utf8_lossy(&slice[..cut]).into_owned();
-                    trim_dangling_joiner(&mut out);
-                    out.push_str(" ...");
-                    return out;
+        match &self.backing {
+            #[cfg(target_os = "windows")]
+            FileBacking::Mmap(m) => {
+                let data = m.as_bytes();
+                while cur_line < line {
+                    let Some((_, next_pos)) =
+                        find_next_newline(data, pos, self.encoding, self.bom_len)
+                    else {
+                        return String::new();
+                    };
+                    pos = next_pos;
+                    cur_line += 1;
                 }
-                String::from_utf8_lossy(slice).into_owned()
+                let next_nl = find_next_newline(data, pos, self.encoding, self.bom_len);
+                let end = next_nl.map_or(data.len(), |(nl, _)| nl);
+                if let Ok(mut guard) = self.last_cursor.lock() {
+                    *guard = Some(match next_nl {
+                        Some((_, next_pos)) => (line + 1, next_pos),
+                        None => (line, pos),
+                    });
+                }
+                let slice = strip_trailing_cr(&data[pos..end], self.encoding);
+                decode_line_slice(slice, self.encoding)
             }
-            Encoding::Utf16Le | Encoding::Utf16Be => {
-                let be = matches!(self.encoding, Encoding::Utf16Be);
-                if slice.len() > MAX_LINE_BYTES {
-                    let mut cut = MAX_LINE_BYTES & !1;
-                    if cut >= 2 {
-                        let last_cu = if be {
-                            u16::from_be_bytes([slice[cut - 2], slice[cut - 1]])
-                        } else {
-                            u16::from_le_bytes([slice[cut - 2], slice[cut - 1]])
+            FileBacking::File { file, len } => {
+                const SCAN_CHUNK: usize = 64 * 1024;
+                const MAX_LINE_BYTES: usize = 8192;
+                let mut scan_buf = vec![0u8; SCAN_CHUNK];
+                while cur_line < line {
+                    let want = (*len - pos).min(SCAN_CHUNK);
+                    if want == 0 {
+                        return String::new();
+                    }
+                    let n = read_file_positional(file, pos as u64, &mut scan_buf[..want]);
+                    if n == 0 {
+                        return String::new();
+                    }
+                    let chunk = &scan_buf[..n];
+                    let mut from = 0usize;
+                    while cur_line < line {
+                        let Some((_, next)) = find_next_newline(chunk, from, self.encoding, 0)
+                        else {
+                            break;
                         };
-                        if (0xD800..=0xDBFF).contains(&last_cu) {
-                            cut -= 2;
-                        }
+                        from = next;
+                        cur_line += 1;
                     }
-                    let (mut out, _) = decode_utf16_bytes(&slice[..cut], be);
-                    trim_dangling_joiner(&mut out);
-                    out.push_str(" ...");
-                    return out;
+                    if cur_line == line {
+                        pos += from;
+                        break;
+                    }
+                    // Preserve an odd trailing byte when scanning UTF-16 so newlines cannot split.
+                    if matches!(self.encoding, Encoding::Utf16Le | Encoding::Utf16Be)
+                        && n % 2 == 1
+                        && pos + n < *len
+                    {
+                        pos += n - 1;
+                    } else {
+                        pos += n;
+                    }
                 }
-                decode_utf16_bytes(slice, be).0
-            }
-            Encoding::Gb18030 | Encoding::Gbk => {
-                let enc = if self.encoding == Encoding::Gbk {
-                    encoding_rs::GBK
-                } else {
-                    GB18030
+                let read_cap = (*len - pos).min(MAX_LINE_BYTES + 4);
+                let mut line_buf = vec![0u8; read_cap];
+                let n = read_file_positional(file, pos as u64, &mut line_buf);
+                let buf = &line_buf[..n];
+                let next_nl = find_next_newline(buf, 0, self.encoding, 0);
+                if let Ok(mut guard) = self.last_cursor.lock() {
+                    *guard = Some(match next_nl {
+                        Some((_, next)) => (line + 1, pos + next),
+                        None => (line, pos),
+                    });
+                }
+                let slice = match next_nl {
+                    Some((nl, _)) => strip_trailing_cr(&buf[..nl], self.encoding),
+                    None if pos + n >= *len => strip_trailing_cr(buf, self.encoding),
+                    None => &buf[..n.min(MAX_LINE_BYTES + 1)],
                 };
-                if slice.len() > MAX_LINE_BYTES {
-                    let mut dec = enc.new_decoder_without_bom_handling();
-                    let cap = dec
-                        .max_utf8_buffer_length(MAX_LINE_BYTES)
-                        .unwrap_or(MAX_LINE_BYTES * 3);
-                    let mut out = String::with_capacity(cap.saturating_add(4));
-                    let mut offset = 0usize;
-                    while offset < MAX_LINE_BYTES {
-                        let (res, read, _) =
-                            dec.decode_to_string(&slice[offset..MAX_LINE_BYTES], &mut out, false);
-                        offset += read;
-                        match res {
-                            encoding_rs::CoderResult::InputEmpty => break,
-                            encoding_rs::CoderResult::OutputFull => {
-                                if read == 0 && out.capacity() - out.len() >= 16 {
-                                    break;
-                                }
-                                out.reserve(1024);
+                decode_line_slice(slice, self.encoding)
+            }
+        }
+    }
+}
+
+fn decode_line_slice(slice: &[u8], encoding: Encoding) -> String {
+    // Cap single pathological minified lines so UI layout never stalls.
+    const MAX_LINE_BYTES: usize = 8192;
+    match encoding {
+        Encoding::Utf8 | Encoding::Utf8Bom => {
+            if slice.len() > MAX_LINE_BYTES {
+                let mut cut = MAX_LINE_BYTES;
+                let mut steps = 0usize;
+                while cut > 0 && steps < 3 && (slice[cut] & 0xC0) == 0x80 {
+                    cut -= 1;
+                    steps += 1;
+                }
+                let mut out = String::from_utf8_lossy(&slice[..cut]).into_owned();
+                trim_dangling_joiner(&mut out);
+                out.push_str(" ...");
+                return out;
+            }
+            String::from_utf8_lossy(slice).into_owned()
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let be = matches!(encoding, Encoding::Utf16Be);
+            if slice.len() > MAX_LINE_BYTES {
+                let mut cut = MAX_LINE_BYTES & !1;
+                if cut >= 2 {
+                    let last_cu = if be {
+                        u16::from_be_bytes([slice[cut - 2], slice[cut - 1]])
+                    } else {
+                        u16::from_le_bytes([slice[cut - 2], slice[cut - 1]])
+                    };
+                    if (0xD800..=0xDBFF).contains(&last_cu) {
+                        cut -= 2;
+                    }
+                }
+                let (mut out, _) = decode_utf16_bytes(&slice[..cut], be);
+                trim_dangling_joiner(&mut out);
+                out.push_str(" ...");
+                return out;
+            }
+            decode_utf16_bytes(slice, be).0
+        }
+        Encoding::Gb18030 | Encoding::Gbk => {
+            let enc = if encoding == Encoding::Gbk {
+                encoding_rs::GBK
+            } else {
+                GB18030
+            };
+            if slice.len() > MAX_LINE_BYTES {
+                let mut dec = enc.new_decoder_without_bom_handling();
+                let cap = dec
+                    .max_utf8_buffer_length(MAX_LINE_BYTES)
+                    .unwrap_or(MAX_LINE_BYTES * 3);
+                let mut out = String::with_capacity(cap.saturating_add(4));
+                let mut offset = 0usize;
+                while offset < MAX_LINE_BYTES {
+                    let (res, read, _) =
+                        dec.decode_to_string(&slice[offset..MAX_LINE_BYTES], &mut out, false);
+                    offset += read;
+                    match res {
+                        encoding_rs::CoderResult::InputEmpty => break,
+                        encoding_rs::CoderResult::OutputFull => {
+                            if read == 0 && out.capacity() - out.len() >= 16 {
+                                break;
                             }
+                            out.reserve(1024);
                         }
                     }
-                    trim_dangling_joiner(&mut out);
-                    out.push_str(" ...");
-                    return out;
                 }
-                enc.decode_without_bom_handling(slice).0.into_owned()
+                trim_dangling_joiner(&mut out);
+                out.push_str(" ...");
+                return out;
             }
+            enc.decode_without_bom_handling(slice).0.into_owned()
         }
     }
 }
@@ -908,16 +1218,11 @@ fn report_cancelled(progress: Option<&LoadProgress>, bytes: usize) -> bool {
     })
 }
 
-fn detect_large_encoding(slice: &[u8]) -> (Encoding, usize) {
-    let size = slice.len().min(65536);
-    detect_encoding(&slice[..size], size == slice.len())
-}
-
 fn detect_encoding(slice: &[u8], is_eof: bool) -> (Encoding, usize) {
     if slice.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return (Encoding::Utf8Bom, 3);
     }
-    if slice.starts_with(&[0xFF, 0xFE]) {
+    if slice.starts_with(&[0xFF, 0xFE]) && !slice.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
         return (Encoding::Utf16Le, 2);
     }
     if slice.starts_with(&[0xFE, 0xFF]) {
@@ -1032,6 +1337,139 @@ fn strip_trailing_cr(slice: &[u8], encoding: Encoding) -> &[u8] {
     }
 }
 
+pub(crate) enum FileBacking {
+    #[cfg(target_os = "windows")]
+    Mmap(WindowsMmap),
+    File {
+        file: File,
+        len: usize,
+    },
+}
+
+impl FileBacking {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let (file, immutable) = open_shared_read(path)?;
+        let raw_len = file.metadata()?.len();
+        Self::from_file(file, raw_len, path, immutable)
+    }
+
+    pub(crate) fn from_file(
+        file: File,
+        raw_len: u64,
+        path: &Path,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] immutable: bool,
+    ) -> Result<Self> {
+        let len = usize::try_from(raw_len).with_context(|| {
+            format!(
+                "file too large to index ({raw_len} bytes): {}",
+                path.display()
+            )
+        })?;
+        #[cfg(target_os = "windows")]
+        if immutable {
+            return Ok(Self::Mmap(WindowsMmap::from_file(file, raw_len, path)?));
+        }
+        Ok(Self::File { file, len })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::Mmap(m) => m.as_bytes().len(),
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    /// Reads up to `buf.len()` bytes starting at `offset` into `buf` without
+    /// faulting on concurrent truncation or allocating unbounded memory.
+    pub(crate) fn read_into<'a>(&self, offset: usize, buf: &'a mut [u8]) -> &'a [u8] {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::Mmap(m) => {
+                let data = m.as_bytes();
+                let Some(src) = data.get(offset..) else {
+                    return &[];
+                };
+                let n = src.len().min(buf.len());
+                buf[..n].copy_from_slice(&src[..n]);
+                &buf[..n]
+            }
+            Self::File { file, len } => {
+                if offset >= *len || buf.is_empty() {
+                    return &[];
+                }
+                let want = buf.len().min(*len - offset);
+                let n = read_file_positional(file, offset as u64, &mut buf[..want]);
+                &buf[..n]
+            }
+        }
+    }
+
+    fn read_checked(&self, offset: usize, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::Mmap(m) => {
+                let data = m.as_bytes();
+                let Some(src) = data.get(offset..) else {
+                    return Ok(0);
+                };
+                let n = src.len().min(buf.len());
+                buf[..n].copy_from_slice(&src[..n]);
+                Ok(n)
+            }
+            Self::File { file, len } => {
+                if offset >= *len || buf.is_empty() {
+                    return Ok(0);
+                }
+                let want = buf.len().min(*len - offset);
+                read_file_positional_checked(file, offset as u64, &mut buf[..want])
+            }
+        }
+    }
+}
+
+fn read_file_positional_checked(
+    file: &File,
+    mut offset: u64,
+    mut dst: &mut [u8],
+) -> io::Result<usize> {
+    let mut total = 0usize;
+    while !dst.is_empty() {
+        #[cfg(target_os = "windows")]
+        let read = {
+            use std::os::windows::fs::FileExt;
+            file.seek_read(dst, offset)
+        };
+        #[cfg(unix)]
+        let read = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(dst, offset)
+        };
+        #[cfg(not(any(target_os = "windows", unix)))]
+        let read = {
+            use std::io::Seek;
+            let mut f = file;
+            f.seek(io::SeekFrom::Start(offset))?;
+            f.read(dst)
+        };
+        match read {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                offset = offset.saturating_add(n as u64);
+                dst = &mut dst[n..];
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+fn read_file_positional(file: &File, offset: u64, dst: &mut [u8]) -> usize {
+    read_file_positional_checked(file, offset, dst).unwrap_or(0)
+}
+
 #[cfg(target_os = "windows")]
 pub(crate) struct WindowsMmap {
     _file: File,
@@ -1045,32 +1483,73 @@ unsafe impl Send for WindowsMmap {}
 #[cfg(target_os = "windows")]
 unsafe impl Sync for WindowsMmap {}
 
-fn open_shared_read(path: &Path) -> Result<File> {
+#[cfg(target_os = "windows")]
+fn is_local_fixed_drive(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+    use windows::core::PCWSTR;
+    const DRIVE_FIXED: u32 = 3;
+
+    let abs = if path.is_absolute() {
+        Cow::Borrowed(path)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => Cow::Owned(cwd.join(path)),
+            Err(_) => return false,
+        }
+    };
+    let wide: Vec<u16> = abs
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut root = vec![0u16; wide.len().max(260) + 4];
+    let ok = unsafe { GetVolumePathNameW(PCWSTR::from_raw(wide.as_ptr()), &mut root) };
+    if ok.is_err() {
+        return false;
+    }
+    unsafe { GetDriveTypeW(PCWSTR::from_raw(root.as_ptr())) == DRIVE_FIXED }
+}
+
+/// Opens `path` for reading. On Windows, returns `(file, immutable)`: for local fixed drives,
+/// it first omits `FILE_SHARE_WRITE` so memory-mapped `&[u8]` views cannot alias live writers;
+/// on sharing violation (actively written logs) or remote/removable drives, it falls back to
+/// full read+write+delete sharing with `immutable = false` so callers use positional reads.
+fn open_shared_read(path: &Path) -> Result<(File, bool)> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Keep standard Windows read+write+delete sharing so active log files remain viewable.
+        use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        const FILE_SHARE_READ_DELETE: u32 = 0x1 | 0x4;
         const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
-        OpenOptions::new()
+
+        if is_local_fixed_drive(path) {
+            match OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ_DELETE)
+                .open(path)
+            {
+                Ok(file) => return Ok((file, true)),
+                Err(err) if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {}
+                Err(err) => return Err(err).with_context(|| format!("open {}", path.display())),
+            }
+        }
+        let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ_WRITE_DELETE)
             .open(path)
-            .with_context(|| format!("open {}", path.display()))
+            .with_context(|| format!("open {}", path.display()))?;
+        Ok((file, false))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        File::open(path).with_context(|| format!("open {}", path.display()))
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        Ok((file, false))
     }
 }
 
 #[cfg(target_os = "windows")]
 impl WindowsMmap {
-    pub(crate) fn open(path: &Path) -> Result<Self> {
-        let file = open_shared_read(path)?;
-        let raw_len = file.metadata()?.len();
-        Self::from_file(file, raw_len, path)
-    }
-
     pub(crate) fn from_file(file: File, raw_len: u64, path: &Path) -> Result<Self> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
@@ -1078,12 +1557,13 @@ impl WindowsMmap {
             CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
         };
 
-        let len = usize::try_from(raw_len).with_context(|| {
+        isize::try_from(raw_len).with_context(|| {
             format!(
                 "file too large to map ({raw_len} bytes): {}",
                 path.display()
             )
         })?;
+        let len = raw_len as usize;
         if len == 0 {
             return Ok(Self {
                 _file: file,
@@ -1097,12 +1577,14 @@ impl WindowsMmap {
             CreateFileMappingW(handle, None, PAGE_READONLY, 0, 0, None)
                 .with_context(|| format!("CreateFileMappingW failed for {}", path.display()))?
         };
-        let view = unsafe { MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, 0) };
+        let view = unsafe { MapViewOfFile(mapping_handle, FILE_MAP_READ, 0, 0, len) };
         if view.Value.is_null() {
+            let err = io::Error::last_os_error();
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(mapping_handle);
             }
-            anyhow::bail!("MapViewOfFile failed for {}", path.display());
+            return Err(err)
+                .with_context(|| format!("MapViewOfFile failed for {}", path.display()));
         }
         Ok(Self {
             _file: file,
@@ -1112,19 +1594,16 @@ impl WindowsMmap {
         })
     }
 
-    /// Returns the mapped view as a byte slice.
+    /// Returns the immutable mapped view as a byte slice.
     ///
-    /// # Safety / External Mutation Invariant
-    /// Read-only viewing of active log files intentionally allows `FILE_SHARE_WRITE`.
-    /// Callers rely on `LargeMmapFile` never mutating through this view and bounds-checking
-    /// offsets against `self.len` (which is fixed at `open()` time via `usize::try_from`),
-    /// assuming external writers do not truncate the file below `self.len` during viewing.
+    /// Only constructed from handles on local fixed drives opened without `FILE_SHARE_WRITE`,
+    /// guaranteeing no writer can mutate or truncate the mapped bytes for the lifetime of `self`.
     pub(crate) fn as_bytes(&self) -> &[u8] {
         if self.len == 0 || self.ptr.is_null() {
             &[]
         } else {
             // SAFETY: `self.ptr` is a valid non-null read-only `MapViewOfFile` base
-            // for `self.len` bytes, owned for the lifetime of `self`.
+            // for `self.len` bytes (checked via `isize::try_from`), owned for the lifetime of `self`.
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
     }
@@ -1159,6 +1638,7 @@ enum Prepared {
         file: File,
         byte_len: usize,
         prefix: Vec<u8>,
+        immutable: bool,
     },
     Large(LargeMmapFile),
     Extracted(ExtractedDocument),
@@ -1177,7 +1657,7 @@ fn prepare_file_inner(
         }
         p.set_phase(LoadPhase::Inspecting);
     }
-    let mut file = open_shared_read(path)?;
+    let (mut file, immutable) = open_shared_read(path)?;
     let raw_len = file.metadata()?.len();
     if let Some(p) = progress {
         p.set_total(raw_len);
@@ -1215,7 +1695,7 @@ fn prepare_file_inner(
     }
     let byte_len = usize::try_from(raw_len).unwrap_or(usize::MAX);
     if editable_limit == 0 || byte_len > editable_limit.min(LARGE_FILE_READ_ONLY_BYTES) {
-        return match LargeMmapFile::open_from_file(file, raw_len, path, progress)? {
+        return match LargeMmapFile::open_from_file(file, raw_len, path, progress, immutable)? {
             Some(mmap) => Ok(Prepared::Large(mmap)),
             None => Ok(Prepared::Cancelled),
         };
@@ -1230,17 +1710,19 @@ fn prepare_file_inner(
         file,
         byte_len,
         prefix,
+        immutable,
     })
 }
 
 pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> Result<LoadedFile> {
-    let (mut file, byte_len, prefix) =
+    let (mut file, byte_len, prefix, immutable) =
         match prepare_file_inner(path, progress, LARGE_FILE_READ_ONLY_BYTES)? {
             Prepared::Text {
                 file,
                 byte_len,
                 prefix,
-            } => (file, byte_len, prefix),
+                immutable,
+            } => (file, byte_len, prefix, immutable),
             Prepared::Extracted(doc) => return Ok(LoadedFile::ExtractedText(doc)),
             Prepared::Unsupported(info) => return Ok(LoadedFile::Unsupported(info)),
             Prepared::Large(file) => return Ok(LoadedFile::LargeReadOnly(file)),
@@ -1250,11 +1732,28 @@ pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> 
     raw.extend_from_slice(&prefix);
     const CHUNK: usize = 256 * 1024;
     loop {
+        if raw.len() >= LARGE_FILE_READ_ONLY_BYTES {
+            let mut probe = [0u8; 1];
+            let extra = file
+                .read(&mut probe)
+                .with_context(|| format!("read {}", path.display()))?;
+            if extra > 0 {
+                let new_len = file.metadata()?.len().max((raw.len() + extra) as u64);
+                return match LargeMmapFile::open_from_file(
+                    file, new_len, path, progress, immutable,
+                )? {
+                    Some(mmap) => Ok(LoadedFile::LargeReadOnly(mmap)),
+                    None => Ok(LoadedFile::Cancelled),
+                };
+            }
+            break;
+        }
         let take_len = if raw.len() < CHUNK {
             CHUNK - raw.len()
         } else {
             CHUNK
-        };
+        }
+        .min(LARGE_FILE_READ_ONLY_BYTES - raw.len());
         let count = Read::by_ref(&mut file)
             .take(take_len as u64)
             .read_to_end(&mut raw)
@@ -1286,10 +1785,44 @@ pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> 
             encoding = detect_narrow(&raw[start..end], end == raw.len());
         }
     }
-    let (mut decoded, lossy) = decode_block(&mut stream_decoder(encoding), &raw[skip..], true);
-    let line_ending = detect_line_ending(&decoded);
-    normalize_crlf_in_place(&mut decoded, &mut false, true);
-    let normalized = decoded;
+    let raw_len = raw.len();
+    if contains_binary_data(&raw[raw_len.min(SNIFF_BYTES_LEN)..], encoding) {
+        if let Some(p) = progress {
+            p.set_phase(LoadPhase::Done);
+        }
+        return Ok(LoadedFile::Unsupported(UnsupportedFileInfo {
+            kind: UnsupportedKind::Binary,
+            container: ContainerHint::BinaryBytes,
+            extension: path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase(),
+            byte_len: raw_len as u64,
+            header_hex: format_header_hex(&raw[..raw_len.min(16)]),
+        }));
+    }
+    let (mut decoded, lossy) = if encoding == Encoding::Utf8 && skip == 0 {
+        match String::from_utf8(raw) {
+            Ok(s) => (s, false),
+            Err(err) => {
+                let raw = err.into_bytes();
+                decode_block(&mut stream_decoder(encoding), &raw, true)
+            }
+        }
+    } else if encoding == Encoding::Utf8Bom && skip == 3 {
+        if std::str::from_utf8(&raw[3..]).is_ok() {
+            raw.drain(..3);
+            // SAFETY: We just verified `&raw[3..]` is valid UTF-8 before draining the 3-byte BOM.
+            (unsafe { String::from_utf8_unchecked(raw) }, false)
+        } else {
+            decode_block(&mut stream_decoder(encoding), &raw[3..], true)
+        }
+    } else {
+        decode_block(&mut stream_decoder(encoding), &raw[skip..], true)
+    };
+    let (crlf, lf) = normalize_crlf_in_place_counts(&mut decoded, &mut false, true);
+    let line_ending = line_ending_from_counts(crlf, lf);
     if let Some(p) = progress {
         if p.is_cancelled() {
             return Ok(LoadedFile::Cancelled);
@@ -1297,10 +1830,10 @@ pub fn load_file_with_progress(path: &Path, progress: Option<&LoadProgress>) -> 
         p.set_phase(LoadPhase::Done);
     }
     Ok(LoadedFile::Editable {
-        text: normalized,
+        text: decoded,
         encoding,
         line_ending,
-        byte_len: raw.len(),
+        byte_len: raw_len,
         lossy,
     })
 }
@@ -1321,7 +1854,9 @@ pub fn decode_bytes_checked(raw: &[u8]) -> (String, Encoding, bool) {
             ),
         };
     }
-    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+    if !raw.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        && let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE])
+    {
         let (text, lossy) = decode_utf16_bytes(rest, false);
         return (text, Encoding::Utf16Le, lossy);
     }
@@ -1393,6 +1928,17 @@ pub(crate) fn detect_bomless_utf16(raw: &[u8], partial: bool) -> Option<Encoding
         (Encoding::Utf16Le, u16::from_le_bytes)
     } else if even > odd * 4 {
         (Encoding::Utf16Be, u16::from_be_bytes)
+    } else if even > 0 && odd > 0 && pairs.len() >= 2 {
+        let trim_tail = partial || sample.len() < raw.len();
+        let le = score_utf16_candidate(pairs, trim_tail, u16::from_le_bytes);
+        let be = score_utf16_candidate(pairs, trim_tail, u16::from_be_bytes);
+        return match (le, be) {
+            (Some(ls), Some(bs)) if ls > bs => Some(Encoding::Utf16Le),
+            (Some(ls), Some(bs)) if bs > ls => Some(Encoding::Utf16Be),
+            (Some(_), None) => Some(Encoding::Utf16Le),
+            (None, Some(_)) => Some(Encoding::Utf16Be),
+            _ => None,
+        };
     } else {
         return None;
     };
@@ -1427,6 +1973,63 @@ pub(crate) fn detect_bomless_utf16(raw: &[u8], partial: bool) -> Option<Encoding
         return None;
     }
     (controls * 100 <= pairs.len() * 5).then_some(encoding)
+}
+
+fn score_utf16_candidate(
+    pairs: &[[u8; 2]],
+    trim_tail_surrogate: bool,
+    decode: fn([u8; 2]) -> u16,
+) -> Option<usize> {
+    let mut units = pairs.iter().copied().map(decode);
+    if trim_tail_surrogate
+        && pairs
+            .last()
+            .is_some_and(|&pair| (0xd800..=0xdbff).contains(&decode(pair)))
+    {
+        units.next_back();
+    }
+    let mut total = 0usize;
+    let mut controls = 0usize;
+    let mut printable = 0usize;
+    let mut cjk = 0usize;
+    let mut ascii_printable = 0usize;
+    let mut has_line_break = false;
+    for ch in char::decode_utf16(units) {
+        let ch = ch.ok()?;
+        total += 1;
+        match ch {
+            '\0' | '\u{fffe}' | '\u{ffff}' => return None,
+            '\n' | '\r' => {
+                has_line_break = true;
+                printable += 1;
+            }
+            '\t' => printable += 1,
+            c if c.is_control() => controls += 1,
+            '\u{0020}'..='\u{007e}' => {
+                printable += 1;
+                ascii_printable += 1;
+            }
+            '\u{3000}'..='\u{303f}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}' => {
+                printable += 1;
+                cjk += 1;
+            }
+            '\u{3400}'..='\u{4dbf}' | '\u{20000}'..='\u{2ffff}' => {
+                printable += 1;
+                cjk += 1;
+            }
+            c if !('\u{e000}'..='\u{f8ff}').contains(&c) => printable += 1,
+            _ => {}
+        }
+    }
+    if total < 2
+        || !has_line_break
+        || controls * 100 > total * 5
+        || printable * 10 < total * 9
+        || (cjk == 0 && ascii_printable * 2 < total)
+    {
+        return None;
+    }
+    Some(cjk * 2 + ascii_printable + 4)
 }
 
 /// Marker embedded in `io::Error` messages when text contains characters that
@@ -1484,11 +2087,19 @@ pub fn text_is_representable_in(text: &str, encoding: Encoding) -> bool {
     text_chunks_are_representable_in([text], encoding)
 }
 
-pub fn encode_bytes(text: &str, encoding: Encoding, line_ending: LineEnding) -> Vec<u8> {
+pub fn try_encode_bytes(
+    text: &str,
+    encoding: Encoding,
+    line_ending: LineEnding,
+) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
-    write_encoded_chunks(&mut bytes, [text], encoding, line_ending)
-        .expect("writing to a Vec cannot fail");
-    bytes
+    write_encoded_chunks(&mut bytes, [text], encoding, line_ending)?;
+    Ok(bytes)
+}
+
+pub fn encode_bytes(text: &str, encoding: Encoding, line_ending: LineEnding) -> Vec<u8> {
+    try_encode_bytes(text, encoding, line_ending)
+        .expect("text contains characters unrepresentable in target encoding")
 }
 
 fn write_encoded_chunks<'a>(
@@ -1674,6 +2285,56 @@ pub fn save_file_atomic_chunks<'a>(
     save_file_atomic_chunks_checked(path, chunks, encoding, line_ending, None)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: std::time::SystemTime,
+    #[cfg(target_os = "windows")]
+    pub volume_serial: u32,
+    #[cfg(target_os = "windows")]
+    pub file_index: u64,
+}
+
+/// Captures file size, modification time, and (on Windows) volume serial + file index
+/// so checked saves detect same-length/same-mtime replacements and swapped files.
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let file = File::open(path).ok()?;
+        let meta = file.metadata().ok()?;
+        let modified = meta.modified().ok()?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe {
+            GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).ok()?;
+        }
+        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some(FileStamp {
+            len: meta.len(),
+            modified,
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let meta = fs::metadata(path).ok()?;
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+        })
+    }
+}
+
+enum ExpectedStamp {
+    Legacy((u64, std::time::SystemTime)),
+    Full(FileStamp),
+}
+
 /// As above, optionally rechecking the target's (byte length, modification time)
 /// after writing the temporary file and immediately before replacing the target.
 pub fn save_file_atomic_chunks_checked<'a>(
@@ -1683,7 +2344,23 @@ pub fn save_file_atomic_chunks_checked<'a>(
     line_ending: LineEnding,
     expected: Option<(u64, std::time::SystemTime)>,
 ) -> Result<()> {
-    write_atomic(path, "nib-tmp", expected, |file| {
+    write_atomic(
+        path,
+        "nib-tmp",
+        expected.map(ExpectedStamp::Legacy),
+        |file| write_encoded_chunks(file, chunks, encoding, line_ending),
+    )
+}
+
+/// As above, rechecking the full `FileStamp` (including Windows file identity when available).
+pub fn save_file_atomic_chunks_checked_stamp<'a>(
+    path: &Path,
+    chunks: impl IntoIterator<Item = &'a str>,
+    encoding: Encoding,
+    line_ending: LineEnding,
+    expected: Option<FileStamp>,
+) -> Result<()> {
+    write_atomic(path, "nib-tmp", expected.map(ExpectedStamp::Full), |file| {
         write_encoded_chunks(file, chunks, encoding, line_ending)
     })
 }
@@ -1692,10 +2369,65 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], tag: &str) -> Result
     write_atomic(path, tag, None, |file| file.write_all(bytes))
 }
 
+#[cfg(target_os = "windows")]
+fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+        WIN32_ERROR,
+    };
+    use windows::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+    use windows::core::PCWSTR;
+
+    const fn hresult_from_win32(err: WIN32_ERROR) -> i32 {
+        ((err.0 & 0xFFFF) | 0x8007_0000) as i32
+    }
+
+    let target_w: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let tmp_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let res = unsafe {
+        ReplaceFileW(
+            PCWSTR::from_raw(target_w.as_ptr()),
+            PCWSTR::from_raw(tmp_w.as_ptr()),
+            PCWSTR::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            None,
+            None,
+        )
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let code = err.code().0;
+            if code == hresult_from_win32(ERROR_FILE_NOT_FOUND)
+                || code == hresult_from_win32(ERROR_PATH_NOT_FOUND)
+                || code == hresult_from_win32(ERROR_NOT_SUPPORTED)
+                || code == hresult_from_win32(ERROR_INVALID_FUNCTION)
+            {
+                fs::rename(tmp, target)
+                    .with_context(|| format!("rename {} -> {}", tmp.display(), target.display()))
+            } else if (code as u32) & 0xFFFF_0000 == 0x8007_0000 {
+                Err(io::Error::from_raw_os_error(code & 0xFFFF))
+                    .with_context(|| format!("replace {}", target.display()))
+            } else {
+                Err(err).with_context(|| format!("replace {}", target.display()))
+            }
+        }
+    }
+}
+
 fn write_atomic(
     path: &Path,
-    tag: &str,
-    expected: Option<(u64, std::time::SystemTime)>,
+    _tag: &str,
+    expected: Option<ExpectedStamp>,
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> Result<()> {
     let target = match fs::symlink_metadata(path) {
@@ -1712,14 +2444,13 @@ fn write_atomic(
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
-    let base_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("nib");
     let pid = std::process::id();
 
     let mut tmp_path = None;
     let mut tmp_file = None;
     for _ in 0..64 {
         let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!("{base_name}.{tag}.{pid}.{seq}"));
+        let candidate = parent.join(format!(".nib.{pid}.{seq}.tmp"));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1747,17 +2478,46 @@ fn write_atomic(
         let file = writer.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         drop(file);
-        if let Some(stamp) = expected {
-            let meta = fs::metadata(&target)?;
-            if (meta.len(), meta.modified()?) != stamp {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("file changed before save: {}", target.display()),
-                )
-                .into());
+        if let Some(expected) = expected {
+            match expected {
+                ExpectedStamp::Legacy(stamp) => {
+                    let meta = fs::metadata(&target)?;
+                    if (meta.len(), meta.modified()?) != stamp {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("file changed before save: {}", target.display()),
+                        )
+                        .into());
+                    }
+                }
+                ExpectedStamp::Full(stamp) => {
+                    let current = file_stamp(&target).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("target disappeared before save: {}", target.display()),
+                        )
+                    })?;
+                    if current != stamp {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("file changed before save: {}", target.display()),
+                        )
+                        .into());
+                    }
+                }
             }
         }
-        fs::rename(&tmp, &target)?;
+        #[cfg(target_os = "windows")]
+        replace_file_atomic(&tmp, &target)?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            match fs::metadata(&target) {
+                Ok(meta) => fs::set_permissions(&tmp, meta.permissions())?,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+            fs::rename(&tmp, &target)?;
+        }
         Ok(())
     })();
 
@@ -1765,16 +2525,6 @@ fn write_atomic(
         let _ = fs::remove_file(&tmp);
     }
     write_res
-}
-
-fn detect_line_ending(text: &str) -> LineEnding {
-    let crlf = text.matches("\r\n").count();
-    let lf = text.matches('\n').count();
-    if crlf > 0 && crlf * 2 >= lf {
-        LineEnding::CrLf
-    } else {
-        LineEnding::Lf
-    }
 }
 
 fn ext_in(ext: &str, candidates: &[&str]) -> bool {
@@ -2015,7 +2765,7 @@ mod tests {
         let dir = TempDir::new("hex");
         let path = dir.path().join("hex");
         for (data, rows, tail) in [
-            (b"".as_slice(), 1, ""),
+            (b"".as_slice(), 0, ""),
             (b"\xff", 1, "."),
             (b"0123456789abcdef", 1, "0123456789abcdef"),
             (b"0123456789abcdefZ\0", 2, "Z."),
@@ -2024,11 +2774,16 @@ mod tests {
             let hex = HexInspector::open(&path).unwrap();
             assert_eq!(hex.byte_len(), data.len());
             assert_eq!(hex.row_count(), rows);
-            let last = hex.format_row(rows - 1);
-            assert_eq!(last.ascii, tail);
-            if rows == 2 {
-                assert_eq!(last.offset, "00000010");
-                assert_eq!(last.hex.trim(), "5A 00");
+            if rows > 0 {
+                let last = hex.format_row(rows - 1);
+                assert_eq!(last.ascii, tail);
+                if rows == 2 {
+                    assert_eq!(last.offset, "00000010");
+                    assert_eq!(last.hex.trim(), "5A 00");
+                }
+            } else {
+                assert!(hex.format_row(0).ascii.is_empty());
+                assert!(hex.format_row(0).hex.trim().is_empty());
             }
             for row in [rows, usize::MAX] {
                 assert!(hex.format_row(row).ascii.is_empty());
@@ -2120,6 +2875,201 @@ mod tests {
         let (decoded2, enc2) = decode_bytes(&bom);
         assert_eq!(enc2, Encoding::Utf8Bom);
         assert_eq!(decoded2, src);
+        let gbk = try_encode_bytes(src, Encoding::Gbk, LineEnding::Lf).unwrap();
+        let (decoded_gbk, enc_gbk) = decode_bytes(&gbk);
+        assert_eq!(enc_gbk, Encoding::Gb18030);
+        assert_eq!(decoded_gbk, src);
+        assert!(try_encode_bytes("🚀", Encoding::Gbk, LineEnding::Lf).is_err());
+        assert!(Encoding::PICKER_ALL.contains(&Encoding::Utf16Be));
+    }
+
+    #[test]
+    fn bomless_utf16_with_low_nul_cjk_and_utf32_bom_rejection() {
+        let dir = TempDir::new("u16_cjk_u32");
+        for (enc, text, eol) in [
+            (Encoding::Utf16Le, "第一行：一\n", LineEnding::Lf),
+            (Encoding::Utf16Le, "一丁\r\n", LineEnding::CrLf),
+            (Encoding::Utf16Be, "一\n", LineEnding::Lf),
+        ] {
+            let encoded = encode_bytes(text, enc, eol);
+            let body = &encoded[2..];
+            assert_eq!(detect_bomless_utf16(body, false), Some(enc));
+            let path = dir.path().join("cjk");
+            fs::write(&path, body).unwrap();
+            let LoadedFile::Editable {
+                encoding,
+                text: got,
+                lossy,
+                ..
+            } = load_file(&path).unwrap()
+            else {
+                panic!("expected editable {enc:?}");
+            };
+            assert_eq!(encoding, enc);
+            assert_eq!(got, text.replace("\r\n", "\n"));
+            assert!(!lossy);
+        }
+        let u32_le = b"\xff\xfe\x00\x00A\x00\x00\x00";
+        let (_, enc, lossy) = decode_bytes_checked(u32_le);
+        assert_ne!(enc, Encoding::Utf16Le);
+        assert!(lossy);
+        let u32_path = dir.path().join("u32.txt");
+        fs::write(&u32_path, u32_le).unwrap();
+        assert!(matches!(
+            load_file(&u32_path).unwrap(),
+            LoadedFile::Unsupported(UnsupportedFileInfo {
+                kind: UnsupportedKind::Binary,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn load_file_rejects_late_binary_and_allows_ansi_logs() {
+        let dir = TempDir::new("late_binary_load");
+        let path = dir.path().join("log.txt");
+        let mut mixed = vec![b'x'; SNIFF_BYTES_LEN + 100];
+        mixed.extend_from_slice(&b"\0\x01\x02\xff".repeat(512));
+        fs::write(&path, &mixed).unwrap();
+        assert!(matches!(
+            load_file(&path).unwrap(),
+            LoadedFile::Unsupported(UnsupportedFileInfo {
+                kind: UnsupportedKind::Binary,
+                ..
+            })
+        ));
+
+        let mut ansi = vec![b'a'; SNIFF_BYTES_LEN + 64];
+        ansi.extend_from_slice(&b"\x1b[1;31mERROR\x1b[0m\n".repeat(128));
+        fs::write(&path, &ansi).unwrap();
+        assert!(matches!(
+            load_file(&path).unwrap(),
+            LoadedFile::Editable { .. }
+        ));
+    }
+
+    #[test]
+    fn stream_crlf_split_on_first_chunk_reports_crlf() {
+        let dir = TempDir::new("stream_crlf_split");
+        let path = dir.path().join("split.txt");
+        let mut data = vec![b'a'; STREAM_CHUNK_BYTES - 1];
+        data.extend_from_slice(b"\r\nsecond line");
+        fs::write(&path, &data).unwrap();
+        let rx = spawn_file_stream(path, LoadProgress::new(0));
+        let StreamEvent::Start {
+            line_ending,
+            text: mut actual,
+            received_bytes,
+            done: false,
+            ..
+        } = rx.recv().unwrap()
+        else {
+            panic!("expected Start");
+        };
+        assert_eq!(line_ending, LineEnding::CrLf);
+        assert_eq!(received_bytes as usize, STREAM_CHUNK_BYTES);
+        for ev in rx {
+            match ev {
+                StreamEvent::Chunk { text, .. } => actual.push_str(&text),
+                _ => panic!("unexpected event"),
+            }
+        }
+        assert_eq!(
+            actual.len(),
+            STREAM_CHUNK_BYTES - 1 + 1 + "second line".len()
+        );
+        assert!(actual.ends_with("\nsecond line"));
+    }
+
+    #[test]
+    fn active_writer_falls_back_to_positional_reads_and_file_stamp_detects_swap() {
+        let dir = TempDir::new("active_log_and_stamp");
+        let path = dir.path().join("active.log");
+        fs::write(&path, "line0\r\nline1\r\nline2").unwrap();
+        let _writer = OpenOptions::new().write(true).open(&path).unwrap();
+        let indexed = LargeMmapFile::open(&path).unwrap();
+        assert_eq!(indexed.line_count(), 3);
+        assert_eq!(indexed.line_ending(), LineEnding::CrLf);
+        assert_eq!(indexed.line_text(0), "line0");
+        assert_eq!(indexed.line_text(1), "line1");
+        assert_eq!(indexed.line_text(2), "line2");
+        let hex = crate::format::HexInspector::open(&path).unwrap();
+        assert_eq!(hex.byte_len(), 19);
+        assert_eq!(hex.row_count(), 2);
+        drop(_writer);
+
+        // Replacing target with a different file of the same length/mtime must trip FileStamp,
+        // and ReplaceFileW must preserve target file attributes/metadata on Windows.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_HIDDEN, GetFileAttributesW, SetFileAttributesW,
+            };
+            use windows::core::PCWSTR;
+
+            let a = dir.path().join("a.txt");
+            let b = dir.path().join("b.txt");
+            fs::write(&a, "123456").unwrap();
+            let stamp_a = file_stamp(&a).unwrap();
+            fs::write(&b, "abcdef").unwrap();
+            let stamp_b = file_stamp(&b).unwrap();
+            assert_ne!(stamp_a.file_index, stamp_b.file_index);
+            let backup = dir.path().join("a.old");
+            fs::rename(&a, &backup).unwrap();
+            fs::rename(&b, &a).unwrap();
+            let err = save_file_atomic_chunks_checked_stamp(
+                &a,
+                ["new"],
+                Encoding::Utf8,
+                LineEnding::Lf,
+                Some(stamp_a),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read_to_string(&a).unwrap(), "abcdef");
+
+            let a_w: Vec<u16> = a
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let attrs = GetFileAttributesW(PCWSTR::from_raw(a_w.as_ptr()));
+                SetFileAttributesW(
+                    PCWSTR::from_raw(a_w.as_ptr()),
+                    windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(
+                        attrs | FILE_ATTRIBUTE_HIDDEN.0,
+                    ),
+                )
+                .unwrap();
+            }
+            save_file_atomic(&a, "attr_update", Encoding::Utf8, LineEnding::Lf).unwrap();
+            assert_eq!(fs::read_to_string(&a).unwrap(), "attr_update");
+            let after_attrs = unsafe { GetFileAttributesW(PCWSTR::from_raw(a_w.as_ptr())) };
+            assert_ne!(after_attrs & FILE_ATTRIBUTE_HIDDEN.0, 0);
+        }
+    }
+
+    #[test]
+    fn normalize_counts_and_decode_block_grow_without_panic() {
+        let mut s = String::from("a\nb\r\nc\rd");
+        let mut carry = false;
+        assert_eq!(
+            normalize_crlf_in_place_counts(&mut s, &mut carry, true),
+            (1, 2)
+        );
+        assert_eq!(s, "a\nb\nc\nd");
+        assert!(!carry);
+
+        let mut dec = encoding_rs::GBK.new_decoder_without_bom_handling();
+        let gbk = encoding_rs::GBK.encode("你好世界").0.into_owned();
+        let (decoded, lossy) = decode_block(&mut dec, &gbk, true);
+        assert_eq!(decoded, "你好世界");
+        assert!(!lossy);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use nib_ui_kit::{
     i18n::{Key, Locale, fill, t},
     icons::{Ico, glyph},
     motion,
-    primitives::{BadgeTone, badge_pill, surface_card},
+    primitives::{BadgeTone, badge_pill, empty_state, surface_card},
     theme::{
         ICON_SM, LINE_2XS, LINE_XS, Palette, RADIUS_MD, RADIUS_XL, TEXT_2XS, TEXT_3XS, TEXT_SM,
         TEXT_XS, WEIGHT_SEMIBOLD, WEIGHT_UI_LABEL, alpha,
@@ -444,6 +444,20 @@ pub fn render_unsupported_stage(
         .child(div().relative().top(dy).opacity(opacity).child(card))
 }
 
+fn hex_layout_widths(offset_digits: usize, char_w: f32) -> (f32, f32, f32, f32) {
+    let cw = if char_w.is_finite() && char_w > 0. {
+        char_w
+    } else {
+        7.5
+    };
+    let offset_w = (offset_digits.max(8) as f32 * cw + 8.).ceil();
+    let hex_w = (48. * cw + 12.).ceil();
+    let ascii_w = (16. * cw + 8.).ceil();
+    // 12px horizontal padding on each side + two 12px column gaps = 48px.
+    let total_w = 48. + offset_w + hex_w + ascii_w;
+    (offset_w, hex_w, ascii_w, total_w)
+}
+
 pub fn render_hex_stage(
     tab: &DocTab,
     info: &UnsupportedFileInfo,
@@ -454,70 +468,24 @@ pub fn render_hex_stage(
     cx: &mut Context<WorkspaceView>,
 ) -> Div {
     let mono_font = Palette::mono_font(cx);
+    let byte_len = hex.byte_len();
     let rows = hex.row_count();
+    let offset_digits = if byte_len == 0 {
+        8
+    } else {
+        format!("{:X}", byte_len - 1).len().max(8)
+    };
     let banner = fill(
         t(lang, Key::HexBanner),
         &[
-            ("size", &format_bytes(hex.byte_len() as u64)),
+            ("size", &format_bytes(byte_len as u64)),
             ("rows", &rows.to_string()),
         ],
     );
     let tab_id = tab.id;
     let path = tab.path.clone().unwrap_or_default();
     let badge = info.kind.badge();
-    let hex_for_list = Arc::clone(hex);
     const ROW_H: f32 = 20.0;
-    const CONTENT_W: f32 = 760.0;
-
-    let list = uniform_list(
-        ("nib-hex-list", tab.id),
-        rows,
-        move |range, _window, _cx| {
-            range
-                .map(|row| {
-                    let r = hex_for_list.format_row(row);
-                    div()
-                        .flex()
-                        .items_center()
-                        .w(px(CONTENT_W))
-                        .flex_none()
-                        .h(px(ROW_H))
-                        .px(px(12.))
-                        .gap(px(12.))
-                        .font_family(mono_font.clone())
-                        .text_size(px(TEXT_XS))
-                        .line_height(px(LINE_XS))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(72.))
-                                .text_color(p.faint)
-                                .child(r.offset),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(390.))
-                                .whitespace_nowrap()
-                                .text_color(p.text)
-                                .child(r.hex),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .whitespace_nowrap()
-                                .text_color(p.body)
-                                .child(r.ascii),
-                        )
-                })
-                .collect()
-        },
-    )
-    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-    .track_scroll(scroll)
-    .flex_1()
-    .min_h_0();
 
     let header = div()
         .flex()
@@ -547,7 +515,7 @@ pub fn render_hex_stage(
                         .line_height(px(LINE_2XS))
                         .font_weight(WEIGHT_UI_LABEL)
                         .text_color(p.text)
-                        .child(banner),
+                        .child(banner.clone()),
                 ),
         )
         .child(
@@ -576,6 +544,88 @@ pub fn render_hex_stage(
                 ),
         );
 
+    let body = if rows == 0 {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .child(empty_state(p, Ico::Binary, format_bytes(0), banner))
+    } else {
+        let hex_for_list = Arc::clone(hex);
+        let (_, _, _, scrollbar_w) = hex_layout_widths(offset_digits, (TEXT_XS * 0.78).max(9.0));
+        let list = uniform_list(("nib-hex-list", tab.id), rows, move |range, window, _cx| {
+            let (char_w, _) = hscroll::char_metrics(window, mono_font.clone(), px(TEXT_XS));
+            let (offset_w, hex_w, ascii_w, row_w) = hex_layout_widths(offset_digits, char_w);
+            range
+                .map(|row| {
+                    let r = hex_for_list.format_row(row);
+                    div()
+                        .flex()
+                        .items_center()
+                        .w(px(row_w))
+                        .flex_none()
+                        .h(px(ROW_H))
+                        .px(px(12.))
+                        .gap(px(12.))
+                        .font_family(mono_font.clone())
+                        .text_size(px(TEXT_XS))
+                        .line_height(px(LINE_XS))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(offset_w))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(p.faint)
+                                .child(r.offset),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(hex_w))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(p.text)
+                                .child(r.hex),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(ascii_w))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(p.body)
+                                .child(r.ascii),
+                        )
+                })
+                .collect()
+        })
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .track_scroll(scroll)
+        .flex_1()
+        .min_h_0();
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(list)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(hscroll::uniform_list_scrollbar(
+                        scroll,
+                        size(px(scrollbar_w), px(rows as f32 * ROW_H)),
+                    )),
+            )
+    };
+
     div()
         .flex()
         .flex_col()
@@ -583,22 +633,5 @@ pub fn render_hex_stage(
         .w_full()
         .min_h_0()
         .child(header)
-        .child(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .child(list)
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .child(hscroll::uniform_list_scrollbar(
-                            scroll,
-                            size(px(CONTENT_W), px(rows as f32 * ROW_H)),
-                        )),
-                ),
-        )
+        .child(body)
 }

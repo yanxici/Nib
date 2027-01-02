@@ -1,11 +1,14 @@
 use gpui_base::input::FoldRange;
 
-use super::context::{CommentStyle, rust_char_literal_end};
+use super::context::{
+    CommentStyle, ScanState, rust_char_literal_end, rust_raw_string_close, rust_raw_string_open,
+};
 
 pub(crate) fn compute_fold_ranges(language: &str, text: &str) -> Vec<FoldRange> {
     match language {
         "markdown" => markdown_fold_ranges(text),
-        "python" | "yaml" => indent_fold_ranges(text),
+        "python" => indent_fold_ranges(text, 8, false),
+        "yaml" => indent_fold_ranges(text, 4, true),
         other => brace_fold_ranges(CommentStyle::for_language(other), text),
     }
 }
@@ -29,16 +32,18 @@ fn markdown_fold_ranges(text: &str) -> Vec<FoldRange> {
     let mut idx = 0usize;
     let mut in_fence: Option<(u8, usize, usize)> = None; // (marker, min_len, open_line)
 
-    // Optional YAML frontmatter at line 0.
+    // Optional YAML frontmatter at line 0 (aligned with nib-markdown/src/blocks.rs).
     if lines[0].trim_end() == "---" {
         for (j, line) in lines.iter().enumerate().skip(1) {
             let t = line.trim_end();
             if t == "---" || t == "..." {
-                if j >= 2 {
-                    ranges.push(FoldRange::new(0, j));
+                if j == 1 || !lines[1].trim().is_empty() {
+                    if j >= 2 {
+                        ranges.push(FoldRange::new(0, j));
+                    }
+                    idx = j + 1;
+                    last_non_blank = j;
                 }
-                idx = j + 1;
-                last_non_blank = j;
                 break;
             }
         }
@@ -158,9 +163,21 @@ fn parse_atx_heading_level(line: &str) -> Option<usize> {
     }
 }
 
+fn is_yaml_sequence_item(trimmed: &str) -> bool {
+    trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t")
+}
+
+fn is_yaml_mapping_key(trimmed: &str) -> bool {
+    let without_comment = trimmed
+        .find(" #")
+        .map_or(trimmed, |pos| &trimmed[..pos])
+        .trim_end();
+    !is_yaml_sequence_item(without_comment) && without_comment.ends_with(':')
+}
+
 /// Indentation-based folding for Python and YAML, ignoring blank and `#` comment-only lines.
-fn indent_fold_ranges(text: &str) -> Vec<FoldRange> {
-    let mut significant: Vec<(usize, usize)> = Vec::new(); // (line_idx, indent_cols)
+fn indent_fold_ranges(text: &str, tab_width: usize, allow_yaml_zero_seq: bool) -> Vec<FoldRange> {
+    let mut significant: Vec<(usize, usize, bool, bool)> = Vec::new(); // (line_idx, indent_cols, is_seq, is_key)
     for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim_start_matches([' ', '\t']);
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -170,21 +187,28 @@ fn indent_fold_ranges(text: &str) -> Vec<FoldRange> {
         for b in line.bytes() {
             match b {
                 b' ' => indent += 1,
-                b'\t' => indent = (indent / 4 + 1) * 4,
+                b'\t' => indent = (indent / tab_width + 1) * tab_width,
                 _ => break,
             }
         }
-        significant.push((idx, indent));
+        let is_seq = allow_yaml_zero_seq && is_yaml_sequence_item(trimmed);
+        let is_key = allow_yaml_zero_seq && is_yaml_mapping_key(trimmed);
+        significant.push((idx, indent, is_seq, is_key));
     }
 
     let mut ranges = Vec::new();
-    let mut stack: Vec<(usize, usize)> = Vec::new(); // (line_idx, indent_cols)
+    let mut stack: Vec<(usize, usize, bool)> = Vec::new(); // (line_idx, eff_indent, is_yaml_key)
     let mut prev_line = 0usize;
 
-    for (line_idx, indent) in significant {
-        while let Some(&(_, top_indent)) = stack.last() {
+    for (line_idx, indent, is_seq, is_key) in significant {
+        let mut under_same_indent_key = false;
+        while let Some(&(_, top_indent, top_is_key)) = stack.last() {
+            if is_seq && top_is_key && indent == top_indent {
+                under_same_indent_key = true;
+                break;
+            }
             if indent <= top_indent {
-                let (start_line, _) = stack.pop().expect("checked non-empty");
+                let (start_line, _, _) = stack.pop().expect("checked non-empty");
                 if prev_line > start_line {
                     ranges.push(FoldRange::new(start_line, prev_line));
                 }
@@ -192,11 +216,16 @@ fn indent_fold_ranges(text: &str) -> Vec<FoldRange> {
                 break;
             }
         }
-        stack.push((line_idx, indent));
+        let eff_indent = if under_same_indent_key {
+            indent.saturating_add(1)
+        } else {
+            indent
+        };
+        stack.push((line_idx, eff_indent, is_key));
         prev_line = line_idx;
     }
 
-    while let Some((start_line, _)) = stack.pop() {
+    while let Some((start_line, _, _)) = stack.pop() {
         if prev_line > start_line {
             ranges.push(FoldRange::new(start_line, prev_line));
         }
@@ -208,11 +237,12 @@ fn indent_fold_ranges(text: &str) -> Vec<FoldRange> {
 }
 
 /// Brace folding that respects strings, line comments (`//`, `#`, `--`),
-/// `/* ... */` block comments, and Rust lifetimes/char literals.
+/// `/* ... */` block comments (including nesting where supported), Rust raw
+/// strings/lifetimes/char literals, Go raw backticks, and SQL quote doubling.
 fn brace_fold_ranges(style: CommentStyle, text: &str) -> Vec<FoldRange> {
     let mut starts: Vec<usize> = Vec::new();
     let mut ranges: Vec<FoldRange> = Vec::new();
-    let mut in_block_comment = false;
+    let mut state = ScanState::default();
 
     for (line_number, line) in text.lines().enumerate() {
         let bytes = line.as_bytes();
@@ -222,20 +252,42 @@ fn brace_fold_ranges(style: CommentStyle, text: &str) -> Vec<FoldRange> {
 
         while i < bytes.len() {
             let b = bytes[i];
-            if in_block_comment {
+            if state.block_comment_depth > 0 {
+                if style.nested_block_comments && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state.block_comment_depth += 1;
+                    i += 2;
+                    continue;
+                }
                 if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    in_block_comment = false;
+                    state.block_comment_depth -= 1;
                     i += 2;
                     continue;
                 }
                 i += 1;
                 continue;
             }
+            if let Some(hashes) = state.raw_string_hashes {
+                if let Some(close_end) = rust_raw_string_close(bytes, i, hashes) {
+                    state.raw_string_hashes = None;
+                    i = close_end;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             if let Some(open) = quote {
+                let allows_escape = style.backslash_escape && !(style.raw_backtick && open == b'`');
                 if escaped {
                     escaped = false;
-                } else if b == b'\\' {
+                } else if allows_escape && b == b'\\' {
                     escaped = true;
+                } else if style.doubled_single_quote
+                    && open == b'\''
+                    && b == b'\''
+                    && bytes.get(i + 1) == Some(&b'\'')
+                {
+                    i += 2;
+                    continue;
                 } else if b == open {
                     quote = None;
                 }
@@ -244,12 +296,19 @@ fn brace_fold_ranges(style: CommentStyle, text: &str) -> Vec<FoldRange> {
             }
 
             if style.block_slash_star && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                in_block_comment = true;
+                state.block_comment_depth = 1;
                 i += 2;
                 continue;
             }
             if style.is_line_comment_at(bytes, i) {
                 break;
+            }
+            if style.rust_raw_strings
+                && let Some((hashes, content_start)) = rust_raw_string_open(bytes, i)
+            {
+                state.raw_string_hashes = Some(hashes);
+                i = content_start;
+                continue;
             }
             match b {
                 b'"' => {

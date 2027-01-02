@@ -27,11 +27,9 @@ pub(crate) fn canonical_language(name: &str) -> SharedString {
     let lower = name.to_lowercase();
     match lower.as_str() {
         "plain" | "plaintext" => "text".into(),
-        "jsonc" => "json".into(),
         "sh" | "zsh" => "bash".into(),
         "c++" => "cpp".into(),
         "cs" => "csharp".into(),
-        "scss" => "css".into(),
         "ex" => "elixir".into(),
         "js" | "mjs" | "cjs" => "javascript".into(),
         "kt" | "kts" | "ktm" => "kotlin".into(),
@@ -54,6 +52,8 @@ pub(crate) fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
     let canonical = canonical_language(language);
     let alias = match canonical.as_ref() {
         "text" => return None,
+        "jsonc" => "json",
+        "scss" => "css",
         "csharp" => "cs",
         "make" => "Makefile",
         "markdown_inline" => "md",
@@ -104,10 +104,15 @@ pub(crate) fn install_language_provider(cx: &mut App) {
         return;
     }
     cx.set_global(NibLanguageInstalled);
-    let defaults = ["text", "json", "python"]
-        .into_iter()
-        .map(|name| (name, Rc::new(default_language_config(name))))
-        .collect();
+    let json_cfg = Rc::new(default_language_config("json"));
+    let defaults = [
+        ("text", Rc::new(default_language_config("text"))),
+        ("json", json_cfg.clone()),
+        ("jsonc", json_cfg),
+        ("python", Rc::new(default_language_config("python"))),
+    ]
+    .into_iter()
+    .collect();
     set_language_provider(
         Rc::new(NibLanguages {
             defaults,

@@ -17,12 +17,18 @@ pub fn parse_go_to_target(raw: &str) -> Option<(u64, Option<u64>)> {
         Some((l, c)) => (l.trim(), Some(c.trim())),
         None => (trimmed, None),
     };
+    if line_str.starts_with('+') {
+        return None;
+    }
     let line: u64 = line_str.parse().ok()?;
     if line == 0 {
         return None;
     }
     let col = match col_str {
         Some(s) => {
+            if s.starts_with('+') {
+                return None;
+            }
             let c: u64 = s.parse().ok()?;
             if c == 0 {
                 return None;
@@ -46,23 +52,21 @@ pub fn locate_line_and_column(
     let mut cur_line: u64 = 1;
     let mut line_start = 0usize;
 
-    for (idx, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            if cur_line == line_1 {
-                let end = if line_ending == crate::LineEnding::CrLf
-                    && idx > line_start
-                    && text.as_bytes()[idx - 1] == b'\r'
-                {
-                    idx - 1
-                } else {
-                    idx
-                };
-                let (offset, clamped_col) = col_offset_on_line(text, line_start, end, col_1);
-                return (offset, line_1 as usize, clamped_col);
-            }
-            cur_line += 1;
-            line_start = idx + 1;
+    for idx in memchr::memchr_iter(b'\n', text.as_bytes()) {
+        if cur_line == line_1 {
+            let end = if line_ending == crate::LineEnding::CrLf
+                && idx > line_start
+                && text.as_bytes()[idx - 1] == b'\r'
+            {
+                idx - 1
+            } else {
+                idx
+            };
+            let (offset, clamped_col) = col_offset_on_line(text, line_start, end, col_1);
+            return (offset, line_1 as usize, clamped_col);
         }
+        cur_line += 1;
+        line_start = idx + 1;
     }
 
     // Reached EOF before finding `line_1`: land on the last line.
@@ -110,6 +114,8 @@ mod tests {
         assert_eq!(parse_go_to_target("1:0"), None);
         assert_eq!(parse_go_to_target("abc"), None);
         assert_eq!(parse_go_to_target("-3"), None);
+        assert_eq!(parse_go_to_target("+3"), None);
+        assert_eq!(parse_go_to_target("1:+2"), None);
         assert_eq!(parse_go_to_target(""), None);
         assert_eq!(parse_go_to_target("1:2:3"), None);
     }

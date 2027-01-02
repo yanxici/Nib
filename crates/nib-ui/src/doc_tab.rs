@@ -54,6 +54,7 @@ pub enum TabSpecialState {
 static NEXT_BLOCK_ID: AtomicU64 = AtomicU64::new(1);
 
 const IMAGE_CACHE_LIMIT: usize = 512;
+const MAX_MARKDOWN_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
 struct ImageResolveCache {
@@ -116,12 +117,7 @@ pub fn normalize_path_key(path: &Path) -> String {
     }
 }
 
-pub type FileStamp = (u64, std::time::SystemTime);
-
-pub fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = path.metadata().ok()?;
-    Some((meta.len(), meta.modified().ok()?))
-}
+pub use nib_app_core::{FileStamp, file_stamp};
 
 pub struct DocTab {
     pub id: u64,
@@ -170,6 +166,14 @@ pub struct DocTab {
     pub blocks_synced_revision: u64,
     preview_synced_revision: u64,
     pub suppressing_editor_sync: bool,
+    pub pending_jump_line: Option<usize>,
+    pub forced_source_only: bool,
+}
+
+impl Drop for DocTab {
+    fn drop(&mut self) {
+        self.cancel_loading();
+    }
 }
 
 impl DocTab {
@@ -246,6 +250,8 @@ impl DocTab {
             blocks_synced_revision: u64::MAX,
             preview_synced_revision: u64::MAX,
             suppressing_editor_sync: false,
+            pending_jump_line: None,
+            forced_source_only: false,
         }
     }
 
@@ -406,8 +412,41 @@ impl DocTab {
         self.find_index = Default::default();
         self.find_matches.clear();
         self.find_current = 0;
-        self.active_block = None;
+        if let Some(idx) = self.active_block.take()
+            && idx < self.live_scroll.item_count()
+        {
+            self.live_scroll.splice(idx..idx + 1, 1);
+        }
         self.block_editor = None;
+    }
+
+    pub fn on_path_changed(&mut self, window: &mut Window, cx: &mut App) {
+        if self.is_read_only_surface() {
+            return;
+        }
+        let lang = self.path.as_deref().map(detect_language).unwrap_or("plain");
+        if !self.is_markdown() {
+            self.view_mode = ViewMode::Source;
+        }
+        self.outline.clear();
+        self.blocks.clear();
+        self.block_raw_cache.clear();
+        self.block_ids.clear();
+        if let Some(idx) = self.active_block.take()
+            && idx < self.live_scroll.item_count()
+        {
+            self.live_scroll.splice(idx..idx + 1, 1);
+        }
+        self.block_editor = None;
+        self.derived_revision = u64::MAX;
+        self.blocks_synced_revision = u64::MAX;
+        self.preview_synced_revision = u64::MAX;
+        self.pending_sync = None;
+        self.editor_state.update(cx, |ed, cx| {
+            ed.set_highlighter(if self.fast_mode { "plain" } else { lang }, cx);
+            ed.set_folding(!self.fast_mode, window, cx);
+        });
+        self.sync_derived_for_mode(cx);
     }
 
     pub fn start_stream(&mut self, text: String, total: u64, window: &mut Window, cx: &mut App) {
@@ -485,7 +524,7 @@ impl DocTab {
             return true;
         }
         let text = self.editor_state.read(cx).text();
-        if text.len() > 32 * 1024 * 1024 {
+        if text.len() > MAX_MARKDOWN_BYTES {
             return false;
         }
         self.content = text.to_string();
@@ -573,6 +612,7 @@ impl DocTab {
             self.block_raw_cache.clear();
             self.block_ids.clear();
             self.blocks_synced_revision = u64::MAX;
+            self.preview_synced_revision = u64::MAX;
             self.derived_revision = self.revision;
             return;
         }
@@ -713,12 +753,28 @@ impl DocTab {
         }
         self.editor_revision = editor.document_revision();
         let text = editor.text();
+        let over_md_ceiling = self.view_mode != ViewMode::Source && text.len() > MAX_MARKDOWN_BYTES;
         self.fast_mode = text.len() > DISABLE_SYNTAX_HIGHLIGHT_BYTES
             || self
                 .stream
                 .as_ref()
                 .is_some_and(|s| s.active && s.total_bytes > DISABLE_SYNTAX_HIGHLIGHT_BYTES as u64);
-        if self.fast_mode && self.view_mode == ViewMode::Source {
+        if over_md_ceiling {
+            self.view_mode = ViewMode::Source;
+            self.rope_only = true;
+            self.content.clear();
+            self.blocks.clear();
+            self.outline.clear();
+            self.block_raw_cache.clear();
+            self.block_ids.clear();
+            self.blocks_synced_revision = u64::MAX;
+            self.preview_synced_revision = u64::MAX;
+            self.stats = DocStats {
+                lines: text.lines_len(),
+                ..Default::default()
+            };
+            self.forced_source_only = true;
+        } else if self.fast_mode && self.view_mode == ViewMode::Source {
             self.content = String::new();
             self.rope_only = true;
             self.stats = DocStats {
@@ -855,13 +911,23 @@ impl DocTab {
 
     /// Deletes the currently active block in Live Preview mode.
     pub fn delete_active_block(&mut self, window: &mut Window, cx: &mut App) {
+        self.ensure_derived_synced(cx);
         let Some(idx) = self.active_block.take() else {
             return;
         };
         self.block_editor = None;
-        self.live_scroll.splice(idx..idx + 1, 1);
+        if idx < self.live_scroll.item_count() {
+            self.live_scroll.splice(idx..idx + 1, 1);
+        }
         let Some(block) = self.blocks.get(idx) else {
             return;
+        };
+        let trailing_nl = if self.content.ends_with("\r\n") {
+            "\r\n"
+        } else if self.content.ends_with('\n') {
+            "\n"
+        } else {
+            ""
         };
         let mut range = block.byte_range.clone();
         let bytes = self.content.as_bytes();
@@ -869,7 +935,11 @@ impl DocTab {
             range.end += 1;
         }
         let updated = replace_block(&self.content, range, "");
-        self.set_content(updated.trim_end().to_owned(), true, window, cx);
+        let mut out = updated.trim_end_matches(['\r', '\n']).to_owned();
+        if !out.is_empty() && !trailing_nl.is_empty() {
+            out.push_str(trailing_nl);
+        }
+        self.set_content(out, true, window, cx);
     }
 
     /// Moves the active block up or down by one slot.
@@ -918,6 +988,17 @@ impl DocTab {
         if self.is_read_only_surface() {
             return;
         }
+        let rendered_rev = match self.view_mode {
+            ViewMode::Live => self.blocks_synced_revision,
+            ViewMode::Read | ViewMode::Split => self.preview_synced_revision,
+            ViewMode::Source => self.derived_revision,
+        };
+        self.commit_active_block(window, cx);
+        self.pull_from_editor(cx);
+        if self.revision != rendered_rev {
+            self.sync_derived_for_mode(cx);
+            return;
+        }
         let m = event.marker_range();
         let abs = (block_base_offset + m.start)..(block_base_offset + m.end);
         if let Some(updated) = apply_task_toggle(&self.content, abs, event.checked()) {
@@ -948,17 +1029,87 @@ fn percent_decode_utf8(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
 }
 
+fn strip_uri_query_and_fragment(raw: &str) -> &str {
+    let end = raw.find(['?', '#']).unwrap_or(raw.len());
+    &raw[..end]
+}
+
+fn is_unc_or_network_path(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with(r"\/")
+        || trimmed.starts_with(r"/\")
+}
+
+fn strip_verbatim_drive_prefix(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\UNC\") {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some(PathBuf::from(rest));
+        }
+        return None;
+    }
+    if is_unc_or_network_path(&raw) {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
+fn path_is_within(candidate: &Path, base: &Path) -> bool {
+    let cand_parts: Vec<_> = candidate.components().collect();
+    let base_parts: Vec<_> = base.components().collect();
+    if base_parts.is_empty() || cand_parts.len() < base_parts.len() {
+        return false;
+    }
+    base_parts.iter().zip(&cand_parts).all(|(&b, &c)| {
+        #[cfg(windows)]
+        {
+            b.as_os_str().to_string_lossy().to_lowercase()
+                == c.as_os_str().to_string_lossy().to_lowercase()
+        }
+        #[cfg(not(windows))]
+        {
+            b.as_os_str() == c.as_os_str()
+        }
+    })
+}
+
+fn blocked_image_source() -> ImageSource {
+    ImageSource::from(SharedUri::from(""))
+}
+
+fn has_file_scheme(raw: &str) -> bool {
+    raw.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+}
+
 fn parse_file_uri(raw: &str) -> Option<PathBuf> {
-    let rest = raw.strip_prefix("file://")?;
-    let (host, tail) = if let Some(after_slash) = rest.strip_prefix('/') {
-        ("", after_slash)
-    } else if let Some(after_localhost) = rest.strip_prefix("localhost/") {
-        ("", after_localhost)
+    if !has_file_scheme(raw) {
+        return None;
+    }
+    let rest = &raw[7..];
+    let tail = if let Some(after_slash) = rest.strip_prefix('/') {
+        after_slash
     } else {
         let slash = rest.find('/')?;
-        (&rest[..slash], &rest[slash + 1..])
+        let host = &rest[..slash];
+        if !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        &rest[slash + 1..]
     };
+    if tail.starts_with('/') || tail.starts_with('\\') {
+        return None;
+    }
     let decoded = percent_decode_utf8(tail);
+    if decoded.is_empty() || decoded.contains('\0') || is_unc_or_network_path(&decoded) {
+        return None;
+    }
     let bytes = decoded.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let normalized = if cfg!(windows) {
@@ -968,49 +1119,77 @@ fn parse_file_uri(raw: &str) -> Option<PathBuf> {
         };
         return Some(PathBuf::from(normalized));
     }
-    if !host.is_empty() && cfg!(windows) {
-        let unc = format!(r"\\{host}\{}", decoded.replace('/', "\\"));
-        return Some(PathBuf::from(unc));
-    }
     let abs = format!("/{decoded}");
     Some(PathBuf::from(abs))
 }
 
-/// Resolves relative Markdown image URLs against the document's parent folder.
+/// Resolves local Markdown image URLs strictly within the document's parent folder.
 pub fn resolve_markdown_image(base_dir: Option<PathBuf>, uri: &SharedUri) -> ImageSource {
     let raw = uri.as_ref();
     if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("data:") {
         return ImageSource::from(uri.clone());
     }
-    if let Some(file_path) = parse_file_uri(raw) {
-        return ImageSource::from(file_path);
+    let stripped = strip_uri_query_and_fragment(raw);
+    if stripped.is_empty() || is_unc_or_network_path(stripped) {
+        return blocked_image_source();
     }
-    let decoded = percent_decode_utf8(raw);
-    let path = Path::new(&decoded);
-    if path.is_absolute() {
-        return ImageSource::from(path.to_path_buf());
+    let is_file_uri = has_file_scheme(stripped);
+    if !is_file_uri && stripped.contains("://") {
+        return blocked_image_source();
     }
-    if let Some(dir) = base_dir {
-        let key = (dir.clone(), raw.to_owned());
-        if let Some(cached) = image_resolve_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-        {
-            return match cached {
-                Some(resolved) => ImageSource::from(resolved),
-                None => ImageSource::from(uri.clone()),
-            };
+    let Some(dir) = base_dir else {
+        return blocked_image_source();
+    };
+    let key = (dir.clone(), stripped.to_owned());
+    if let Some(cached) = image_resolve_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+    {
+        return match cached {
+            Some(resolved) => ImageSource::from(resolved),
+            None => blocked_image_source(),
+        };
+    }
+
+    let candidate = if is_file_uri {
+        parse_file_uri(stripped)
+    } else {
+        let decoded = percent_decode_utf8(stripped);
+        if decoded.is_empty() || decoded.contains('\0') || is_unc_or_network_path(&decoded) {
+            None
+        } else {
+            let path = Path::new(&decoded);
+            if path.is_absolute() {
+                Some(path.to_path_buf())
+            } else if path
+                .components()
+                .any(|c| matches!(c, std::path::Component::Prefix(_)))
+            {
+                None
+            } else {
+                Some(dir.join(path))
+            }
         }
-        let joined = dir.join(path);
-        let resolved = joined.is_file().then_some(joined);
-        image_resolve_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, resolved.clone());
-        if let Some(found) = resolved {
-            return ImageSource::from(found);
+    };
+
+    let resolved = candidate.and_then(|cand| {
+        let base_canon = std::fs::canonicalize(&dir).ok()?;
+        let cand_canon = std::fs::canonicalize(&cand).ok()?;
+        let base_clean = strip_verbatim_drive_prefix(&base_canon)?;
+        let cand_clean = strip_verbatim_drive_prefix(&cand_canon)?;
+        if !path_is_within(&cand_clean, &base_clean) {
+            return None;
         }
+        cand_clean.is_file().then_some(cand_clean)
+    });
+
+    image_resolve_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, resolved.clone());
+    match resolved {
+        Some(found) => ImageSource::from(found),
+        None => blocked_image_source(),
     }
-    ImageSource::from(uri.clone())
 }

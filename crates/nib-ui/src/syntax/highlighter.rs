@@ -15,6 +15,8 @@ const CHECKPOINT_STRIDE: usize = 64;
 const SYNC_LINE_BUDGET: usize = 512;
 /// Documents up to this size compute highlights and folds synchronously on load.
 const INITIAL_SYNC_MAX_BYTES: usize = 64 * 1024;
+/// Skip `syntect` parsing on individual lines longer than this (e.g., minified JS/JSON).
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 16 * 1024;
 
 type Highlights = Vec<(Range<usize>, &'static str)>;
 
@@ -81,6 +83,7 @@ impl InputHighlighter for NibSyntectHighlighter {
         }
 
         // Determine where to start parsing and whether this is an incremental edit.
+        let mut is_initial_load = false;
         let (start_line, start_state, start_scopes, min_stop_line) = {
             let mut st = self.shared.borrow_mut();
             match edit {
@@ -103,6 +106,7 @@ impl InputHighlighter for NibSyntectHighlighter {
                     )
                 }
                 _ => {
+                    is_initial_load = edit.is_none() && st.checkpoints.is_empty();
                     st.highlights.clear();
                     st.checkpoints.clear();
                     st.checkpoints.push(Checkpoint {
@@ -120,7 +124,7 @@ impl InputHighlighter for NibSyntectHighlighter {
             }
         };
 
-        let is_full_small = edit.is_none() && text.len() <= INITIAL_SYNC_MAX_BYTES;
+        let is_full_small = is_initial_load && text.len() <= INITIAL_SYNC_MAX_BYTES;
         let line_budget = if is_full_small {
             usize::MAX
         } else {
@@ -268,6 +272,23 @@ impl InputHighlighter for NibSyntectHighlighter {
         }
     }
 
+    fn update_batch(
+        &mut self,
+        edits: &[(InputEdit, Rope)],
+        folding: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let Some((_, final_text)) = edits.last() else {
+            return;
+        };
+        if edits.len() == 1 {
+            self.update(Some(edits[0].0), final_text, folding, window, cx);
+        } else {
+            self.update(None, final_text, folding, window, cx);
+        }
+    }
+
     fn styles(
         &self,
         range: &Range<usize>,
@@ -348,7 +369,9 @@ fn parse_segment(
         for chunk in slice.chunks() {
             line_buf.push_str(chunk);
         }
-        if let Ok(ops) = state.parse_line(&line_buf, syntaxes) {
+        if line_buf.len() <= MAX_HIGHLIGHT_LINE_BYTES
+            && let Ok(ops) = state.parse_line(&line_buf, syntaxes)
+        {
             let mut cursor = 0usize;
             for (index, op) in ops {
                 push(offset + cursor..offset + index, &scopes, &mut highlights);
@@ -590,24 +613,24 @@ fn semantic_name(scope: Scope) -> Option<&'static str> {
     } else if is("keyword") || is("storage.modifier") {
         "keyword"
     } else if is("storage.type") {
-        if [
-            "class",
-            "enum",
-            "function",
-            "impl",
-            "interface",
-            "module",
-            "namespace",
-            "struct",
-            "trait",
-            "type",
-            "let",
-            "var",
-            "const",
-        ]
-        .iter()
-        .any(|word| scope.contains(word))
-        {
+        if scope.split('.').skip(2).any(|part| {
+            matches!(
+                part,
+                "class"
+                    | "enum"
+                    | "function"
+                    | "impl"
+                    | "interface"
+                    | "module"
+                    | "namespace"
+                    | "struct"
+                    | "trait"
+                    | "type"
+                    | "let"
+                    | "var"
+                    | "const"
+            )
+        }) {
             "keyword"
         } else {
             "type"
@@ -949,5 +972,135 @@ body
         assert_eq!(updated.state, seg.end_state);
         assert_eq!(updated.scopes, seg.end_scopes);
         assert_ne!(updated.scopes, stale_cp.unwrap().scopes);
+    }
+
+    #[test]
+    fn oversized_line_is_skipped_by_parse_segment() {
+        let huge = format!(
+            "let x = \"{}\";\n",
+            "a".repeat(MAX_HIGHLIGHT_LINE_BYTES + 16)
+        );
+        let src = format!("{huge}let y = 1;\n");
+        let highlights = full_parse("rust", &src);
+        assert!(
+            highlights.iter().all(|(r, _)| r.start >= huge.len()),
+            "oversized line must be left unstyled: {highlights:?}"
+        );
+        assert!(
+            highlights.iter().any(|(r, _)| r.start >= huge.len()),
+            "following normal line must still be highlighted"
+        );
+    }
+
+    #[test]
+    fn semantic_name_distinguishes_storage_type_keywords_and_types() {
+        let kw = Scope::new("storage.type.function.rust").unwrap();
+        let ty = Scope::new("storage.type.numeric.rust").unwrap();
+        let ty_kw = Scope::new("storage.type.type.rust").unwrap();
+        assert_eq!(semantic_name(kw), Some("keyword"));
+        assert_eq!(semantic_name(ty), Some("type"));
+        assert_eq!(semantic_name(ty_kw), Some("keyword"));
+    }
+
+    #[test]
+    fn canonical_language_keeps_jsonc_and_scss_distinct() {
+        assert_eq!(crate::syntax::canonical_language("jsonc"), "jsonc");
+        assert_eq!(crate::syntax::canonical_language("scss"), "scss");
+        assert!(find_syntax("jsonc").is_some());
+        assert!(find_syntax("scss").is_some());
+        assert!(CommentStyle::for_language("jsonc").slash_slash);
+        assert!(CommentStyle::for_language("scss").slash_slash);
+    }
+
+    #[test]
+    fn nested_block_comments_raw_strings_go_backticks_and_sql_quotes() {
+        let rs = "fn f() {\n    /* outer /* inner */ } */\n    let s = r#\" } \"#;\n    let b = br\"}\";\n}\n";
+        assert_eq!(compute_fold_ranges("rust", rs), vec![FoldRange::new(0, 4)]);
+
+        let kt = "fun f() {\n    /* outer /* inner */ } */\n}\n";
+        assert_eq!(
+            compute_fold_ranges("kotlin", kt),
+            vec![FoldRange::new(0, 2)]
+        );
+
+        let sw = "func f() {\n    /* outer /* inner */ } */\n}\n";
+        assert_eq!(compute_fold_ranges("swift", sw), vec![FoldRange::new(0, 2)]);
+
+        let go = "func f() {\n    s := `\\`; t := `}`\n}\n";
+        assert_eq!(compute_fold_ranges("go", go), vec![FoldRange::new(0, 2)]);
+
+        let sql = "BEGIN {\n    SELECT 'it''s } still string', '\\';\n}\n";
+        assert_eq!(compute_fold_ranges("sql", sql), vec![FoldRange::new(0, 2)]);
+
+        let rs_ctx = NibSyntaxContextProvider::for_language("rust");
+        let nested_src =
+            "/* a /* b */ still comment */\nlet x = br#\"\ninside raw\n\"#;\nlet y = 1;\n";
+        let nested_rope = Rope::from(nested_src);
+        assert_eq!(
+            rs_ctx.context_at(&nested_rope, nested_src.find("still").unwrap()),
+            SyntaxContext::Comment
+        );
+        assert_eq!(
+            rs_ctx.context_at(&nested_rope, nested_src.find("inside raw").unwrap()),
+            SyntaxContext::String
+        );
+        assert_eq!(
+            rs_ctx.context_at(&nested_rope, nested_src.find("let y").unwrap()),
+            SyntaxContext::Code
+        );
+
+        let sql_ctx = NibSyntaxContextProvider::for_language("sql");
+        let sql_src = "SELECT 'it''s still str' AS ok\n";
+        let sql_rope = Rope::from(sql_src);
+        assert_eq!(
+            sql_ctx.context_at(&sql_rope, sql_src.find("still").unwrap()),
+            SyntaxContext::String
+        );
+        assert_eq!(
+            sql_ctx.context_at(&sql_rope, sql_src.find("AS ok").unwrap()),
+            SyntaxContext::Code
+        );
+    }
+
+    #[test]
+    fn python_tab_stops_and_yaml_zero_indent_sequences() {
+        // 1 tab = 8 cols in Python, so 4 spaces + 1 tab = 8 cols (sibling of 1 tab).
+        let py = "def f():\n\tx = 1\n    \ty = 2\n        z = 3\n";
+        let py_folds = compute_fold_ranges("python", py);
+        assert_eq!(py_folds, vec![FoldRange::new(0, 3)], "{py_folds:?}");
+
+        let yml = "items:\n- one\n- two\nother: 1\n";
+        let yml_folds = compute_fold_ranges("yaml", yml);
+        assert_eq!(yml_folds, vec![FoldRange::new(0, 2)], "{yml_folds:?}");
+    }
+
+    #[test]
+    fn context_lookback_survives_huge_older_line() {
+        let huge_line = format!("// {}\n", "x".repeat(40 * 1024));
+        let src = format!("{huge_line}/* start\nstill in comment\n");
+        let rope = Rope::from(src.as_str());
+        let ctx = NibSyntaxContextProvider::for_language("rust");
+        assert_eq!(
+            ctx.context_at(&rope, src.find("still").unwrap()),
+            SyntaxContext::Comment
+        );
+    }
+
+    #[test]
+    fn rust_char_literal_validation_and_markdown_frontmatter_blank_line() {
+        use crate::syntax::context::rust_char_literal_end;
+        assert_eq!(rust_char_literal_end(b"'\\n'", 0), Some(4));
+        assert_eq!(rust_char_literal_end(b"'\\x7f'", 0), Some(6));
+        assert_eq!(rust_char_literal_end(b"'\\u{1234}'", 0), Some(10));
+        assert_eq!(rust_char_literal_end(b"'\\a'", 0), None);
+        assert_eq!(rust_char_literal_end(b"'\\u{}'", 0), None);
+
+        let md = "---\n\nbody\n---\n# H1\ntext\n";
+        let folds = compute_fold_ranges("markdown", md);
+        assert!(
+            !folds.iter().any(|r| r.start_line == 0),
+            "blank line after --- must not fold as frontmatter: {folds:?}"
+        );
+        assert!(folds.contains(&FoldRange::new(4, 5)), "{folds:?}");
     }
 }

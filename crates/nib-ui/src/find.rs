@@ -76,11 +76,15 @@ impl FindIndex {
         self.step_seq
     }
 
-    fn cancel(&mut self) {
+    pub(crate) fn cancel_pending_and_step(&mut self) {
         self.cancel_step();
         if let Some(job) = self.pending.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn cancel(&mut self) {
+        self.cancel_pending_and_step();
         if let Some(job) = self.count_job.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
@@ -299,10 +303,9 @@ impl Job {
                 fallback_from,
                 replacement,
             } => {
-                let hit = range.clone().or_else(|| {
-                    scan::search_from(text.into(), query, case, None, *fallback_from, cancel)
-                        .and_then(|h| h.ranges.into_iter().next())
-                });
+                let hit = range
+                    .clone()
+                    .or_else(|| scan::next_from(text.into(), query, case, *fallback_from, cancel));
                 let Some(range) = hit else {
                     return Outcome::Replace(Ok(None));
                 };
@@ -379,10 +382,11 @@ impl WorkspaceView {
         // Large documents: jump immediately when a match is nearby, otherwise
         // hand off to a cancellable background step job; count hits off-thread.
         self.apply_step_range(&query, text.clone(), anchor, true, true, window, cx);
-        if self
-            .active_tab()
-            .is_some_and(|t| !t.find_matches.is_empty())
-        {
+        if self.active_tab().is_some_and(|t| {
+            !t.find_matches.is_empty()
+                && t.find_index.catalog.is_none()
+                && t.find_index.count_job.is_none()
+        }) {
             self.start_count_job(query, text, cx);
         }
     }
@@ -395,21 +399,18 @@ impl WorkspaceView {
         if delta.abs() != 1 {
             let query = self.find_query(Some(window), cx);
             let Some(query) = query else { return };
-            let current = self.active_tab().map_or(0, |tab| {
+            let (current, cached) = self.active_tab().map_or((0, None), |tab| {
                 if tab.find_index.query.as_ref() == Some(&query) {
-                    tab.find_current as isize
+                    (tab.find_current as isize, tab.find_index.catalog.clone())
                 } else {
-                    0
+                    (0, None)
                 }
             });
             let target = (current + delta)
                 .rem_euclid(self.active_tab().map_or(1, |t| t.find_total().max(1)) as isize);
             self.start_find_job(
                 query,
-                Operation::Search {
-                    cached: None,
-                    target,
-                },
+                Operation::Search { cached, target },
                 0,
                 Some(window),
                 false,
@@ -447,14 +448,27 @@ impl WorkspaceView {
         if tab.find_index.query.as_ref() != Some(&key) {
             tab.find_index.catalog = None;
             tab.find_index.counting = false;
+            if let Some(count_job) = tab.find_index.count_job.take() {
+                count_job.cancel.store(true, Ordering::Relaxed);
+            }
             tab.find_index.query = Some(key.clone());
         }
+        let start_count_after =
+            tab.find_index.catalog.is_none() && tab.find_index.count_job.is_none();
         let sel = tab.editor_state.read(cx).selected_range();
         // THE single rule for 下一个 / 上一个: always search from the current cursor/selection end.
         let from = if delta > 0 { sel.end } else { sel.start };
         let text_snapshot = tab.editor_state.read(cx).text().clone();
         let _ = tab;
-        self.apply_step_range(&key, text_snapshot, from, delta > 0, false, window, cx);
+        self.apply_step_range(
+            &key,
+            text_snapshot,
+            from,
+            delta > 0,
+            start_count_after,
+            window,
+            cx,
+        );
     }
 
     /// Always-async directional step entry point for large documents (`>= BACKGROUND_BYTES`)
@@ -501,8 +515,13 @@ impl WorkspaceView {
         if tab.find_index.query.as_ref() != Some(&key) {
             tab.find_index.catalog = None;
             tab.find_index.counting = false;
+            if let Some(count_job) = tab.find_index.count_job.take() {
+                count_job.cancel.store(true, Ordering::Relaxed);
+            }
             tab.find_index.query = Some(key.clone());
         }
+        let start_count_after =
+            tab.find_index.catalog.is_none() && tab.find_index.count_job.is_none();
         let sel = tab.editor_state.read(cx).selected_range();
         let from = if delta > 0 { sel.end } else { sel.start };
         let catalog = tab.find_index.catalog.clone();
@@ -515,7 +534,7 @@ impl WorkspaceView {
             None,
             catalog,
             true,
-            false,
+            start_count_after,
             Some(window),
             cx,
         );
@@ -535,6 +554,23 @@ impl WorkspaceView {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
+        if scan::max_match_span(&query.text, query.match_case) > SYNC_STEP_BUDGET_BYTES {
+            let catalog = tab.find_index.catalog.clone();
+            let _ = tab;
+            self.start_step_job(
+                query.clone(),
+                text,
+                from,
+                forward,
+                None,
+                catalog,
+                true,
+                start_count_after,
+                window,
+                cx,
+            );
+            return;
+        }
         let is_large = tab.rope_only() || text.len() >= BACKGROUND_BYTES;
         let no_cancel = AtomicBool::new(false);
         let range = if is_large {
@@ -610,26 +646,48 @@ impl WorkspaceView {
 
         let mut placed_with_catalog = false;
         let catalog = tab.find_index.catalog.clone();
-        if !is_large
-            && let Some(ref catalog) = catalog
-            && let Some(ord) = scan::ordinal_for_hit(
-                (&text).into(),
-                &query.text,
-                query.match_case,
-                catalog,
-                &range,
-                &no_cancel,
-            )
-            && let Some(hits) = scan::search(
-                (&text).into(),
-                &query.text,
-                query.match_case,
-                Some(catalog.clone()),
-                ord as isize,
-                &no_cancel,
-            )
+        let has_count_job = tab.find_index.count_job.is_some();
+        if !is_large {
+            let resolved_catalog = match catalog.clone() {
+                Some(c) => Some(c),
+                None => scan::search(
+                    (&text).into(),
+                    &query.text,
+                    query.match_case,
+                    None,
+                    0,
+                    &no_cancel,
+                )
+                .map(|h| h.catalog),
+            };
+            if let Some(ref cat) = resolved_catalog
+                && let Some(ord) = scan::ordinal_for_hit(
+                    (&text).into(),
+                    &query.text,
+                    query.match_case,
+                    cat,
+                    &range,
+                    &no_cancel,
+                )
+                && let Some(hits) = scan::search(
+                    (&text).into(),
+                    &query.text,
+                    query.match_case,
+                    Some(cat.clone()),
+                    ord as isize,
+                    &no_cancel,
+                )
+            {
+                tab.install_hits(query.clone(), hits);
+                placed_with_catalog = true;
+            }
+        } else if catalog.is_some()
+            && tab.find_index.query.as_ref() == Some(query)
+            && let Some(local) = tab.find_matches.iter().position(|r| r == &range)
         {
-            tab.install_hits(query.clone(), hits);
+            tab.find_current = tab.find_index.start.saturating_add(local);
+            tab.find_index.nav_range = Some(range.clone());
+            tab.find_index.open_anchor = None;
             placed_with_catalog = true;
         }
         if !placed_with_catalog {
@@ -647,19 +705,23 @@ impl WorkspaceView {
         } else {
             cx.notify();
         }
-        if is_large && let Some(catalog) = catalog {
-            self.start_step_job(
-                query.clone(),
-                text,
-                from,
-                forward,
-                Some(range),
-                Some(catalog),
-                false,
-                false,
-                None,
-                cx,
-            );
+        if is_large {
+            if !placed_with_catalog && let Some(catalog) = catalog {
+                self.start_step_job(
+                    query.clone(),
+                    text,
+                    from,
+                    forward,
+                    Some(range),
+                    Some(catalog),
+                    false,
+                    false,
+                    None,
+                    cx,
+                );
+            } else if start_count_after && catalog.is_none() && !has_count_job {
+                self.start_count_job(query.clone(), text, cx);
+            }
         }
     }
 
@@ -677,7 +739,7 @@ impl WorkspaceView {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == query.tab_id) else {
             return;
         };
         let editor_revision = tab.editor_state.read(cx).document_revision();
@@ -759,6 +821,7 @@ impl WorkspaceView {
             return;
         }
         let mut should_start_count = false;
+        let mut resolve_catalog = None;
         if let Some(hits) = outcome.hits {
             tab.install_hits(job.query.clone(), hits);
         } else if let Some(ref range) = outcome.range {
@@ -768,7 +831,16 @@ impl WorkspaceView {
             tab.find_current = 0;
             tab.find_matches = vec![range.clone()];
             tab.find_index.open_anchor = None;
-            should_start_count = job.start_count_after && tab.find_index.catalog.is_none();
+            if job.catalog.is_none()
+                && let Some(catalog) = tab.find_index.catalog.clone()
+            {
+                resolve_catalog = Some((range.clone(), catalog));
+            } else if job.start_count_after
+                && tab.find_index.catalog.is_none()
+                && tab.find_index.count_job.is_none()
+            {
+                should_start_count = true;
+            }
         } else if job.known_hit.is_none() {
             tab.clear_find();
             cx.notify();
@@ -784,8 +856,34 @@ impl WorkspaceView {
         } else {
             cx.notify();
         }
-        if should_start_count {
+        if let Some((range, catalog)) = resolve_catalog {
+            self.start_step_job(
+                job.query.clone(),
+                text_snapshot,
+                job.from,
+                job.forward,
+                Some(range),
+                Some(catalog),
+                false,
+                false,
+                None,
+                cx,
+            );
+        } else if should_start_count {
             self.start_count_job(job.query.clone(), text_snapshot, cx);
+        }
+    }
+
+    fn scroll_live_to_offset(&mut self, byte_offset: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        tab.ensure_derived_synced(cx);
+        if let Some(blk_idx) = nib_markdown::block_index_for_offset(&tab.blocks, byte_offset) {
+            tab.live_scroll.scroll_to(ListOffset {
+                item_ix: blk_idx,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -804,7 +902,21 @@ impl WorkspaceView {
             let editor = tab.editor_state.clone();
             let focus = self.find_input.focus_handle(cx);
             let restore = focus.is_focused(window);
+            let start = range.start;
             editor.update(cx, |ed, cx| ed.set_selected_range(range, cx));
+            if mode == ViewMode::Split
+                && let Some(tab) = self.active_tab()
+            {
+                reveal_preview_source_line(tab, start, cx);
+            }
+            if restore {
+                focus.focus(window, cx);
+            }
+            cx.notify();
+        } else if mode == ViewMode::Live {
+            let focus = self.find_input.focus_handle(cx);
+            let restore = focus.is_focused(window);
+            self.scroll_live_to_offset(range.start, cx);
             if restore {
                 focus.focus(window, cx);
             }
@@ -887,7 +999,9 @@ impl WorkspaceView {
         let editor = tab.editor_state.clone();
         let focus = self.find_input.focus_handle(cx);
         let restore_focus = focus.is_focused(window);
-        if mode != ViewMode::Source {
+        if mode == ViewMode::Live {
+            self.scroll_live_to_offset(range.start, cx);
+        } else if mode != ViewMode::Source {
             let line = editor.read(cx).text().offset_to_point(range.start).row + 1;
             self.jump_to_heading(range.start, line, window, cx);
         }
@@ -916,6 +1030,9 @@ impl WorkspaceView {
             return;
         };
         let replacement = self.replace_input.read(cx).value().to_string();
+        if all && query.match_case && query.text == replacement {
+            return;
+        }
         let len = tab.editor_state.read(cx).text().len();
         let mut estimated = len.saturating_add(replacement.len());
         if let Some(catalog) = &tab.find_index.catalog {
@@ -923,7 +1040,8 @@ impl WorkspaceView {
                 return;
             }
             if all {
-                estimated = (len - catalog.matched_bytes)
+                estimated = len
+                    .saturating_sub(catalog.matched_bytes)
                     .saturating_add(catalog.total.saturating_mul(replacement.len()));
                 if estimated > LARGE_FILE_READ_ONLY_BYTES {
                     self.show_toast(t(self.locale(), Key::ToastReplaceTooLarge).into(), true, cx);
@@ -1049,31 +1167,48 @@ impl WorkspaceView {
             if tab.find_index.query.as_ref() == Some(&job.query)
                 && let Outcome::Search(Some(hits)) = outcome
             {
-                let no_cancel = AtomicBool::new(false);
                 let keep = tab.find_index.nav_range.clone();
                 let text = tab.editor_state.read(cx).text().clone();
                 let catalog = hits.catalog;
-                if let Some(keep) = keep
-                    && let Some(ord) = scan::ordinal_for_hit(
-                        (&text).into(),
-                        &job.query.text,
-                        job.query.match_case,
-                        &catalog,
-                        &keep,
-                        &no_cancel,
-                    )
-                    && let Some(page) = scan::search(
-                        (&text).into(),
-                        &job.query.text,
-                        job.query.match_case,
-                        Some(catalog.clone()),
-                        ord as isize,
-                        &no_cancel,
-                    )
-                {
-                    tab.install_hits(job.query.clone(), page);
-                } else {
-                    tab.find_index.catalog = Some(catalog);
+                let is_large = tab.rope_only() || text.len() >= BACKGROUND_BYTES;
+                tab.find_index.catalog = Some(catalog.clone());
+                if let Some(keep) = keep {
+                    if is_large {
+                        if tab.find_index.step_job.is_none() {
+                            let _ = tab;
+                            self.start_step_job(
+                                job.query.clone(),
+                                text,
+                                keep.start,
+                                true,
+                                Some(keep),
+                                Some(catalog),
+                                false,
+                                false,
+                                None,
+                                cx,
+                            );
+                        }
+                    } else {
+                        let no_cancel = AtomicBool::new(false);
+                        if let Some(ord) = scan::ordinal_for_hit(
+                            (&text).into(),
+                            &job.query.text,
+                            job.query.match_case,
+                            &catalog,
+                            &keep,
+                            &no_cancel,
+                        ) && let Some(page) = scan::search(
+                            (&text).into(),
+                            &job.query.text,
+                            job.query.match_case,
+                            Some(catalog),
+                            ord as isize,
+                            &no_cancel,
+                        ) {
+                            tab.install_hits(job.query.clone(), page);
+                        }
+                    }
                 }
             }
             cx.notify();
@@ -1149,6 +1284,30 @@ impl WorkspaceView {
         }
         cx.notify();
     }
+}
+
+fn reveal_preview_source_line(tab: &DocTab, byte_offset: usize, cx: &mut App) {
+    if tab.content.is_empty() {
+        return;
+    }
+    let mut start = byte_offset.min(tab.content.len());
+    while start > 0 && !tab.content.is_char_boundary(start) {
+        start -= 1;
+    }
+    let source_end = tab.content[start..]
+        .find('\n')
+        .map(|rel| start + rel)
+        .unwrap_or(tab.content.len())
+        .max((start + 1).min(tab.content.len()));
+    let mut end = source_end.min(tab.content.len());
+    while end < tab.content.len() && !tab.content.is_char_boundary(end) {
+        end += 1;
+    }
+    tab.preview_state.update(cx, |st, cx| {
+        if let Some(target) = st.rendered_text().range_for_source(start..end) {
+            let _ = st.reveal_range(target, cx);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1620,6 +1779,121 @@ mod wps_cursor_tests {
                     ws.tabs[0].editor_state.read(cx).selected_range(),
                     start50b..start50b + 6
                 );
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn step_find_populates_count_cancels_stale_count_and_preserves_window(cx: &mut TestAppContext) {
+        let (ws, vcx) = open_workspace(cx);
+        // Small doc: F3 without prior refresh must compute catalog instead of 1/0.
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                prepare_source(ws, "alpha\nbeta\nalpha\n", window, cx);
+                ws.find_input
+                    .update(cx, |st, cx| st.set_value("alpha", window, cx));
+                ws.step_find_match(1, window, cx);
+                assert_eq!(ws.tabs[0].find_total(), 2);
+                assert_eq!(ws.tabs[0].find_current, 0);
+            })
+        });
+
+        // Large rope (> 2 MiB, rope_only): query change in step_find_match cancels stale count job,
+        // and completed count resolves real ordinal asynchronously across > 5,000 hits.
+        let line = format!("hit {}\n", "x".repeat(252));
+        let text = Rope::from(line.repeat(8300));
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                prepare_source(ws, "", window, cx);
+                ws.tabs[0].set_rope_content(text, window, cx);
+                assert!(ws.tabs[0].rope_only());
+                ws.find_input
+                    .update(cx, |st, cx| st.set_value("it", window, cx));
+                ws.refresh_find_matches_in(Some(window), cx);
+                let stale_count = ws.tabs[0].find_index.count_job.clone().unwrap();
+
+                let at = 12 * line.len();
+                ws.tabs[0]
+                    .editor_state
+                    .update(cx, |ed, cx| ed.set_selected_range(at..at, cx));
+                ws.find_input
+                    .update(cx, |st, cx| st.set_value("hit", window, cx));
+                ws.step_find_match(1, window, cx);
+                assert!(stale_count.cancel.load(Ordering::Relaxed));
+            })
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                assert_eq!(ws.tabs[0].find_total(), 8300);
+                assert_eq!(ws.tabs[0].find_current, 12);
+                let loaded_len = ws.tabs[0].find_matches.len();
+                assert!(loaded_len > 1);
+                // Stepping inside the loaded window keeps the full window without flashing 1/N.
+                ws.step_find_match(1, window, cx);
+                assert_eq!(ws.tabs[0].find_current, 13);
+                assert_eq!(ws.tabs[0].find_matches.len(), loaded_len);
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn replace_current_fallback_uses_next_from_and_noop_replace_all_skips_edit(
+        cx: &mut TestAppContext,
+    ) {
+        let (ws, vcx) = open_workspace(cx);
+        let rope = Rope::from("foo one\nfoo two\nfoo three\n");
+        let job = Job {
+            query: Query {
+                tab_id: 1,
+                revision: 0,
+                text: "foo".into(),
+                match_case: true,
+            },
+            editor_revision: 0,
+            operation: Operation::ReplaceCurrent {
+                range: None,
+                fallback_from: 4,
+                replacement: "bar".into(),
+            },
+            reveal_search: false,
+            count_only: false,
+            cancel: AtomicBool::new(false),
+        };
+        let Outcome::Replace(Ok(Some((edited, _)))) = job.run(&rope) else {
+            panic!("expected ReplaceCurrent fallback edit");
+        };
+        assert_eq!(edited.to_string(), "foo one\nbar two\nfoo three\n");
+
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                prepare_source(ws, "foo foo", window, cx);
+                let rev = ws.tabs[0].revision;
+                ws.find_input
+                    .update(cx, |st, cx| st.set_value("foo", window, cx));
+                ws.replace_input
+                    .update(cx, |st, cx| st.set_value("foo", window, cx));
+                ws.refresh_find_matches_in(Some(window), cx);
+                ws.replace_all_matches(window, cx);
+                assert_eq!(ws.tabs[0].revision, rev);
+                assert!(!ws.tabs[0].dirty);
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn reveal_find_hit_in_live_mode_does_not_activate_block_editor(cx: &mut TestAppContext) {
+        let (ws, vcx) = open_workspace(cx);
+        vcx.update(|window, cx| {
+            ws.update(cx, |ws, cx| {
+                prepare_source(ws, "# One\n\nTarget paragraph\n\n# Two\n", window, cx);
+                ws.tabs[0].view_mode = ViewMode::Live;
+                ws.tabs[0].ensure_derived_synced(cx);
+                ws.find_input
+                    .update(cx, |st, cx| st.set_value("Target", window, cx));
+                ws.refresh_find_matches_in(Some(window), cx);
+                assert!(ws.tabs[0].active_block.is_none());
+                assert!(ws.tabs[0].block_editor.is_none());
             })
         });
     }

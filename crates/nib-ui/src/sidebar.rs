@@ -25,9 +25,12 @@ use crate::{
 
 pub(crate) struct FlatTreeRow {
     entry: FileEntry,
+    normalized_key: String,
     depth: usize,
     expanded: bool,
 }
+
+const MAX_TREE_ROWS: usize = 600;
 
 #[derive(Default)]
 struct TreeRows {
@@ -51,10 +54,6 @@ fn collect_tree_rows_cached(
     out: &mut Vec<FlatTreeRow>,
     truncated: &mut bool,
 ) {
-    if depth > 6 || out.len() > 600 {
-        *truncated = true;
-        return;
-    }
     let canon = if let Some(cached) = canon_cache.get(dir) {
         cached.clone()
     } else {
@@ -70,18 +69,39 @@ fn collect_tree_rows_cached(
     {
         return;
     }
+    if depth > 6 {
+        if cached_dirs.get(dir).is_some_and(|entries| {
+            if filter_lower.is_empty() {
+                !entries.is_empty()
+            } else {
+                entries.iter().any(|e| {
+                    e.name.to_lowercase().contains(filter_lower)
+                        || (e.is_dir
+                            && expanded.contains(&e.path)
+                            && cached_dirs.get(&e.path).is_some_and(|c| !c.is_empty()))
+                })
+            }
+        }) {
+            *truncated = true;
+        }
+        if let Some(c) = canon {
+            visited_ancestors.remove(&c);
+        }
+        return;
+    }
     if let Some(entries) = cached_dirs.get(dir) {
         for entry in entries {
-            if out.len() > 600 {
-                *truncated = true;
-                break;
-            }
             let is_exp = entry.is_dir && expanded.contains(&entry.path);
             let name_matches =
                 filter_lower.is_empty() || entry.name.to_lowercase().contains(filter_lower);
             if entry.is_dir {
-                if filter_lower.is_empty() || name_matches || is_exp {
+                if filter_lower.is_empty() || name_matches {
+                    if out.len() >= MAX_TREE_ROWS {
+                        *truncated = true;
+                        break;
+                    }
                     out.push(FlatTreeRow {
+                        normalized_key: crate::doc_tab::normalize_path_key(&entry.path),
                         entry: entry.clone(),
                         depth,
                         expanded: is_exp,
@@ -99,9 +119,50 @@ fn collect_tree_rows_cached(
                             truncated,
                         );
                     }
+                } else if is_exp {
+                    let mut children = Vec::new();
+                    let mut child_truncated = false;
+                    collect_tree_rows_cached(
+                        &entry.path,
+                        depth + 1,
+                        expanded,
+                        cached_dirs,
+                        visited_ancestors,
+                        canon_cache,
+                        filter_lower,
+                        &mut children,
+                        &mut child_truncated,
+                    );
+                    if !children.is_empty() {
+                        if out.len() >= MAX_TREE_ROWS {
+                            *truncated = true;
+                            break;
+                        }
+                        out.push(FlatTreeRow {
+                            normalized_key: crate::doc_tab::normalize_path_key(&entry.path),
+                            entry: entry.clone(),
+                            depth,
+                            expanded: is_exp,
+                        });
+                        let remaining = MAX_TREE_ROWS - out.len();
+                        if children.len() > remaining {
+                            out.extend(children.into_iter().take(remaining));
+                            *truncated = true;
+                            break;
+                        }
+                        out.extend(children);
+                        *truncated |= child_truncated;
+                    } else if child_truncated {
+                        *truncated = true;
+                    }
                 }
             } else if name_matches {
+                if out.len() >= MAX_TREE_ROWS {
+                    *truncated = true;
+                    break;
+                }
                 out.push(FlatTreeRow {
+                    normalized_key: crate::doc_tab::normalize_path_key(&entry.path),
                     entry: entry.clone(),
                     depth,
                     expanded: false,
@@ -331,7 +392,7 @@ fn render_files_panel(
     };
     if needs_rebuild {
         tree.update(cx, |cache, _| {
-            if cache.root.as_ref() != Some(&root) {
+            if cache.root.as_ref() != Some(&root) || cache.revision != Some(view.tree_revision) {
                 cache.canon_cache.clear();
                 cache.root = Some(root.clone());
             }
@@ -363,13 +424,16 @@ fn render_files_panel(
         "nib-file-tree-scroll",
         row_count,
         cx.processor(move |view, range: Range<usize>, _, cx| {
-            let active_path = view.active_tab().and_then(|t| t.path.as_deref());
+            let active_key = view
+                .active_tab()
+                .and_then(|t| t.normalized_path_key.as_deref());
+            let show_tooltips = view.context_menu.is_none();
             let rows = &tree.read(cx).rows;
             range
                 .map(|i| {
                     let row = &rows[i];
-                    let selected = active_path == Some(row.entry.path.as_path());
-                    file_row(i, row, selected, p, cx)
+                    let selected = active_key == Some(row.normalized_key.as_str());
+                    file_row(i, row, selected, show_tooltips, p, cx)
                 })
                 .collect()
         }),
@@ -483,6 +547,7 @@ fn file_row(
     i: usize,
     row: &FlatTreeRow,
     is_selected: bool,
+    show_tooltips: bool,
     p: Palette,
     cx: &Context<WorkspaceView>,
 ) -> Div {
@@ -519,8 +584,10 @@ fn file_row(
             FontWeight::NORMAL
         })
         .text_color(if is_selected { p.text } else { p.body })
-        .tooltip(move |window, cx| {
-            component::tooltip::Tooltip::new(row_tip.clone()).build(window, cx)
+        .when(show_tooltips, |d| {
+            d.tooltip(move |window, cx| {
+                component::tooltip::Tooltip::new(row_tip.clone()).build(window, cx)
+            })
         })
         .when(is_selected, |d| {
             d.bg(p.selected)
@@ -732,6 +799,7 @@ fn search_row(
     idx: usize,
     hit: &SearchHit,
     mono_font: &SharedString,
+    show_tooltips: bool,
     p: Palette,
     cx: &Context<WorkspaceView>,
 ) -> Div {
@@ -755,8 +823,10 @@ fn search_row(
             .rounded(px(RADIUS_MD))
             .cursor_pointer()
             .hover(move |s| s.bg(p.hover))
-            .tooltip(move |window, cx| {
-                component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            .when(show_tooltips, |d| {
+                d.tooltip(move |window, cx| {
+                    component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 if this.open_file_path(path.clone(), window, cx) {
@@ -874,8 +944,18 @@ fn render_search_panel(
             "nib-folder-search-scroll",
             view.folder_search_hits.len(),
             cx.processor(move |view, range: Range<usize>, _, cx| {
+                let show_tooltips = view.context_menu.is_none();
                 range
-                    .map(|idx| search_row(idx, &view.folder_search_hits[idx], &mono_font, p, cx))
+                    .map(|idx| {
+                        search_row(
+                            idx,
+                            &view.folder_search_hits[idx],
+                            &mono_font,
+                            show_tooltips,
+                            p,
+                            cx,
+                        )
+                    })
                     .collect()
             }),
         )
@@ -907,4 +987,154 @@ fn render_search_panel(
                 .child(Input::new(&view.folder_search_input).small()),
         )
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_entry(dir: &Path, name: &str) -> FileEntry {
+        FileEntry {
+            name: name.to_owned(),
+            path: dir.join(name),
+            is_dir: false,
+            is_markdown: name.ends_with(".md"),
+            is_unsupported: false,
+            size: 1,
+        }
+    }
+
+    fn dir_entry(dir: &Path, name: &str) -> FileEntry {
+        FileEntry {
+            name: name.to_owned(),
+            path: dir.join(name),
+            is_dir: true,
+            is_markdown: false,
+            is_unsupported: false,
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn tree_rows_cap_at_600_and_only_truncate_when_skipping_entries() {
+        let root = PathBuf::from("nib_test_tree_cap_root");
+        let exact: Vec<FileEntry> = (0..600)
+            .map(|i| file_entry(&root, &format!("f{i}.txt")))
+            .collect();
+        let mut cached = HashMap::from([(root.clone(), exact)]);
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        collect_tree_rows_cached(
+            &root,
+            0,
+            &HashSet::new(),
+            &cached,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            "",
+            &mut rows,
+            &mut truncated,
+        );
+        assert_eq!(rows.len(), 600);
+        assert!(!truncated);
+
+        cached
+            .get_mut(&root)
+            .unwrap()
+            .push(file_entry(&root, "f600.txt"));
+        rows.clear();
+        truncated = false;
+        collect_tree_rows_cached(
+            &root,
+            0,
+            &HashSet::new(),
+            &cached,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            "",
+            &mut rows,
+            &mut truncated,
+        );
+        assert_eq!(rows.len(), 600);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn empty_expanded_dir_beyond_depth_limit_does_not_truncate() {
+        let mut root = PathBuf::from("nib_test_depth_root");
+        let mut cached = HashMap::new();
+        let mut expanded = HashSet::new();
+        let start = root.clone();
+        for level in 0..=6 {
+            let child = root.join(format!("d{level}"));
+            expanded.insert(child.clone());
+            cached.insert(root.clone(), vec![dir_entry(&root, &format!("d{level}"))]);
+            root = child;
+        }
+        cached.insert(root, Vec::new());
+
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        collect_tree_rows_cached(
+            &start,
+            0,
+            &expanded,
+            &cached,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            "",
+            &mut rows,
+            &mut truncated,
+        );
+        assert_eq!(rows.len(), 7);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn filter_hides_unrelated_expanded_folders_and_keeps_matching_branches() {
+        let root = PathBuf::from("nib_test_filter_root");
+        let empty_dir = root.join("empty_exp");
+        let noise_dir = root.join("noise_exp");
+        let hit_dir = root.join("parent_exp");
+        let named_dir = root.join("needle_dir");
+
+        let expanded = HashSet::from([
+            empty_dir.clone(),
+            noise_dir.clone(),
+            hit_dir.clone(),
+            named_dir.clone(),
+        ]);
+        let cached = HashMap::from([
+            (
+                root.clone(),
+                vec![
+                    dir_entry(&root, "empty_exp"),
+                    dir_entry(&root, "noise_exp"),
+                    dir_entry(&root, "parent_exp"),
+                    dir_entry(&root, "needle_dir"),
+                ],
+            ),
+            (empty_dir, Vec::new()),
+            (noise_dir.clone(), vec![file_entry(&noise_dir, "other.txt")]),
+            (hit_dir.clone(), vec![file_entry(&hit_dir, "needle.md")]),
+            (named_dir, Vec::new()),
+        ]);
+
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        collect_tree_rows_cached(
+            &root,
+            0,
+            &expanded,
+            &cached,
+            &mut HashSet::new(),
+            &mut HashMap::new(),
+            "needle",
+            &mut rows,
+            &mut truncated,
+        );
+        let names: Vec<&str> = rows.iter().map(|r| r.entry.name.as_str()).collect();
+        assert_eq!(names, vec!["parent_exp", "needle.md", "needle_dir"]);
+        assert!(!truncated);
+    }
 }

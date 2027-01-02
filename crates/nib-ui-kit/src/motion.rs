@@ -152,17 +152,24 @@ pub fn smooth_progress(
 
 /// Returns a smooth `0.0..=1.0` looping shimmer phase while `active` is true and reduced motion is off.
 pub fn loading_phase(id: &'static str, active: bool, window: &mut Window, cx: &mut App) -> f32 {
+    let state = window.use_keyed_state(id, cx, |_, _| None::<Instant>);
     if !active || cx.reduce_motion() {
+        if state.read(cx).is_some() {
+            state.update(cx, |slot, _| *slot = None);
+        }
         return 0.5;
     }
     let now = cx.background_executor().now();
-    let started = window.use_keyed_state(id, cx, |_, _| now);
-    let elapsed_ms = now
-        .saturating_duration_since(*started.read(cx))
-        .as_secs_f32()
-        * 1000.0;
+    let started = match *state.read(cx) {
+        Some(started) => started,
+        None => {
+            state.update(cx, |slot, _| *slot = Some(now));
+            now
+        }
+    };
+    let elapsed_ms = now.saturating_duration_since(started).as_secs_f64() * 1000.0;
     window.request_animation_frame();
-    (elapsed_ms / 1100.0).fract()
+    (elapsed_ms / 1100.0).fract() as f32
 }
 
 pub const fn motion_preference(mode: MotionMode) -> ReduceMotionPreference {
